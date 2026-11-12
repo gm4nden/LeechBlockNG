@@ -194,17 +194,34 @@ function refreshTicker() {
 function retrieveOptions(update) {
 	//log("retrieveOptions: " + update);
 
-	browser.storage.local.get("sync").then(onGotSync, onError);
+	return browser.storage.local.get("sync").then(onGotSync, onError);
 
 	function onGotSync(options) {
 		gStorage = options["sync"]
 				? browser.storage.sync
 				: browser.storage.local;
 
-		gStorage.get().then(onGot, onError);
+		return gStorage.get().then(onGot, onError);
 	}
 
-	function onGot(options) {
+	async function onGot(options) {
+		// Migrate the retrieved snapshot before merging: old imports must not
+		// inherit presentation fields from the previous in-memory configuration.
+		let original = { ...options };
+		cleanOptions(options);
+		let migrated = {};
+		for (let key in options) {
+			if (/^timer(Visible|Label|Size|Anchor|OffsetX|OffsetY|Id)\d+$/.test(key)
+					&& options[key] !== original[key]) {
+				migrated[key] = options[key];
+			}
+		}
+		try {
+			if (Object.keys(migrated).length) await gStorage.set(migrated);
+			await gStorage.remove(["timerVisible", "timerSize", "timerLocation"]);
+		} catch (error) {
+			warn("Cannot persist countdown migration: " + error);
+		}
 		// Copy retrieved options (exclude timedata if update)
 		for (let option in options) {
 			if (!update || !/^timedata/.test(option)) {
@@ -235,11 +252,13 @@ function retrieveOptions(update) {
 		for (let set = 1; set <= gNumSets; set++) {
 			gSavedTimeData[set] = gOptions[`timedata${set}`].toString();
 		}
+		return true;
 	}
 
 	function onError(error) {
 		gGotOptions = false;
 		warn("Cannot get options: " + error);
+		return false;
 	}
 }
 
@@ -319,7 +338,7 @@ function saveTimeData() {
 		}
 	}
 	if (touched) {
-		gStorage.set(options).catch(
+		return gStorage.set(options).catch(
 			function (error) { warn("Cannot save time data: " + error); }
 		);
 	}
@@ -352,27 +371,34 @@ function restartTimeData(set) {
 
 // Reorder time data
 //
-function reorderTimeData(ordering) {
+async function reorderTimeData(ordering) {
 	//log("reorderTimeData: " + ordering);
 
 	if (!ordering) {
 		return;
 	}
 
-	// Create copy of time data for each set
-	let timedata = [];
+	// Snapshot before assigning: a source can move past the new set count.
+	// A zero/missing source denotes a newly created set with fresh counters.
+	let timedata = ordering.map(source => source > 0
+			? gOptions[`timedata${source}`]?.slice() : undefined);
 	for (let set = 1; set <= gNumSets; set++) {
-		timedata[set] = gOptions[`timedata${set}`].slice();
+		gOptions[`timedata${set}`] = timedata[set];
 	}
+	cleanTimeData(gOptions);
+	await saveTimeData();
 
-	// Reorder time data according to specified ordering
-	for (let set = 1; set <= gNumSets; set++) {
-		if (ordering[set] <= gNumSets) {
-			gOptions[`timedata${set}`] = timedata[ordering[set]];
+	// Remove retired slots only after surviving counters have been copied.
+	let obsolete = [];
+	let names = [...Object.keys(PER_SET_OPTIONS), "timedata", "blockRE", "allowRE", "referRE", "keywordRE"];
+	for (let set = gNumSets + 1; set < ordering.length; set++) {
+		for (let name of names) {
+			let key = `${name}${set}`;
+			delete gOptions[key];
+			obsolete.push(key);
 		}
 	}
-
-	saveTimeData();
+	if (obsolete.length) await gStorage.remove(obsolete);
 }
 
 // Update ID of focused window
@@ -524,7 +550,7 @@ function checkTab(id, isBeforeNav, isRepeat) {
 				gTabs[id].timers.push({
 					set: set,
 					secsLeft: secsLeft,
-					showTimer: gTabs[id].showTimer
+					overlayEligible: true
 				});
 			}
 			continue;
@@ -819,7 +845,7 @@ function checkTab(id, isBeforeNav, isRepeat) {
 			gTabs[id].timers.push({
 				set: set,
 				secsLeft: secsLeft,
-				showTimer: showTimer
+				overlayEligible: !(isAllowedCount && doBlock)
 			});
 			if (secsLeft < gTabs[id].secsLeft) {
 				gTabs[id].secsLeft = secsLeft;
@@ -1069,22 +1095,26 @@ function updateTimer(id) {
 	let showTimer = gTabs[id].showTimer;
 
 	let timerMaxHours = gOptions["timerMaxHours"];
-	let timers = gOptions["timerVisible"] ? gTabs[id].timers
-			.filter(timer => timer.showTimer && timer.secsLeft != Infinity
+	let timers = gTabs[id].timers
+			.filter(timer => timer.overlayEligible && gOptions[`timerVisible${timer.set}`]
+					&& Number.isFinite(timer.secsLeft)
 					&& (!timerMaxHours || timer.secsLeft < timerMaxHours * 3600))
 			.sort((a, b) => b.secsLeft - a.secsLeft || a.set - b.set)
 			.map(timer => ({
+				id: gOptions[`timerId${timer.set}`],
+				set: timer.set,
 				name: gOptions[`setName${timer.set}`] || `Block Set ${timer.set}`,
-				text: formatTime(timer.secsLeft)
-			})) : [];
+				showLabel: gOptions[`timerLabel${timer.set}`],
+				text: formatTime(timer.secsLeft),
+				secsLeft: timer.secsLeft,
+				size: gOptions[`timerSize${timer.set}`],
+				anchor: gOptions[`timerAnchor${timer.set}`],
+				x: +gOptions[`timerOffsetX${timer.set}`],
+				y: +gOptions[`timerOffsetY${timer.set}`]
+			}));
 
-	// Send message to tab
-	let message = {
-		type: "timer",
-		timers: timers,
-		size: gOptions["timerSize"],
-		location: gOptions["timerLocation"]
-	};
+	// Send independently styled timers; badge eligibility remains separate.
+	let message = { type: "timer", timers: timers };
 	browser.tabs.sendMessage(id, message).catch(function (error) {});
 
 	// Set tooltip
@@ -1761,6 +1791,60 @@ function handleCommand(command) {
 	}
 }
 
+// Save only the moved block's placement, never usage data or blocking options.
+//
+async function saveTimerPosition(message, sender) {
+	let set = 0;
+	for (let candidate = 1; candidate <= gNumSets; candidate++) {
+		if (gOptions[`timerId${candidate}`] === message.id) set = candidate;
+	}
+	let tab = sender.tab && gTabs[sender.tab.id];
+	if (!set || !tab || !tab.timers.some(timer => timer.set === set && timer.overlayEligible)
+			|| !/^[0-8]$/.test(String(message.anchor))
+			|| !Number.isFinite(message.x) || !Number.isFinite(message.y)
+			|| Math.abs(message.x) > 1000000 || Math.abs(message.y) > 1000000) {
+		return { saved: false };
+	}
+	let patch = {
+		[`timerAnchor${set}`]: String(message.anchor),
+		[`timerOffsetX${set}`]: String(message.x),
+		[`timerOffsetY${set}`]: String(message.y)
+	};
+	try {
+		await gStorage.set(patch);
+		Object.assign(gOptions, patch);
+		refreshTimers();
+		return { saved: true };
+	} catch (error) {
+		warn("Cannot save countdown position: " + error);
+		return { saved: false };
+	}
+}
+
+function refreshTimers() {
+	for (let id in gTabs) {
+		if (gTabs[id].loaded) updateTimer(+id);
+	}
+}
+
+// Sync changes and drags on another page update presentation without touching
+// the live time counters. Full options changes still use the options message.
+function handleTimerStorageChanged(changes, area) {
+	if (!gGotOptions || area !== (gOptions["sync"] ? "sync" : "local")) return;
+	let changed = false;
+	for (let key in changes) {
+		if (/^timer(Visible|Label|Size|Anchor|OffsetX|OffsetY|Id)\d+$/.test(key)
+				&& changes[key].newValue !== undefined) {
+			gOptions[key] = changes[key].newValue;
+			changed = true;
+		}
+	}
+	if (changed) {
+		cleanOptions(gOptions);
+		refreshTimers();
+	}
+}
+
 function handleMessage(message, sender, sendResponse) {
 	if (!sender) {
 		warn("No sender!");
@@ -1770,6 +1854,9 @@ function handleMessage(message, sender, sendResponse) {
 	//log("handleMessage: " + sender.tab.id + " " + message.type);
 
 	switch (message.type) {
+
+		case "timer-position":
+			return saveTimerPosition(message, sender);
 
 		case "add-sites":
 			// Add sites to block set
@@ -1824,9 +1911,9 @@ function handleMessage(message, sender, sendResponse) {
 
 		case "options":
 			// Options updated
-			retrieveOptions(true);
-			reorderTimeData(message.ordering);
-			break;
+			return retrieveOptions(true).then(function (success) {
+				if (success) return reorderTimeData(message.ordering);
+			});
 
 		case "override":
 			// Override requested
@@ -2042,3 +2129,5 @@ for (let alarm = 1; alarm <= 6; alarm++) {
 	browser.alarms.create(`Alarm${alarm}`, alarmInfo);
 }
 browser.alarms.onAlarm.addListener(onAlarm);
+
+browser.storage.onChanged.addListener(handleTimerStorageChanged);

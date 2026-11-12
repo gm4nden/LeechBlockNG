@@ -300,6 +300,54 @@
 								<label for="allowOverLock1">Allow temporary override during lockdown</label>
 							</p>
 						</fieldset>
+						<fieldset>
+							<legend>Countdown Timer</legend>
+							<input id="timerId1" type="hidden">
+							<input id="showTimer1" type="checkbox" hidden>
+							<p>
+								<input id="timerVisible1" type="checkbox">
+								<label for="timerVisible1">Show countdown timer over page for this block set</label>
+							</p>
+							<p>
+								<input id="timerLabel1" type="checkbox">
+								<label for="timerLabel1">Show timer label (block set name)</label>
+							</p>
+							<p>
+								<label for="timerSize1">Size:</label>
+								<select id="timerSize1">
+									<option value="0">small</option>
+									<option value="1">medium</option>
+									<option value="2">large</option>
+									<option value="3">extra large</option>
+								</select>
+								&nbsp;&nbsp;&nbsp;&nbsp;
+								<label for="timerAnchor1">Position preset:</label>
+								<select id="timerAnchor1" aria-describedby="timerPositionHelp1">
+									<option value="0">top left</option>
+									<option value="1">top center</option>
+									<option value="2">top right</option>
+									<option value="3">middle left</option>
+									<option value="4">center</option>
+									<option value="5">middle right</option>
+									<option value="6">bottom left</option>
+									<option value="7">bottom center</option>
+									<option value="8">bottom right</option>
+								</select>
+							</p>
+							<p>
+								<label for="timerOffsetX1">X offset (pixels):</label>
+								<input id="timerOffsetX1" class="timer-offset" type="number" step="any" min="-1000000" max="1000000" required aria-describedby="timerPositionHelp1">
+								&nbsp;&nbsp;
+								<label for="timerOffsetY1">Y offset (pixels):</label>
+								<input id="timerOffsetY1" class="timer-offset" type="number" step="any" min="-1000000" max="1000000" required aria-describedby="timerPositionHelp1">
+							</p>
+							<p id="timerPositionHelp1">
+								Offsets: +X right, +Y down.
+							</p>
+							<p>
+								Drag the dots to move the timer. Click the dots to move it with arrow keys (hold Shift for bigger steps). Double-click the timer to hide it.
+							</p>
+						</fieldset>
 						<p>
 							<button id="resetOpts1" type="button">Reset Options to Defaults</button>
 							<button id="showAdvOpts1" type="button" class="simplifiable">Show Advanced Options</button>
@@ -313,10 +361,6 @@
 							<p>
 								<input id="disable1" type="checkbox">
 								<label for="disable1">Disable this block set (for debugging purposes)</label>
-							</p>
-							<p>
-								<input id="showTimer1" type="checkbox">
-								<label for="showTimer1">Show countdown timer for this block set</label>
 							</p>
 							<p>
 								<input id="allowRefers1" type="checkbox">
@@ -455,34 +499,11 @@
 						<fieldset>
 							<legend>Countdown Timer</legend>
 							<p>
-								<input id="timerVisible" type="checkbox">
-								<label for="timerVisible">Show timer over page</label>
-								&nbsp;&nbsp;&nbsp;&nbsp;
-								<label>Size:</label>
-								<select id="timerSize">
-									<option value="0">small</option>
-									<option value="1">medium</option>
-									<option value="2">large</option>
-									<option value="3">extra large</option>
-								</select>
-								&nbsp;&nbsp;&nbsp;&nbsp;
-								<label>Location:</label>
-								<select id="timerLocation">
-									<option value="0">top left</option>
-									<option value="1">top right</option>
-									<option value="2">bottom right</option>
-									<option value="3">bottom left</option>
-								</select>
-							</p>
-							<p>
 								Show timer only when time left is less than <input id="timerMaxHours" type="text" size="2" title="Leave blank for no limit"> hour(s)
 							</p>
 							<p>
 								<input id="timerBadge" type="checkbox">
 								<label for="timerBadge">Show timer as icon badge (if time left is less than 10 minutes)</label>
-							</p>
-							<p>
-								<strong>Tip:</strong> Double-click on the over-page timer to hide it at any time (e.g., before printing page).
 							</p>
 						</fieldset>
 						<fieldset class="simplifiable">
@@ -637,7 +658,7 @@
 							</p>
 							<p>
 								<button id="exportOptions" type="button">Export Options to Text File</button>
-								<button id="importOptions" type="button">Import Options from Text File</button>
+								<button id="importOptions" type="button">Import Options from Text or JSON File</button>
 								<input type="file" id="importFile">
 							</p>
 							<p class="simplifiable">
@@ -721,6 +742,12 @@
 
 			</form>
 
+		</div>
+
+		<div id="blockSetMenu" class="block-set-menu ui-widget ui-widget-content ui-corner-all"
+				role="menu" aria-label="Block set actions" tabindex="-1" hidden>
+			<button id="duplicateBlockSet" type="button" role="menuitem">Duplicate block set</button>
+			<button id="deleteBlockSet" type="button" role="menuitem">Delete block set</button>
 		</div>
 
 		<div id="alerts" style="display: none;">

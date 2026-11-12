@@ -1,50 +1,152 @@
 /* LeechBlock content overlay style */
 
 .leechblock-timer {
+	all: initial;
 	z-index: 2147483647;
 	position: fixed;
-	top: 0px;
-	bottom: auto;
-	left: 0px;
-	right: auto;
-	margin: 2px;
-	max-width: calc(100vw - 14px);
-	max-height: calc(100vh - 14px);
-	overflow-y: auto;
-	font-size: 12px;
-	font-style: normal !important;
-	font-family: "Lucida Console", Monaco, monospace !important;
-	line-height: normal !important;
+	display: block;
+	box-sizing: border-box;
+	width: max-content;
+	margin: 0;
+	padding: 0;
+	overflow: auto;
+	overscroll-behavior: contain;
+	color-scheme: dark;
+	direction: ltr;
+	font: normal 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
 	user-select: none;
 	-moz-user-select: none;
 }
 
-.leechblock-timer-row {
-	display: flex;
-	align-items: baseline;
-	justify-content: space-between;
-	gap: 12px;
-	padding: 4px 4px 2px 4px;
-	background: #fff;
-	color: #000;
-	border: 1px solid #000;
-	border-radius: 4px;
+.leechblock-timer[hidden] {
+	display: none;
 }
 
-.leechblock-timer-row + .leechblock-timer-row {
-	margin-top: 4px;
+.leechblock-timer-row {
+	all: initial;
+	box-sizing: border-box;
+	display: grid;
+	grid-template-columns: 20px minmax(0, 1fr);
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+	margin: 0;
+	padding: 4px 9px 4px 4px;
+	background: #222;
+	color: #f3f6fb;
+	border: 1px solid #404957;
+	border-radius: 8px;
+	font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+	font-style: normal !important;
+	font-weight: normal !important;
+	line-height: 1.25 !important;
+	text-align: left;
+	direction: ltr;
+	user-select: none;
+	-moz-user-select: none;
+}
+
+.leechblock-timer-no-label .leechblock-timer-text {
+	grid-template-columns: auto;
+	gap: 0;
+}
+
+.leechblock-timer-no-label .leechblock-timer-name {
+	display: none;
+}
+
+.leechblock-timer-handle,
+.leechblock-timer-text,
+.leechblock-timer-name,
+.leechblock-timer-time {
+	all: unset;
+	box-sizing: border-box;
+	font: inherit;
+	color: inherit;
+}
+
+.leechblock-timer-text {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	align-items: baseline;
+	gap: 8px;
+	min-width: 0;
+}
+
+.leechblock-timer-handle {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	align-self: stretch;
+	min-width: 20px;
+	min-height: 20px;
+	color: #8996a9;
+	border-radius: 4px;
+	outline: none;
+	cursor: grab;
+	touch-action: none;
+}
+
+.leechblock-timer-handle::before {
+	content: "";
+	width: 8px;
+	height: 12px;
+	background: radial-gradient(circle, currentColor 1px, transparent 1.25px) 0 0 / 4px 4px;
+}
+
+.leechblock-timer-row:hover {
+	border-color: #596779;
+}
+
+.leechblock-timer-row:hover .leechblock-timer-handle,
+.leechblock-timer-row:focus-within .leechblock-timer-handle {
+	color: #c8d8eb;
+}
+
+.leechblock-timer-row:focus-within {
+	border-color: #83b9f8;
+	box-shadow: inset 0 0 0 1px rgba(131, 185, 248, 0.3);
+}
+
+.leechblock-timer-snapping {
+	border-color: #a8d5ff;
+}
+
+@media (forced-colors: active) {
+	.leechblock-timer-row:focus-within {
+		outline: 2px solid Highlight;
+		outline-offset: -2px;
+	}
+
+	.leechblock-timer-handle::before {
+		content: "\283f";
+		background: none;
+		width: auto;
+		height: auto;
+	}
+}
+
+.leechblock-timer-dragging .leechblock-timer-handle {
+	cursor: grabbing;
 }
 
 .leechblock-timer-name {
+	display: block;
 	min-width: 0;
-	max-width: 16em;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
+	max-width: 20em;
+	color: #b9c4d4;
+	font-size: max(10px, 0.875em);
+	font-weight: 500;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 .leechblock-timer-time {
-	flex-shrink: 0;
+	display: block;
+	font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+	font-variant-numeric: tabular-nums;
+	font-weight: 400;
+	letter-spacing: 0.015em;
 	white-space: nowrap;
 }
 

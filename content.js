@@ -3,15 +3,14 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 const TIMER_SIZES = ["10px", "12px", "14px", "16px"];
+const TIMER_SNAP_DISTANCE = 12;
+const TIMER_EDGE_INSET = 2;
 
-const TIMER_LOCATIONS = [
-	["0px", "auto", "0px", "auto"],
-	["0px", "auto", "auto", "0px"],
-	["auto", "0px", "auto", "0px"],
-	["auto", "0px", "0px", "auto"]
-];
-
-var gTimer;
+var gTimers = new Map();
+var gTimerGroups = new Map();
+var gHiddenTimers = new Set();
+var gTimerDrag = null;
+var gTimerLayoutFrame = null;
 var gAlert;
 
 // Notify background script that page has loaded
@@ -24,72 +23,456 @@ function notifyLoaded() {
 	browser.runtime.sendMessage({ type: "referrer", referrer: document.referrer });
 }
 
-// Update timer
+
+// Timer positions are saved anchor offsets, never the viewport-clamped coordinates.
 //
-function updateTimer(timers, size, location) {
-	if (timers.length == 0) {
-		if (gTimer) {
-			// Hide timer
-			gTimer.hidden = true;
-		}
-	} else {
-		if (!gTimer) {
-			// Create timer
-			gTimer = document.createElement("div");
-			gTimer.setAttribute("class", "leechblock-timer");
-			gTimer.addEventListener("dblclick", function (e) { this.style.display = "none"; });
-		}
+function timerViewport() {
+	let viewport = window.visualViewport;
+	return {
+		left: viewport ? viewport.offsetLeft : 0,
+		top: viewport ? viewport.offsetTop : 0,
+		width: Math.max(1, viewport ? viewport.width : window.innerWidth),
+		height: Math.max(1, viewport ? viewport.height : window.innerHeight)
+	};
+}
 
-		if (!document.documentElement.contains(gTimer)) {
-			// Insert timer at end of document
-			document.documentElement.appendChild(gTimer);
-		}
+function timerPosition(timer) {
+	return { anchor: String(timer.anchor), x: Number(timer.x), y: Number(timer.y) };
+}
 
-		// Keep the shortest countdown visible unless the user has scrolled up
-		let atBottom = gTimer.scrollTop + gTimer.clientHeight >= gTimer.scrollHeight - 1;
+function sameTimerPosition(a, b) {
+	return a.anchor == b.anchor && a.x == b.x && a.y == b.y;
+}
 
-		// Update timer rows in countdown order
-		for (let i = 0; i < timers.length; i++) {
-			let row = gTimer.children[i];
-			if (!row) {
-				row = document.createElement("div");
-				row.setAttribute("class", "leechblock-timer-row");
-				let name = document.createElement("span");
-				name.setAttribute("class", "leechblock-timer-name");
-				row.appendChild(name);
-				let time = document.createElement("span");
-				time.setAttribute("class", "leechblock-timer-time");
-				row.appendChild(time);
-				gTimer.appendChild(row);
-			}
-			if (row.children[0].textContent != timers[i].name) {
-				row.children[0].textContent = timers[i].name;
-			}
-			row.children[1].textContent = timers[i].text;
-		}
-		while (gTimer.children.length > timers.length) {
-			gTimer.lastElementChild.remove();
-		}
+function effectiveTimerPosition(timer) {
+	if (gTimerDrag && gTimerDrag.timer == timer && gTimerDrag.active) {
+		return gTimerDrag.position;
+	}
+	return timer.pending ? timer.pending.position : timerPosition(timer.data);
+}
 
-		// Set size
-		if (size >= 0 && size < TIMER_SIZES.length) {
-			gTimer.style.fontSize = TIMER_SIZES[size];
-		}
-
-		// Set location
-		if (location >= 0 && location < TIMER_LOCATIONS.length) {
-			gTimer.style.top = TIMER_LOCATIONS[location][0];
-			gTimer.style.bottom = TIMER_LOCATIONS[location][1];
-			gTimer.style.left = TIMER_LOCATIONS[location][2];
-			gTimer.style.right = TIMER_LOCATIONS[location][3];
-		}
-
-		// Show timer
-		gTimer.hidden = false;
-		if (atBottom) {
-			gTimer.scrollTop = gTimer.scrollHeight;
+function snapTimerPosition(left, top, width, height, viewport) {
+	let right = Math.max(viewport.left, viewport.left + viewport.width - width);
+	let bottom = Math.max(viewport.top, viewport.top + viewport.height - height);
+	let xs = [
+		Math.min(right, viewport.left + TIMER_EDGE_INSET),
+		(viewport.left + right) / 2,
+		Math.max(viewport.left, right - TIMER_EDGE_INSET)
+	];
+	let ys = [
+		Math.min(bottom, viewport.top + TIMER_EDGE_INSET),
+		(viewport.top + bottom) / 2,
+		Math.max(viewport.top, bottom - TIMER_EDGE_INSET)
+	];
+	let snapped = null;
+	let bestDistance = Infinity;
+	function consider(anchor, x, y) {
+		if (x < viewport.left || x > right || y < viewport.top || y > bottom) return;
+		let distance = (left - x) ** 2 + (top - y) ** 2;
+		if (distance <= TIMER_SNAP_DISTANCE ** 2 && distance < bestDistance) {
+			snapped = { anchor: String(anchor), left: x, top: y };
+			bestDistance = distance;
 		}
 	}
+	for (let anchor = 0; anchor < 9; anchor++) {
+		consider(anchor, xs[anchor % 3], ys[Math.floor(anchor / 3)]);
+	}
+	for (let group of gTimerGroups.values()) {
+		if (group.dragging) continue;
+		let bounds = group.element.getBoundingClientRect();
+		for (let row of group.rows) {
+			let rect = row.getBoundingClientRect();
+			// Scrolled-out rows are not visible snap targets.
+			if (rect.width <= 0 || rect.height <= 0 || rect.top < bounds.top - 0.5
+					|| rect.bottom > bounds.bottom + 0.5) continue;
+			let anchor = group.position.anchor;
+			for (let x of [rect.left, rect.right - width, (rect.left + rect.right - width) / 2]) {
+				consider(anchor, x, rect.top - height);
+				consider(anchor, x, rect.bottom);
+			}
+			for (let y of [rect.top, rect.bottom - height, (rect.top + rect.bottom - height) / 2]) {
+				consider(anchor, rect.left - width, y);
+				consider(anchor, rect.right, y);
+			}
+		}
+	}
+	return snapped;
+}
+
+function createTimer(data) {
+	let row = document.createElement("div");
+	row.className = "leechblock-timer-row";
+	let handle = document.createElement("button");
+	handle.className = "leechblock-timer-handle";
+	handle.type = "button";
+	handle.title = "Drag to move; arrows: 1 px; Shift+arrows: 10 px; Escape: deselect";
+	handle.setAttribute("aria-label", `Move ${data.name}`);
+	handle.setAttribute("aria-description", handle.title);
+	let name = document.createElement("span");
+	name.className = "leechblock-timer-name";
+	let time = document.createElement("span");
+	time.className = "leechblock-timer-time";
+	let text = document.createElement("div");
+	text.className = "leechblock-timer-text";
+	text.append(name, time);
+	row.append(handle, text);
+	let timer = { data, row, handle, name, time, pending: null, suppressClickUntil: 0 };
+	handle.addEventListener("pointerdown", event => startTimerDrag(event, timer));
+	handle.addEventListener("keydown", event => nudgeTimer(event, timer));
+	handle.addEventListener("blur", () => {
+		// Moving a focused row between stacks briefly blurs it; render restores focus.
+		queueMicrotask(() => {
+			if (document.activeElement != handle && gTimerDrag
+					&& gTimerDrag.keyboard && gTimerDrag.timer == timer) {
+				finishTimerDrag(true);
+			}
+		});
+	});
+	row.addEventListener("click", event => {
+		if (performance.now() < timer.suppressClickUntil) {
+			event.preventDefault();
+			event.stopImmediatePropagation();
+		}
+	});
+	row.addEventListener("dblclick", event => {
+		event.preventDefault();
+		event.stopPropagation();
+		if (performance.now() < timer.suppressClickUntil) {
+			return;
+		}
+		gHiddenTimers.add(timer.data.id);
+		if (gTimerDrag && gTimerDrag.timer == timer) {
+			finishTimerDrag(false);
+		}
+		renderTimers();
+	});
+	return timer;
+}
+
+// Update rows by stable ID so ticks never replace a dragged or hidden countdown.
+//
+function updateTimer(timers) {
+	let present = new Set();
+	for (let data of timers) {
+		present.add(data.id);
+		let timer = gTimers.get(data.id);
+		if (!timer) {
+			timer = createTimer(data);
+			gTimers.set(data.id, timer);
+		}
+		timer.data = data;
+		if (timer.pending) {
+			timer.pending.confirmed = sameTimerPosition(timer.pending.position, timerPosition(data));
+			if (timer.pending.saved === true && timer.pending.confirmed) {
+				timer.pending = null;
+			}
+		}
+		if (timer.name.textContent != data.name) {
+			timer.name.textContent = data.name;
+			timer.name.title = data.name;
+			timer.handle.setAttribute("aria-label", `Move ${data.name}`);
+		}
+		timer.row.classList.toggle("leechblock-timer-no-label", data.showLabel === false);
+		timer.time.textContent = data.text;
+		timer.row.style.fontSize = TIMER_SIZES[data.size] || TIMER_SIZES[1];
+	}
+	for (let [id, timer] of gTimers) {
+		if (!present.has(id)) {
+			timer.row.remove();
+			gTimers.delete(id);
+		}
+	}
+	if (gTimerDrag && !present.has(gTimerDrag.timer.data.id)) {
+		finishTimerDrag(false);
+	}
+	renderTimers();
+}
+
+function renderTimers() {
+	let focusedHandle = document.activeElement;
+	let fullscreen = !!document.fullscreenElement;
+	let groups = new Map();
+	let timers = Array.from(gTimers.values())
+		.filter(timer => !gHiddenTimers.has(timer.data.id))
+		.sort((a, b) => b.data.secsLeft - a.data.secsLeft || a.data.set - b.data.set);
+	for (let timer of timers) {
+		let position = effectiveTimerPosition(timer);
+		let dragging = gTimerDrag && gTimerDrag.timer == timer && gTimerDrag.active;
+		let key = dragging ? "drag:" + timer.data.id
+			: JSON.stringify([position.anchor, position.x, position.y]);
+		let group = groups.get(key);
+		if (!group) {
+			group = gTimerGroups.get(key);
+			if (!group) {
+				let element = document.createElement("div");
+				element.className = "leechblock-timer";
+				group = { element, atBottom: true, scrollTop: 0 };
+				let scrollGroup = group;
+				element.addEventListener("scroll", () => {
+					scrollGroup.atBottom = element.scrollTop + element.clientHeight >= element.scrollHeight - 1;
+					scrollGroup.scrollTop = element.scrollTop;
+				});
+			}
+			group.position = position;
+			group.dragging = dragging;
+			group.rows = [];
+			groups.set(key, group);
+		}
+		group.rows.push(timer.row);
+	}
+	// Reuse rows and containers, including their scroll position, on every tick.
+	for (let group of groups.values()) {
+		let element = group.element;
+		element.hidden = fullscreen;
+		if (!document.documentElement.contains(element)) {
+			document.documentElement.appendChild(element);
+		}
+		for (let i = 0; i < group.rows.length; i++) {
+			if (element.children[i] != group.rows[i]) {
+				element.insertBefore(group.rows[i], element.children[i] || null);
+			}
+		}
+	}
+	for (let timer of gTimers.values()) {
+		if (gHiddenTimers.has(timer.data.id)) {
+			timer.row.remove();
+		}
+	}
+	for (let [key, group] of gTimerGroups) {
+		if (!groups.has(key)) {
+			group.element.remove();
+		}
+	}
+	gTimerGroups = groups;
+	if (fullscreen) return;
+	let viewport = timerViewport();
+	// Lay out stationary groups first so peer snapping reads their current bounds.
+	let layoutGroups = Array.from(groups.values())
+			.sort((a, b) => Number(a.dragging) - Number(b.dragging));
+	for (let group of layoutGroups) {
+		let element = group.element;
+		element.style.maxWidth = viewport.width + "px";
+		element.style.maxHeight = viewport.height + "px";
+		let bounds = element.getBoundingClientRect();
+		let width = bounds.width;
+		let height = bounds.height;
+		let anchorX = (Number(group.position.anchor) % 3) / 2;
+		let anchorY = Math.floor(Number(group.position.anchor) / 3) / 2;
+		let left = viewport.left + (viewport.width - width) * anchorX + group.position.x;
+		let top = viewport.top + (viewport.height - height) * anchorY + group.position.y;
+		if (group.dragging) {
+			left = gTimerDrag.left + gTimerDrag.dx;
+			top = gTimerDrag.top + gTimerDrag.dy;
+		}
+		left = Math.max(viewport.left, Math.min(left, viewport.left + viewport.width - width));
+		top = Math.max(viewport.top, Math.min(top, viewport.top + viewport.height - height));
+		let snap = null;
+		if (group.dragging && !gTimerDrag.keyboard) {
+			snap = snapTimerPosition(left, top, width, height, viewport);
+			if (snap) {
+				left = snap.left;
+				top = snap.top;
+			}
+			gTimerDrag.timer.row.classList.toggle("leechblock-timer-snapping", !!snap);
+		}
+		element.style.left = left + "px";
+		element.style.top = top + "px";
+		element.scrollTop = group.atBottom ? element.scrollHeight : group.scrollTop;
+		group.scrollTop = element.scrollTop;
+		if (group.dragging) {
+			// Only explicit movement changes offsets; layout clamping never does.
+			let anchor = gTimerDrag.keyboard ? group.position.anchor
+					: snap ? snap.anchor : gTimerDrag.anchor;
+			let savedAnchorX = (Number(anchor) % 3) / 2;
+			let savedAnchorY = Math.floor(Number(anchor) / 3) / 2;
+			gTimerDrag.position = {
+				anchor,
+				x: left - viewport.left - (viewport.width - width) * savedAnchorX,
+				y: top - viewport.top - (viewport.height - height) * savedAnchorY
+			};
+		}
+	}
+	if (focusedHandle && focusedHandle.classList.contains("leechblock-timer-handle")
+			&& focusedHandle.isConnected && document.activeElement != focusedHandle) {
+		focusedHandle.focus({ preventScroll: true });
+	}
+}
+
+function scheduleTimerLayout() {
+	if (gTimerLayoutFrame === null) {
+		gTimerLayoutFrame = window.requestAnimationFrame(() => {
+			gTimerLayoutFrame = null;
+			renderTimers();
+		});
+	}
+}
+
+function onFullscreenChange() {
+	if (document.fullscreenElement && gTimerDrag) {
+		finishTimerDrag(!!gTimerDrag.keyboard);
+	} else {
+		renderTimers();
+	}
+}
+
+function nudgeTimer(event, timer) {
+	if (event.key == "Escape") {
+		event.preventDefault();
+		event.stopPropagation();
+		finishTimerDrag(!!(gTimerDrag && gTimerDrag.keyboard));
+		timer.handle.blur();
+		return;
+	}
+	if (event.altKey || event.ctrlKey || event.metaKey) return;
+	let dx = 0, dy = 0;
+	let step = event.shiftKey ? 10 : 1;
+	switch (event.key) {
+		case "ArrowLeft": dx = -step; break;
+		case "ArrowRight": dx = step; break;
+		case "ArrowUp": dy = -step; break;
+		case "ArrowDown": dy = step; break;
+		default: return;
+	}
+	event.preventDefault();
+	event.stopPropagation();
+	if (gTimerDrag && !gTimerDrag.keyboard) return;
+	let rect = timer.row.getBoundingClientRect();
+	if (!gTimerDrag) {
+		// Reuse drag geometry so detaching one row never jumps an entire stack.
+		gTimerDrag = {
+			timer, keyboard: true, pointerId: null, active: true,
+			position: effectiveTimerPosition(timer)
+		};
+		window.addEventListener("keyup", endTimerNudge, true);
+	}
+	gTimerDrag.left = rect.left;
+	gTimerDrag.top = rect.top;
+	gTimerDrag.dx = dx;
+	gTimerDrag.dy = dy;
+	renderTimers();
+}
+
+function endTimerNudge(event) {
+	if (gTimerDrag && gTimerDrag.keyboard && event.key.startsWith("Arrow")) {
+		event.preventDefault();
+		event.stopPropagation();
+		// A held key previews every repeat, but saves only once on release.
+		finishTimerDrag(true);
+	}
+}
+
+function startTimerDrag(event, timer) {
+	if (!event.isPrimary || event.button != 0 || (gTimerDrag && !gTimerDrag.keyboard)) {
+		return;
+	}
+	if (gTimerDrag) finishTimerDrag(true);
+	timer.handle.focus({ preventScroll: true });
+	let rect = timer.row.getBoundingClientRect();
+	let position = effectiveTimerPosition(timer);
+	gTimerDrag = {
+		timer, pointerId: event.pointerId, active: false,
+		startX: event.clientX, startY: event.clientY,
+		left: rect.left, top: rect.top, dx: 0, dy: 0,
+		position, anchor: position.anchor
+	};
+	window.addEventListener("pointermove", moveTimerDrag, true);
+	window.addEventListener("pointerup", endTimerDrag, true);
+	window.addEventListener("pointercancel", cancelTimerDrag, true);
+	window.addEventListener("lostpointercapture", lostTimerCapture, true);
+	window.addEventListener("blur", cancelTimerDrag);
+}
+
+function moveTimerDrag(event) {
+	let drag = gTimerDrag;
+	if (!drag || event.pointerId != drag.pointerId) {
+		return;
+	}
+	if (event.pointerType == "mouse" && event.buttons == 0) {
+		finishTimerDrag(false);
+		return;
+	}
+	drag.dx = event.clientX - drag.startX;
+	drag.dy = event.clientY - drag.startY;
+	if (!drag.active && Math.hypot(drag.dx, drag.dy) < 4) {
+		return;
+	}
+	if (!drag.active) {
+		let rect = drag.timer.row.getBoundingClientRect();
+		drag.left = rect.left;
+		drag.top = rect.top;
+		drag.active = true;
+		drag.timer.row.classList.add("leechblock-timer-dragging");
+		// Capture on a stable node: moving a row between stacks must not lose capture.
+		document.documentElement.setPointerCapture(drag.pointerId);
+	}
+	event.preventDefault();
+	event.stopPropagation();
+	renderTimers();
+}
+
+function endTimerDrag(event) {
+	if (gTimerDrag && event.pointerId == gTimerDrag.pointerId) {
+		finishTimerDrag(true);
+	}
+}
+
+function cancelTimerDrag(event) {
+	if (gTimerDrag && (event.pointerId === undefined || event.pointerId == gTimerDrag.pointerId)) {
+		finishTimerDrag(false);
+	}
+}
+
+function lostTimerCapture(event) {
+	if (gTimerDrag && event.pointerId == gTimerDrag.pointerId
+			&& !document.documentElement.hasPointerCapture(event.pointerId)) {
+		finishTimerDrag(false);
+	}
+}
+
+function finishTimerDrag(save) {
+	let drag = gTimerDrag;
+	if (!drag) {
+		return;
+	}
+	gTimerDrag = null;
+	window.removeEventListener("pointermove", moveTimerDrag, true);
+	window.removeEventListener("pointerup", endTimerDrag, true);
+	window.removeEventListener("pointercancel", cancelTimerDrag, true);
+	window.removeEventListener("lostpointercapture", lostTimerCapture, true);
+	window.removeEventListener("blur", cancelTimerDrag);
+	window.removeEventListener("keyup", endTimerNudge, true);
+	if (drag.pointerId !== null && document.documentElement.hasPointerCapture(drag.pointerId)) {
+		document.documentElement.releasePointerCapture(drag.pointerId);
+	}
+	drag.timer.row.classList.remove("leechblock-timer-dragging", "leechblock-timer-snapping");
+	if (drag.active && !drag.keyboard) {
+		drag.timer.suppressClickUntil = performance.now() + 500;
+	}
+	if (drag.active && save) {
+		let timer = drag.timer;
+		let pending = { position: drag.position, saved: null, confirmed: false };
+		timer.pending = pending;
+		// Keep the dropped position through stale ticks until the saved update arrives.
+		browser.runtime.sendMessage({
+			type: "timer-position", id: timer.data.id,
+			anchor: pending.position.anchor, x: pending.position.x, y: pending.position.y
+		}).then(response => {
+			if (timer.pending != pending) {
+				return; // A later move owns the presentation now.
+			}
+			pending.saved = !!(response && response.saved);
+			if (!pending.saved || pending.confirmed) {
+				timer.pending = null;
+			}
+			renderTimers();
+		}, () => {
+			if (timer.pending == pending) {
+				timer.pending = null;
+				renderTimers();
+			}
+		});
+	}
+	renderTimers();
 }
 
 // Show alert message
@@ -202,7 +585,7 @@ function handleMessage(message, sender, sendResponse) {
 			break;
 
 		case "timer":
-			updateTimer(message.timers, message.size, message.location);
+			updateTimer(message.timers);
 			break;
 
 	}
@@ -214,14 +597,21 @@ function onFocus(event) {
 }
 
 function onBlur(event) {
+	if (gTimerDrag && gTimerDrag.keyboard) finishTimerDrag(true);
 	browser.runtime.sendMessage({ type: "focus", focus: false });
 }
 
 function onPageHide(event) {
-	if (gTimer && gTimer.parentNode) {
-		gTimer.parentNode.removeChild(gTimer);
-		gTimer = null;
+	finishTimerDrag(!!(gTimerDrag && gTimerDrag.keyboard));
+	if (gTimerLayoutFrame !== null) {
+		window.cancelAnimationFrame(gTimerLayoutFrame);
+		gTimerLayoutFrame = null;
 	}
+	for (let group of gTimerGroups.values()) {
+		group.element.remove();
+	}
+	gTimerGroups.clear();
+	gTimers.clear();
 
 	if (gAlert && gAlert.parentNode) {
 		gAlert.parentNode.removeChild(gAlert);
@@ -236,3 +626,10 @@ notifyLoaded();
 window.addEventListener("focus", onFocus);
 window.addEventListener("blur", onBlur);
 window.addEventListener("pagehide", onPageHide);
+window.addEventListener("resize", scheduleTimerLayout);
+window.addEventListener("scroll", scheduleTimerLayout);
+document.addEventListener("fullscreenchange", onFullscreenChange);
+if (window.visualViewport) {
+	window.visualViewport.addEventListener("resize", scheduleTimerLayout);
+	window.visualViewport.addEventListener("scroll", scheduleTimerLayout);
+}

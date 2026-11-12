@@ -115,6 +115,11 @@ body {
 	justify-content: center;
 }
 
+#form-container-options {
+	max-width: 1160px;
+	margin: 0 auto;
+}
+
 #form {
   text-align: center;
 }
@@ -122,6 +127,11 @@ body {
 #tabs {
 	display: inline-block;
 	text-align: left;
+}
+
+#form-container-options #tabs {
+	box-sizing: border-box;
+	width: 100%;
 }
 
 #paneAbout {
@@ -152,4 +162,40 @@ body {
 
 #results {
 	font: normal 12px monospace;
+}
+
+.ui-widget .timer-offset {
+	width: 7em;
+}
+
+#tabs .ui-tabs-nav li[id^="tabBlockSet"]:not(.block-set-locked) .ui-tabs-anchor {
+	cursor: grab;
+}
+
+#tabs .ui-sortable-helper .ui-tabs-anchor {
+	cursor: grabbing;
+}
+
+#tabs .block-set-placeholder {
+	visibility: visible !important;
+	border: 1px dashed currentColor;
+	opacity: 0.5;
+}
+
+.block-set-menu {
+	position: fixed;
+	z-index: 1000;
+	padding: 4px;
+	box-shadow: 0 3px 12px #0004;
+}
+
+.block-set-menu[hidden] {
+	display: none;
+}
+
+.block-set-menu button {
+	display: block;
+	width: 100%;
+	padding: 6px 10px;
+	text-align: left;
 }

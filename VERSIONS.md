@@ -1,7 +1,18 @@
-# Unreleased
-* Show labeled countdowns for all applicable block sets in separate boxes, using their names and stacking the shortest countdown at the bottom.
+# Version 1.8.2 (private build)
+* Drag block-set tabs to reorder them, or right-click to duplicate or delete sets. Copies start with fresh counters. Preserve surviving sets' usage and timer identities, protect locked and last remaining sets, and commit changes through Save Options.
+* Show countdowns for all block sets with overlays enabled, using their names and stacking the shortest countdown at the bottom.
 * Keep long countdown stacks within the window, with scrolling that preserves the user's position.
 * Prepare a separate private add-on identity and bundle the matching official-release UI dependencies for complete Firefox packaging.
+* Add independent countdown visibility, sizes, nine anchor presets, and precise offsets to each block set, migrating legacy appearance without changing badge eligibility.
+* Save per-block drag placement across pages and restarts; keep double-click hiding local to the clicked timer and page.
+* Preserve grouped countdown ordering and scrolling while constraining timers to resized or zoomed viewports without overwriting saved placement.
+* Add a per-block countdown label toggle, enabled by default, with saved/exported settings and live overlay updates.
+* Add focusable countdown handles with a whole-timer focus ring, arrow-key nudging (1 pixel or 10 with Shift), and Escape to deselect. Save held-key movement once on release.
+* Restyle countdowns as compact capsules using LeechBlock's solid dark-gray (#222) background, with quieter handles, plain-language help, and vertically centered, baseline-aligned labels and regular-weight numerals.
+* Keep the options page centered in a 1160-pixel-wide column that shrinks to fit narrower windows.
+* Snap mouse-dragged timers to nine viewport presets and touching neighboring edges, without snapping keyboard nudges.
+* Default new countdown overlays to off and Medium size while preserving existing saved choices.
+* Hide countdown overlays during page or video fullscreen and restore them on exit without changing saved placement or pausing countdown updates.
 
 # Version 1.8 (27 Sep 2026)
 * Added Swedish localization (thanks to Jonatan Nyberg).

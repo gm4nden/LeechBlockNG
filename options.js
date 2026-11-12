@@ -24,6 +24,7 @@ var gIsAndroid = false;
 var gAccessConfirmed = false;
 var gAccessHashCode;
 var gFormHTML;
+var gBlockTabHTML, gBlockSetHTML;
 var gNumSets, gNumSetsMin;
 var gSetDisabled;
 var gSetOrdering, gSetReordered;
@@ -31,6 +32,8 @@ var gTabIndex = 0;
 var gNewOpen = true;
 var gSimplified = false;
 var gClockTimeOpts;
+var gStorageArea;
+var gStoredTimerIds = {};
 
 // Initialize form (with specified number of block sets)
 //
@@ -59,85 +62,16 @@ function initForm(numSets) {
 	$("#version").text(browser.runtime.getManifest().version);
 
 	// Use HTML for first block set to create other block sets
-	let tabHTML = $("#tabBlockSet1").html();
-	let setHTML = $("#blockSet1").html();
+	gBlockTabHTML = $("#tabBlockSet1").html();
+	gBlockSetHTML = $("#blockSet1").html();
 	for (let set = 2; set <= gNumSets; set++) {
-		let nextTabHTML = tabHTML
-				.replace(/(Block Set) 1/g, `$1 ${set}`)
-				.replace(/(id|href)="(#?\w+)1"/g, `$1="$2${set}"`);
-		let nextSetHTML = setHTML
-				.replace(/(id|for)="(\w+)1"/g, `$1="$2${set}"`);
-		$("#tabGeneral").before(`<li id="tabBlockSet${set}">${nextTabHTML}</li>`);
-		$("#paneGeneral").before(`<div id="blockSet${set}">${nextSetHTML}</div>`);
+		appendBlockSet(set);
 	}
 
 	// Set up JQuery UI widgets
 	$("#tabs").tabs({ activate: onActivate });
 	for (let set = 1; set <= gNumSets; set++) {
-		$(`#moveSetL${set}`).click(function (e) {
-			swapSets(set, set - 1);
-			$("#tabs").tabs("option", "active", set - 2);
-		});
-		$(`#moveSetR${set}`).click(function (e) {
-			swapSets(set, set + 1);
-			$("#tabs").tabs("option", "active", set);
-		});
-		$(`#simpOpts${set}`).click(function (e) { showSimplifiedOptions(true); });
-		$(`#fullOpts${set}`).click(function (e) { showSimplifiedOptions(false); });
-		$(`#setName${set}`).change(function (e) { updateBlockSetName(set, $(`#setName${set}`).val()); });
-		for (let name in SUB_OPTIONS) {
-			$(`#${name}${set}`).change(function (e) { updateSubOptions(set); });
-		}
-		$(`#allDay${set}`).click(function (e) { $(`#times${set}`).val(ALL_DAY_TIMES); });
-		$(`#blockURL${set}`).change(function (e) { updatePasswordPageOptions(set); });
-		$(`#defaultPage${set}`).click(function (e) {
-			$(`#blockURL${set}`).val(DEFAULT_BLOCK_URL);
-			updatePasswordPageOptions(set);
-		});
-		$(`#delayingPage${set}`).click(function (e) {
-			$(`#blockURL${set}`).val(DELAYED_BLOCK_URL);
-			updatePasswordPageOptions(set);
-		});
-		$(`#passwordPage${set}`).click(function (e) {
-			$(`#blockURL${set}`).val(PASSWORD_BLOCK_URL);
-			updatePasswordPageOptions(set);
-		});
-		$(`#blankPage${set}`).click(function (e) {
-			$(`#blockURL${set}`).val("about:blank");
-			updatePasswordPageOptions(set);
-		});
-		$(`#resetOpts${set}`).click(function (e) {
-			resetSetOptions(set);
-			$("#alertResetOptions").dialog("open");
-		});
-		$(`#showAdvOpts${set}`).click(function (e) {
-			$(`#showAdvOpts${set}`).css("display", "none");
-			$(`#advOpts${set}`).css("display", "block");
-		});
-		$(`#clearRegExpBlock${set}`).click(function (e) { $(`#regexpBlock${set}`).val(""); });
-		$(`#genRegExpBlock${set}`).click(function (e) {
-			let sites = $(`#sites${set}`).val();
-			let matchSubdomains = getElement("matchSubdomains").checked;
-			$(`#regexpBlock${set}`).val(getRegExpSites(sites, matchSubdomains).block);
-		});
-		$(`#clearRegExpAllow${set}`).click(function (e) { $(`#regexpAllow${set}`).val(""); });
-		$(`#genRegExpAllow${set}`).click(function (e) {
-			let sites = $(`#sites${set}`).val();
-			let matchSubdomains = getElement("matchSubdomains").checked;
-			$(`#regexpAllow${set}`).val(getRegExpSites(sites, matchSubdomains).allow);
-		});
-		$(`#clearRegExpKeyword${set}`).click(function (e) { $(`#regexpKeyword${set}`).val(""); });
-		$(`#genRegExpKeyword${set}`).click(function (e) {
-			let sites = $(`#sites${set}`).val();
-			let matchSubdomains = getElement("matchSubdomains").checked;
-			$(`#regexpKeyword${set}`).val(getRegExpSites(sites, matchSubdomains).keyword);
-		});
-		$(`#cancelLockdown${set}`).click(function (e) {
-			browser.runtime.sendMessage({ type: "lockdown", set: set });
-			this.disabled = true;
-			$("#alertLockdownCancel").dialog("open");
-		});
-		$(`#advOpts${set}`).css("display", "none");
+		initBlockSetControls(set);
 	}
 	$("#simpOptsGen").click(function (e) { showSimplifiedOptions(true); });
 	$("#fullOptsGen").click(function (e) { showSimplifiedOptions(false); });
@@ -156,6 +90,7 @@ function initForm(numSets) {
 	$("#saveOptions").click({ closeOptions: false }, saveOptions);
 	$("#saveOptionsClose").button();
 	$("#saveOptionsClose").click({ closeOptions: true }, saveOptions);
+	initBlockSetTabs();
 
 	if (gIsAndroid) {
 		// Hide sync options (sync storage not supported on Android yet)
@@ -180,6 +115,261 @@ function initForm(numSets) {
 	}
 }
 
+// Create a block set from the original, uninitialized markup.
+//
+function appendBlockSet(set) {
+	let tabHTML = gBlockTabHTML
+			.replace(/(Block Set) 1/g, `$1 ${set}`)
+			.replace(/(id|href)="(#?\w+)1"/g, `$1="$2${set}"`);
+	let setHTML = gBlockSetHTML
+			.replace(/(id|for|name|aria-describedby)="(\w+)1"/g, `$1="$2${set}"`);
+	$("#tabGeneral").before(`<li id="tabBlockSet${set}">${tabHTML}</li>`);
+	$("#paneGeneral").before(`<div id="blockSet${set}">${setHTML}</div>`);
+}
+
+function initBlockSetControls(set) {
+	$(`#moveSetL${set}`).click(function () {
+		swapSets(set, set - 1);
+		$("#tabs").tabs("option", "active", set - 2);
+	});
+	$(`#moveSetR${set}`).click(function () {
+		swapSets(set, set + 1);
+		$("#tabs").tabs("option", "active", set);
+	});
+	$(`#simpOpts${set}`).click(function () { showSimplifiedOptions(true); });
+	$(`#fullOpts${set}`).click(function () { showSimplifiedOptions(false); });
+	$(`#setName${set}`).change(function () { updateBlockSetName(set, this.value); });
+	for (let name in SUB_OPTIONS) {
+		$(`#${name}${set}`).change(function () { updateSubOptions(set); });
+	}
+	$(`#allDay${set}`).click(function () { $(`#times${set}`).val(ALL_DAY_TIMES); });
+	$(`#blockURL${set}`).change(function () { updatePasswordPageOptions(set); });
+	$(`#defaultPage${set}`).click(function () {
+		$(`#blockURL${set}`).val(DEFAULT_BLOCK_URL);
+		updatePasswordPageOptions(set);
+	});
+	$(`#delayingPage${set}`).click(function () {
+		$(`#blockURL${set}`).val(DELAYED_BLOCK_URL);
+		updatePasswordPageOptions(set);
+	});
+	$(`#passwordPage${set}`).click(function () {
+		$(`#blockURL${set}`).val(PASSWORD_BLOCK_URL);
+		updatePasswordPageOptions(set);
+	});
+	$(`#blankPage${set}`).click(function () {
+		$(`#blockURL${set}`).val("about:blank");
+		updatePasswordPageOptions(set);
+	});
+	$(`#resetOpts${set}`).click(function () {
+		resetSetOptions(set);
+		$("#alertResetOptions").dialog("open");
+	});
+	$(`#showAdvOpts${set}`).click(function () {
+		$(`#showAdvOpts${set}`).css("display", "none");
+		$(`#advOpts${set}`).css("display", "block");
+	});
+	for (let kind of ["Block", "Allow", "Keyword"]) {
+		$(`#clearRegExp${kind}${set}`).click(function () { $(`#regexp${kind}${set}`).val(""); });
+		$(`#genRegExp${kind}${set}`).click(function () {
+			let sites = $(`#sites${set}`).val();
+			let regexps = getRegExpSites(sites, getElement("matchSubdomains").checked);
+			$(`#regexp${kind}${set}`).val(regexps[kind.toLowerCase()]);
+		});
+	}
+	$(`#cancelLockdown${set}`).click(function () {
+		browser.runtime.sendMessage({ type: "lockdown", set: set });
+		this.disabled = true;
+		$("#alertLockdownCancel").dialog("open");
+	});
+	$(`#advOpts${set}`).css("display", "none");
+}
+
+// Dragging and the context menu share the existing staged save workflow.
+//
+function initBlockSetTabs() {
+	let nav = $("#tabs > ul");
+	let menu = getElement("blockSetMenu");
+	let duplicate = getElement("duplicateBlockSet");
+	let remove = getElement("deleteBlockSet");
+	let menuSet = null;
+	let menuLink = null;
+	menu.hidden = true;
+
+	function closeMenu(restoreFocus = false) {
+		menu.hidden = true;
+		if (menuLink) {
+			menuLink.setAttribute("aria-expanded", "false");
+			if (restoreFocus) menuLink.focus();
+		}
+		menuSet = null;
+	}
+
+	function openMenu(tab, x, y) {
+		closeMenu();
+		menuSet = +tab.id.slice(11);
+		menuLink = tab.querySelector("a");
+		menuLink.setAttribute("aria-expanded", "true");
+		duplicate.disabled = !canDuplicateSet(menuSet);
+		remove.disabled = !canDeleteSet(menuSet);
+		menu.hidden = false;
+		let bounds = menu.getBoundingClientRect();
+		menu.style.left = `${Math.max(4, Math.min(x, innerWidth - bounds.width - 4))}px`;
+		menu.style.top = `${Math.max(4, Math.min(y, innerHeight - bounds.height - 4))}px`;
+		(menu.querySelector("button:not(:disabled)") || menu).focus();
+	}
+
+	nav.sortable({
+		items: "> li[id^='tabBlockSet']:not(.block-set-locked)",
+		handle: "a",
+		helper: "clone",
+		distance: 6,
+		tolerance: "pointer",
+		containment: "parent",
+		placeholder: "block-set-placeholder",
+		forcePlaceholderSize: true,
+		start: function () { closeMenu(); },
+		stop: function (event, ui) {
+			let source = +ui.item.attr("id").slice(11);
+			let target = nav.children("li[id^='tabBlockSet']").index(ui.item) + 1;
+			// Panel IDs remain positional; move their contents, not their identities.
+			for (let set = 1; set <= gNumSets; set++) {
+				$("#tabGeneral").before($(`#tabBlockSet${set}`));
+			}
+			let low = Math.min(source, target);
+			let high = Math.max(source, target);
+			for (let set = low; set <= high; set++) {
+				if (gSetDisabled[set]) return;
+			}
+			let direction = Math.sign(target - source);
+			for (let set = source; set != target; set += direction) {
+				swapSets(set, set + direction);
+			}
+			$("#tabs").tabs("option", "active", target - 1);
+			$(`#tabBlockSet${target} a`).trigger("focus");
+		}
+	});
+	nav.on("contextmenu", "li[id^='tabBlockSet']", function (event) {
+		event.preventDefault();
+		let bounds = this.getBoundingClientRect();
+		openMenu(this, event.clientX || bounds.left, event.clientY || bounds.bottom);
+	});
+	nav.on("keydown", "li[id^='tabBlockSet']", function (event) {
+		if (event.key == "ContextMenu" || (event.shiftKey && event.key == "F10")) {
+			event.preventDefault();
+			let bounds = this.getBoundingClientRect();
+			openMenu(this, bounds.left, bounds.bottom);
+		}
+	});
+	$(duplicate).off(".blockSetMenu").on("click.blockSetMenu", function () {
+		let set = menuSet;
+		closeMenu();
+		duplicateSet(set);
+	});
+	$(remove).off(".blockSetMenu").on("click.blockSetMenu", function () {
+		let set = menuSet;
+		closeMenu();
+		deleteSet(set);
+	});
+	$(menu).off(".blockSetMenu").on("keydown.blockSetMenu", function (event) {
+		if (event.key == "Escape" || event.key == "Tab") {
+			if (event.key == "Escape") event.preventDefault();
+			closeMenu(true);
+		} else if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
+			event.preventDefault();
+			let items = Array.from(menu.querySelectorAll("button:not(:disabled)"));
+			if (!items.length) return;
+			let index = items.indexOf(document.activeElement);
+			if (event.key == "Home") index = 0;
+			else if (event.key == "End") index = items.length - 1;
+			else index = (index + (event.key == "ArrowDown" ? 1 : -1) + items.length) % items.length;
+			items[index].focus();
+		}
+	}).on("focusout.blockSetMenu", function (event) {
+		if (!menu.contains(event.relatedTarget)) closeMenu();
+	});
+	$(document).off("pointerdown.blockSetMenu").on("pointerdown.blockSetMenu", function (event) {
+		if (!menu.contains(event.target)) closeMenu();
+	});
+	$(window).off(".blockSetMenu").on("resize.blockSetMenu scroll.blockSetMenu", function () {
+		closeMenu();
+	});
+}
+
+function canDuplicateSet(set) {
+	return set >= 1 && set <= gNumSets && !gSetDisabled[set]
+			&& !getElement("numSets").disabled && gNumSets < MAX_SETS;
+}
+
+function duplicateSet(source) {
+	if (!canDuplicateSet(source)) return;
+
+	let target = ++gNumSets;
+	appendBlockSet(target);
+	gSetDisabled[target] = false;
+	// Zero denotes a new set, not another reference to the source's counters.
+	gSetOrdering[target] = 0;
+	gSetReordered = true;
+	initBlockSetControls(target);
+	for (let name in PER_SET_OPTIONS) {
+		let { type, id } = PER_SET_OPTIONS[name];
+		if (type == "array") {
+			for (let i = 0; i < PER_SET_OPTIONS[name].def.length; i++) {
+				getElement(`${id}${i}${target}`).checked = getElement(`${id}${i}${source}`).checked;
+			}
+		} else {
+			let from = getElement(`${id}${source}`);
+			let to = getElement(`${id}${target}`);
+			if (name == "conjMode") to.selectedIndex = from.selectedIndex;
+			else if (type == "boolean") to.checked = from.checked;
+			else to.value = from.value;
+		}
+	}
+	getElement(`timerId${target}`).value = crypto.randomUUID();
+	let name = getElement(`setName${source}`).value || `Block Set ${source}`;
+	getElement(`setName${target}`).value = `${name} (copy)`;
+	updateBlockSetName(target, getElement(`setName${target}`).value);
+	updatePasswordPageOptions(target);
+	updateSubOptions(target);
+	if (gIsAndroid) disableNonAndroidOptions(target);
+	getElement(`cancelLockdown${target}`).disabled = true;
+	if (+getElement("numSets").value < target) getElement("numSets").value = target;
+	showSimplifiedOptions(gSimplified);
+	$("#tabs").tabs("refresh");
+	$("#tabs > ul").sortable("refresh");
+	updateMoveSetButtons();
+	$("#tabs").tabs("option", "active", target - 1);
+	$(`#tabBlockSet${target} a`).trigger("focus");
+}
+
+function canDeleteSet(set) {
+	return set >= 1 && set <= gNumSets && gNumSets > 1
+			&& !getElement("numSets").disabled
+			&& !gSetDisabled.slice(set, gNumSets + 1).some(Boolean);
+}
+
+function deleteSet(set) {
+	if (!canDeleteSet(set)) return;
+
+	let active = $("#tabs").tabs("option", "active");
+	for (let next = set; next < gNumSets; next++) {
+		swapSets(next, next + 1);
+	}
+	$(`#tabBlockSet${gNumSets}, #blockSet${gNumSets}`).remove();
+	// Keep the old extent for cleanup, but never reuse a removed set's counters.
+	gSetOrdering[gNumSets] = 0;
+	gSetReordered = true;
+	gNumSets--;
+	let count = getElement("numSets");
+	count.value = Math.max(gNumSets, +count.value - 1);
+	if (active >= set) active--;
+	else if (active == set - 1) active = Math.min(active, gNumSets - 1);
+	$("#tabs").tabs("refresh");
+	$("#tabs > ul").sortable("refresh");
+	updateMoveSetButtons();
+	$("#tabs").tabs("option", "active", active);
+	$("#tabs > ul .ui-tabs-active a").trigger("focus");
+}
+
 // Swap two sets
 //
 function swapSets(set1, set2) {
@@ -195,6 +385,11 @@ function swapSets(set1, set2) {
 	updateMoveSetButtons();
 	updateBlockSetName(set1, $(`#setName${set1}`).val());
 	updateBlockSetName(set2, $(`#setName${set2}`).val());
+	for (let set of [set1, set2]) {
+		updatePasswordPageOptions(set);
+		updateSubOptions(set);
+		if (gIsAndroid) disableNonAndroidOptions(set);
+	}
 	$(`#showAdvOpts${set1}`).css("display", "initial");
 	$(`#showAdvOpts${set2}`).css("display", "initial");
 	$(`#advOpts${set1}`).css("display", "none");	
@@ -305,6 +500,15 @@ function saveOptions(event) {
 			$(`#blockURL${set}`).focus();
 			$("#alertBadBlockURL").dialog("open");
 			return false;
+		}
+		for (let name of ["timerOffsetX", "timerOffsetY"]) {
+			let input = getElement(`${name}${set}`);
+			if (!checkTimerOffsetFormat(input.value)) {
+				$("#tabs").tabs("option", "active", (set - 1));
+				input.reportValidity();
+				input.focus();
+				return false;
+			}
 		}
 	}
 
@@ -450,6 +654,21 @@ function saveOptions(event) {
 		needHistoryPerm ||= options[`addHistory${set}`];
 	}
 
+	// Give newly added sets a persistent identity before their first reload.
+	for (let set = gNumSets + 1; set <= Math.min(MAX_SETS, +numSets); set++) {
+		// Adding sets alongside a staged deletion must not revive discarded slots.
+		if (gSetOrdering.length > gNumSets + 1) {
+			for (let name in PER_SET_OPTIONS) {
+				let def = PER_SET_OPTIONS[name].def;
+				options[`${name}${set}`] = Array.isArray(def) ? def.slice() : def;
+			}
+			for (let name of ["blockRE", "allowRE", "referRE", "keywordRE"]) {
+				options[`${name}${set}`] = "";
+			}
+		}
+		options[`timerId${set}`] = crypto.randomUUID();
+	}
+
 	if (!browser.history && needHistoryPerm) {
 		// Request permission to access browser history
 		browser.permissions.request({ permissions: ["history"] });
@@ -465,27 +684,21 @@ function saveOptions(event) {
 	if (options["sync"]) {
 		// Set sync option in local storage and all options in sync storage
 		browser.storage.local.set({ sync: true });
-		browser.storage.sync.set(options).then(
-			function () {
-				browser.runtime.sendMessage(message);
-				$("#form").hide({ effect: "fade", complete: complete });
-			},
-			function (error) { warn("Cannot set options: " + error); }
-		);
+		browser.storage.sync.set(options).then(async function () {
+			await browser.runtime.sendMessage(message);
+			$("#form").hide({ effect: "fade", complete: complete });
+		}).catch(function (error) { warn("Cannot set options: " + error); });
 	} else {
 		// Export options to sync storage if selected
 		if (options["autoExportSync"] && !gIsAndroid) {
-			exportOptionsSync(); // no event passed, so dialogs suppressed
+			exportOptionsSync(undefined, options); // no event passed, so dialogs suppressed
 		}
 
 		// Set all options in local storage
-		browser.storage.local.set(options).then(
-			function () {
-				browser.runtime.sendMessage(message);
-				$("#form").hide({ effect: "fade", complete: complete });
-			},
-			function (error) { warn("Cannot set options: " + error); }
-		);
+		browser.storage.local.set(options).then(async function () {
+			await browser.runtime.sendMessage(message);
+			$("#form").hide({ effect: "fade", complete: complete });
+		}).catch(function (error) { warn("Cannot set options: " + error); });
 	}
 
 	return true;
@@ -507,9 +720,11 @@ function retrieveOptions() {
 
 	function onGotSync(options) {
 		if(options["sync"]) {
+			gStorageArea = "sync";
 			// Get all options from sync storage
 			browser.storage.sync.get().then(onGot, onError);
 		} else {
+			gStorageArea = "local";
 			// Get all options from local storage
 			browser.storage.local.get().then(onGot, onError);
 		}
@@ -518,6 +733,10 @@ function retrieveOptions() {
 	function onGot(options) {
 		cleanOptions(options);
 		cleanTimeData(options);
+		gStoredTimerIds = {};
+		for (let set = 1; set <= +options.numSets; set++) {
+			gStoredTimerIds[set] = options[`timerId${set}`];
+		}
 
 		// Initialize form
 		initForm(options["numSets"]);
@@ -883,6 +1102,7 @@ function compileExportOptions(passwords) {
 // Apply imported options
 //
 function applyImportOptions(options) {
+	cleanOptions(options);
 	// Initialize form
 	initForm(options["numSets"]);
 
@@ -943,6 +1163,8 @@ function applyImportOptions(options) {
 			}
 		}
 	}
+	showSimplifiedOptions(gSimplified);
+	updateMoveSetButtons();
 }
 
 // Download blob file
@@ -1002,24 +1224,34 @@ function importOptions() {
 			return;
 		}
 
-		// Extract options from text
-		let regexp = /^(\w+)=(.*)$/;
-		let lines = text.split(/[\n\r]+/);
+		// Accept both exported text and JSON options.
 		let options = {};
 		let hasOptions = false;
-		for (let line of lines) {
-			let results = regexp.exec(line);
-			if (results) {
-				let option = results[1];
-				let value = results[2];
-				if (/^days\d+$/.test(option)) {
-					options[option] = decodeDays(value);
-				} else if (/^(true|false)$/.test(value)) {
-					options[option] = isTrue(value);
-				} else {
-					options[option] = value;
+		if (text.trimStart().startsWith("{")) {
+			try {
+				options = JSON.parse(text);
+				hasOptions = options !== null && typeof options == "object"
+						&& !Array.isArray(options) && Object.keys(options).length > 0;
+			} catch (error) {
+				$("#alertImportError").dialog("open");
+				return;
+			}
+		} else {
+			let regexp = /^(\w+)=(.*)$/;
+			for (let line of text.split(/[\n\r]+/)) {
+				let results = regexp.exec(line);
+				if (results) {
+					let option = results[1];
+					let value = results[2];
+					if (/^days\d+$/.test(option)) {
+						options[option] = decodeDays(value);
+					} else if (/^(true|false)$/.test(value)) {
+						options[option] = isTrue(value);
+					} else {
+						options[option] = value;
+					}
+					hasOptions = true;
 				}
-				hasOptions = true;
 			}
 		}
 
@@ -1036,7 +1268,6 @@ function importOptions() {
 			options["orp"] = getElement("overridePassword").value;
 		}
 
-		cleanOptions(options);
 		applyImportOptions(options);
 
 		$("#tabs").tabs("option", "active", gNumSets);
@@ -1064,8 +1295,8 @@ function exportOptionsJSON() {
 
 // Export options to sync storage
 //
-function exportOptionsSync(event) {
-	let options = compileExportOptions(true);
+function exportOptionsSync(event, options) {
+	options = options || compileExportOptions(true);
 
 	browser.storage.sync.set(options).then(onSuccess, onError);
 
@@ -1089,7 +1320,6 @@ function importOptionsSync(event) {
 	browser.storage.sync.get().then(onGot, onError);
 
 	function onGot(options) {
-		cleanOptions(options);
 		applyImportOptions(options);
 
 		if (event) {
@@ -1172,6 +1402,8 @@ function resetSetOptions(set) {
 
 	// Restore per-set options
 	for (let name in PER_SET_OPTIONS) {
+		// Reset presentation, but keep this block set's persistent identity.
+		if (name == "timerId") continue;
 		let type = PER_SET_OPTIONS[name].type;
 		let id = PER_SET_OPTIONS[name].id;
 		let val = PER_SET_OPTIONS[name].def;
@@ -1296,6 +1528,13 @@ function updateMoveSetButtons() {
 		// Move-right button
 		let msr_disabled = (set == gNumSets || gSetDisabled[set] || gSetDisabled[set + 1]);
 		getElement(`moveSetR${set}`).disabled = msr_disabled;
+		let tab = getElement(`tabBlockSet${set}`);
+		tab.classList.toggle("block-set-locked", gSetDisabled[set]);
+		let link = tab.querySelector("a");
+		link.title = gSetDisabled[set] ? "This block set is locked."
+				: "Drag to reorder. Right-click for set actions.";
+		link.setAttribute("aria-haspopup", "menu");
+		link.setAttribute("aria-controls", "blockSetMenu");
 	}
 }
 
@@ -1355,6 +1594,31 @@ function handleKeyDown(event) {
 	}
 }
 
+// Reflect saved drag positions without reloading the form or losing other edits.
+//
+function updateSavedTimerPositions(changes, areaName) {
+	if (areaName != gStorageArea) return;
+
+	for (let key in changes) {
+		let match = /^timerId(\d+)$/.exec(key);
+		if (match) gStoredTimerIds[match[1]] = changes[key].newValue;
+	}
+	for (let key in changes) {
+		let match = /^(timerAnchor|timerOffsetX|timerOffsetY)(\d+)$/.exec(key);
+		if (!match) continue;
+		let id = gStoredTimerIds[match[2]];
+		let value = changes[key].newValue;
+		if (!id || typeof value != "string") continue;
+		if (match[1] == "timerAnchor" ? !/^[0-8]$/.test(value) : !checkTimerOffsetFormat(value)) continue;
+		for (let set = 1; set <= gNumSets; set++) {
+			if (getElement(`timerId${set}`).value == id) {
+				getElement(`${match[1]}${set}`).value = match[1] == "timerAnchor" ? value : String(Number(value));
+				break;
+			}
+		}
+	}
+}
+
 /*** STARTUP CODE BEGINS HERE ***/
 
 browser.runtime.getPlatformInfo().then(
@@ -1381,3 +1645,5 @@ initAccessControlPrompt("promptAccessCode");
 document.addEventListener("DOMContentLoaded", retrieveOptions);
 
 window.addEventListener("keydown", handleKeyDown);
+
+browser.storage.onChanged.addListener(updateSavedTimerPositions);

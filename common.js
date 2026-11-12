@@ -78,6 +78,13 @@ const PER_SET_OPTIONS = {
 	prevOverride: { type: "boolean", def: false, id: "prevOverride" },
 	disable: { type: "boolean", def: false, id: "disable" },
 	showTimer: { type: "boolean", def: true, id: "showTimer" },
+	timerVisible: { type: "boolean", def: false, id: "timerVisible" },
+	timerLabel: { type: "boolean", def: true, id: "timerLabel" },
+	timerSize: { type: "string", def: "1", id: "timerSize" },
+	timerAnchor: { type: "string", def: "0", id: "timerAnchor" },
+	timerOffsetX: { type: "string", def: "2", id: "timerOffsetX" },
+	timerOffsetY: { type: "string", def: "2", id: "timerOffsetY" },
+	timerId: { type: "string", def: "", id: "timerId" },
 	allowRefers: { type: "boolean", def: false, id: "allowRefers" },
 	allowKeywords: { type: "boolean", def: false, id: "allowKeywords" },
 	waitSecs: { type: "string", def: "", id: "waitSecs" },
@@ -99,9 +106,6 @@ const GENERAL_OPTIONS = {
 	password: { type: "string", def: "", id: "accessPassword" }, // default: blank
 	hpp: { type: "boolean", def: true, id: "hidePassword" }, // default: hidden
 	apt: { type: "string", def: "", id: "accessPreventTimes" }, // default: blank
-	timerVisible: { type: "boolean", def: true, id: "timerVisible" }, // default: visible
-	timerSize: { type: "string", def: "1", id: "timerSize" }, // default: medium
-	timerLocation: { type: "string", def: "0", id: "timerLocation" }, // default: top left
 	timerMaxHours: { type: "string", def: "24", id: "timerMaxHours" }, // default: 24 hours
 	timerBadge: { type: "boolean", def: true, id: "timerBadge" }, // default: enabled
 	orm: { type: "string", def: "", id: "overrideMins" }, // default: no prespecified override
@@ -150,19 +154,49 @@ function listObjectProperties(obj, name) {
 // Clean options (check types and set default values where needed)
 //
 function cleanOptions(options) {
+	// Capture legacy presentation before filling defaults. Explicit per-set values win.
+	let hasLegacyPresentation = options.timerVisible !== undefined
+			|| options.timerSize !== undefined || options.timerLocation !== undefined;
+	let legacyVisible = typeof options.timerVisible == "boolean" ? options.timerVisible : true;
+	let legacySize = /^[0-3]$/.test(options.timerSize) ? options.timerSize : "1";
+	let legacyCorner = typeof options.timerLocation == "string" && /^[0-3]$/.test(options.timerLocation)
+			? +options.timerLocation : 0;
+	let legacyAnchors = ["0", "2", "8", "6"];
+
 	// General options
 	for (let name in GENERAL_OPTIONS) {
 		let type = GENERAL_OPTIONS[name].type;
 		let def = GENERAL_OPTIONS[name].def;
-		if (typeof options[`${name}`] != type) {
-			options[`${name}`] = def;
+		if (typeof options[name] != type) {
+			options[name] = def;
 		}
 	}
 
 	// Clean number of block sets
 	let numSets = +options["numSets"];
+	if (!Number.isFinite(numSets)) numSets = +GENERAL_OPTIONS.numSets.def;
 	numSets = Math.max(1, Math.min(MAX_SETS, Math.floor(numSets)));
 	options["numSets"] = numSets.toString();
+
+	for (let set = 1; set <= numSets; set++) {
+		let migrated = {
+			timerVisible: hasLegacyPresentation || typeof options[`showTimer${set}`] == "boolean"
+					? legacyVisible && options[`showTimer${set}`] !== false
+					: PER_SET_OPTIONS.timerVisible.def,
+			timerSize: legacySize,
+			timerAnchor: legacyAnchors[legacyCorner],
+			timerOffsetX: (legacyCorner == 1 || legacyCorner == 2) ? "-2" : "2",
+			timerOffsetY: (legacyCorner == 2 || legacyCorner == 3) ? "-2" : "2"
+		};
+		for (let name in migrated) {
+			if (options[`${name}${set}`] === undefined) {
+				options[`${name}${set}`] = migrated[name];
+			}
+		}
+	}
+	delete options.timerVisible;
+	delete options.timerSize;
+	delete options.timerLocation;
 
 	// Per-set options
 	for (let name in PER_SET_OPTIONS) {
@@ -178,6 +212,38 @@ function cleanOptions(options) {
 			}
 		}
 	}
+
+	let timerIds = new Set();
+	for (let set = 1; set <= numSets; set++) {
+		for (let [name, pattern] of [["timerSize", /^[0-3]$/], ["timerAnchor", /^[0-8]$/]]) {
+			if (!pattern.test(options[`${name}${set}`])) {
+				options[`${name}${set}`] = PER_SET_OPTIONS[name].def;
+			}
+		}
+		for (let name of ["timerOffsetX", "timerOffsetY"]) {
+			if (!checkTimerOffsetFormat(options[`${name}${set}`])) {
+				options[`${name}${set}`] = PER_SET_OPTIONS[name].def;
+			} else {
+				options[`${name}${set}`] = String(Number(options[`${name}${set}`]));
+			}
+		}
+		let id = options[`timerId${set}`];
+		if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)
+				|| timerIds.has(id.toLowerCase())) {
+			id = crypto.randomUUID();
+			options[`timerId${set}`] = id;
+		}
+		timerIds.add(id.toLowerCase());
+	}
+}
+
+// Timer offsets accept signed, finite pixel values, including fractional pixels.
+//
+function checkTimerOffsetFormat(value) {
+	return typeof value == "string"
+			&& /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value)
+			&& Number.isFinite(Number(value))
+			&& Math.abs(Number(value)) <= 1000000;
 }
 
 // Clean time data
