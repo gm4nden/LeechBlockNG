@@ -1,3 +1,9 @@
+# Version 1.8.4 (private build)
+* Require Firefox 142 or newer on desktop and Android to match the privacy declaration and optional-permission API support. Keep the private add-on ID introduced in 1.8.3.
+
+# Version 1.8.3 (private build)
+* Replace the deleted private add-on's ID with a fresh identity for a new Mozilla registration. Export and import settings when switching; this installs as a separate extension.
+
 # Version 1.8.2 (private build)
 * Drag block-set tabs to reorder them, or right-click to duplicate or delete sets. Copies start with fresh counters. Preserve surviving sets' usage and timer identities, protect locked and last remaining sets, and commit changes through Save Options.
 * Show countdowns for all block sets with overlays enabled, using their names and stacking the shortest countdown at the bottom.

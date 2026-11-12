@@ -19,11 +19,11 @@
 
 	"browser_specific_settings": {
 		"gecko": {
-			"id": "{dd6ccb2b-d327-4681-abe3-da5d4bed715d}",
+			"id": "{812249fc-1116-4407-9aae-02ac7dcb2946}",
 			"data_collection_permissions": {
 				"required": ["none"]
 			},
-			"strict_min_version": "109.0"
+			"strict_min_version": "142.0"
 		}
 	},
 
@@ -109,6 +109,6 @@
 		"webNavigation"
 	],
 
-	"version": "1.8.2"
+	"version": "1.8.4"
 
 }

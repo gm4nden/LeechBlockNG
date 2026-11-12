@@ -46,10 +46,14 @@ Run migration regression checks with `node --test tests/timer-options.test.js`.
 
 This fork is named **LeechBlock NG (Private)** and has a separate add-on ID. Keep that ID unchanged for future updates so the private extension retains its settings. Increase the manifest version for each new signed build.
 
+Version 1.8.3 uses a fresh add-on ID because the previous private registration was deleted; Mozilla does not allow deleted IDs to be reused. Firefox treats it as a new extension. Export settings from the old private extension before switching, then import them using the steps below; usage statistics and current counters do not transfer.
+
+Version 1.8.4 and later require Firefox 142 or newer, including Firefox for Android, to match the privacy declaration and optional-permission APIs used by this build.
+
 Build the unsigned package:
 
 ```sh
-npx --yes web-ext@10.7.0 build --source-dir . --artifacts-dir dist --filename leechblock-ng-private-1.8.2-unsigned.xpi --ignore-files "dist/**" "tests/**" ".git/**" ".gitignore" ".gitattributes" README.md VERSIONS.md "*.bat" "*.xlsx"
+npx --yes web-ext@10.7.0 build --source-dir . --artifacts-dir dist --filename leechblock-ng-private-1.8.4-unsigned.xpi --ignore-files "dist/**" "tests/**" ".git/**" ".gitignore" ".gitattributes" README.md VERSIONS.md "*.bat" "*.xlsx"
 ```
 
 Standard Firefox requires [Mozilla signing](https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/) for permanent installation. Submit this package through your Mozilla developer account and choose **On your own** (unlisted/self-distributed), not a public listing. Install the resulting signed `.xpi` using **about:addons → gear menu → Install Add-on From File**.
