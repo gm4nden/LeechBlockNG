@@ -51,7 +51,8 @@ function initTab(id) {
 			audible: false,
 			focused: false,
 			loaded: false,
-			loadedTime: 0
+			loadedTime: 0,
+			timers: []
 		};
 		return true;
 	}
@@ -507,6 +508,7 @@ function checkTab(id, isBeforeNav, isRepeat) {
 	gTabs[id].secsLeft = Infinity;
 	gTabs[id].secsLeftSet = 0;
 	gTabs[id].showTimer = false;
+	gTabs[id].timers = [];
 
 	for (let set = 1; set <= gNumSets; set++) {
 		// Do nothing if set is disabled
@@ -519,6 +521,11 @@ function checkTab(id, isBeforeNav, isRepeat) {
 				gTabs[id].secsLeft = secsLeft;
 				gTabs[id].secsLeftSet = set;
 				gTabs[id].showTimer = gOptions[`showTimer${set}`];
+				gTabs[id].timers.push({
+					set: set,
+					secsLeft: secsLeft,
+					showTimer: gTabs[id].showTimer
+				});
 			}
 			continue;
 		}
@@ -809,6 +816,11 @@ function checkTab(id, isBeforeNav, isRepeat) {
 			if (override) {
 				secsLeft = Math.max(secsLeft, overrideEndTime - now);
 			}
+			gTabs[id].timers.push({
+				set: set,
+				secsLeft: secsLeft,
+				showTimer: showTimer
+			});
 			if (secsLeft < gTabs[id].secsLeft) {
 				gTabs[id].secsLeft = secsLeft;
 				gTabs[id].secsLeftSet = set;
@@ -1057,22 +1069,22 @@ function updateTimer(id) {
 	let showTimer = gTabs[id].showTimer;
 
 	let timerMaxHours = gOptions["timerMaxHours"];
-	let timerVisible = gOptions["timerVisible"]
-			&& showTimer
-			&& secsLeft != Infinity
-			&& (!timerMaxHours || (secsLeft < timerMaxHours * 3600));
+	let timers = gOptions["timerVisible"] ? gTabs[id].timers
+			.filter(timer => timer.showTimer && timer.secsLeft != Infinity
+					&& (!timerMaxHours || timer.secsLeft < timerMaxHours * 3600))
+			.sort((a, b) => b.secsLeft - a.secsLeft || a.set - b.set)
+			.map(timer => ({
+				name: gOptions[`setName${timer.set}`] || `Block Set ${timer.set}`,
+				text: formatTime(timer.secsLeft)
+			})) : [];
 
 	// Send message to tab
 	let message = {
 		type: "timer",
+		timers: timers,
 		size: gOptions["timerSize"],
 		location: gOptions["timerLocation"]
 	};
-	if (timerVisible) {
-		message.text = formatTime(secsLeft); // show timer with time left
-	} else {
-		message.text = null; // hide timer
-	}
 	browser.tabs.sendMessage(id, message).catch(function (error) {});
 
 	// Set tooltip

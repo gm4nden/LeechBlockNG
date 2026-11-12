@@ -19,7 +19,7 @@
 
 	"browser_specific_settings": {
 		"gecko": {
-			"id": "leechblockng@proginosko.com",
+			"id": "{dd6ccb2b-d327-4681-abe3-da5d4bed715d}",
 			"data_collection_permissions": {
 				"required": ["none"]
 			},
@@ -89,7 +89,7 @@
 
 	"manifest_version": 3,
 
-	"name": "__MSG_extensionName__",
+	"name": "__MSG_extensionName__ (Private)",
 
 	"options_ui": {
 		"page": "options.html",
@@ -109,6 +109,6 @@
 		"webNavigation"
 	],
 
-	"version": "1.8"
+	"version": "1.8.1"
 
 }

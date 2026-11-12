@@ -1,3 +1,8 @@
+# Unreleased
+* Show labeled countdowns for all applicable block sets in separate boxes, using their names and stacking the shortest countdown at the bottom.
+* Keep long countdown stacks within the window, with scrolling that preserves the user's position.
+* Prepare a separate private add-on identity and bundle the matching official-release UI dependencies for complete Firefox packaging.
+
 # Version 1.8 (27 Sep 2026)
 * Added Swedish localization (thanks to Jonatan Nyberg).
 * Added Simplified Chinese localization (thanks to lostwangwang).

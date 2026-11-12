@@ -8,17 +8,44 @@
 	left: 0px;
 	right: auto;
 	margin: 2px;
-	padding: 4px 4px 2px 4px;
-	background: #fff;
-	color: #000;
-	border: 1px solid #000;
-	border-radius: 4px;
+	max-width: calc(100vw - 14px);
+	max-height: calc(100vh - 14px);
+	overflow-y: auto;
 	font-size: 12px;
 	font-style: normal !important;
 	font-family: "Lucida Console", Monaco, monospace !important;
 	line-height: normal !important;
 	user-select: none;
 	-moz-user-select: none;
+}
+
+.leechblock-timer-row {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 4px 4px 2px 4px;
+	background: #fff;
+	color: #000;
+	border: 1px solid #000;
+	border-radius: 4px;
+}
+
+.leechblock-timer-row + .leechblock-timer-row {
+	margin-top: 4px;
+}
+
+.leechblock-timer-name {
+	min-width: 0;
+	max-width: 16em;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.leechblock-timer-time {
+	flex-shrink: 0;
+	white-space: nowrap;
 }
 
 @media print {

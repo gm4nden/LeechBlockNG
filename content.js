@@ -26,8 +26,8 @@ function notifyLoaded() {
 
 // Update timer
 //
-function updateTimer(text, size, location) {
-	if (!text) {
+function updateTimer(timers, size, location) {
+	if (timers.length == 0) {
 		if (gTimer) {
 			// Hide timer
 			gTimer.hidden = true;
@@ -45,8 +45,31 @@ function updateTimer(text, size, location) {
 			document.documentElement.appendChild(gTimer);
 		}
 
-		// Set text
-		gTimer.innerText = text;
+		// Keep the shortest countdown visible unless the user has scrolled up
+		let atBottom = gTimer.scrollTop + gTimer.clientHeight >= gTimer.scrollHeight - 1;
+
+		// Update timer rows in countdown order
+		for (let i = 0; i < timers.length; i++) {
+			let row = gTimer.children[i];
+			if (!row) {
+				row = document.createElement("div");
+				row.setAttribute("class", "leechblock-timer-row");
+				let name = document.createElement("span");
+				name.setAttribute("class", "leechblock-timer-name");
+				row.appendChild(name);
+				let time = document.createElement("span");
+				time.setAttribute("class", "leechblock-timer-time");
+				row.appendChild(time);
+				gTimer.appendChild(row);
+			}
+			if (row.children[0].textContent != timers[i].name) {
+				row.children[0].textContent = timers[i].name;
+			}
+			row.children[1].textContent = timers[i].text;
+		}
+		while (gTimer.children.length > timers.length) {
+			gTimer.lastElementChild.remove();
+		}
 
 		// Set size
 		if (size >= 0 && size < TIMER_SIZES.length) {
@@ -63,6 +86,9 @@ function updateTimer(text, size, location) {
 
 		// Show timer
 		gTimer.hidden = false;
+		if (atBottom) {
+			gTimer.scrollTop = gTimer.scrollHeight;
+		}
 	}
 }
 
@@ -176,7 +202,7 @@ function handleMessage(message, sender, sendResponse) {
 			break;
 
 		case "timer":
-			updateTimer(message.text, message.size, message.location);
+			updateTimer(message.timers, message.size, message.location);
 			break;
 
 	}
