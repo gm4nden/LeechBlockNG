@@ -71,10 +71,14 @@ function renderNav() {
 function clockRefresh() {
 	const state=workspace ? windowState(saved().protection,clock) : null;
 	const time=`${DAYS[dayNumber(clock)]} · ${clockTime(clock,clock%60 !== 0)}`;
-	const label=live && connectionError ? 'Settings status unavailable' : live && liveLabel ? liveLabel : state?.label || 'Settings locked';
+	const gated=challengeLocked(), partialLock=liveLockedSurfaces.size>0 || liveLockedSites.size>0 || lockedRuleIds.size>0;
+	let label=liveLabel || state?.label;
+	if (connectionError) label='Settings status unavailable';
+	else if (gated) label=liveReadReason || 'Settings locked';
+	else if (!saved().protection.enabled) label=partialLock ? 'Some settings locked' : 'Settings unlocked';
 	if ($('clock-now').textContent!==time) $('clock-now').textContent=time;
 	if ($('window-status').textContent!==label) $('window-status').textContent=label;
-	$('window-status').closest('section').dataset.locked=String(!!connectionError || challengeLocked() || !state?.open || liveLockedSurfaces.size>0);
+	$('window-status').closest('section').dataset.locked=String(!!connectionError || gated || !state?.open || partialLock);
 	if (!live) {
 		$('clock-day').value=dayNumber(clock); $('clock-time').value=clockTime(clock,true);
 		$('next-boundary').textContent=state.open ? 'Move to closing' : 'Move to next opening'; $('next-boundary').disabled=state.next === null;

@@ -596,11 +596,15 @@ function pauseWebsiteMedia(url) {
 }
 
 function restoreWebsiteMedia(message) {
-	if (message.url !== document.URL) return false;
+	// At document_start the player may still be initializing or replacing its
+	// media elements. Leave the handoff with the background until parsing ends.
+	if (message.url !== document.URL || document.readyState === "loading") return false;
 	cancelMediaRestore();
-	let pending = message.media.map(entry => ({...entry}));
+	let pending = message.media.filter(entry => entry.playing || entry.seconds > 0);
+	if (!pending.length) return true;
 	let button, timer, observer;
-	let retry = new Set();
+	const controller = new AbortController();
+	const retry = new Set();
 	let cancelled = false;
 	function showResume() {
 		if (cancelled || button || !document.documentElement) return;
@@ -611,15 +615,27 @@ function restoreWebsiteMedia(message) {
 		button.title = "Resume interrupted playback. If this fails, use the page’s own playback controls.";
 		button.addEventListener("click", () => {
 			attempt();
-			for (const media of retry) {
-				media.play().then(() => {
-					retry.delete(media);
-					if (!retry.size && !pending.length) button?.remove();
-				}, () => { button.textContent = "Use the page’s playback controls"; });
-			}
-			if (!retry.size && !pending.length) button.remove();
+			for (const media of retry) play(media, true);
+			dismissIfDone();
 		});
 		document.documentElement.append(button);
+	}
+	function dismissIfDone() {
+		if (!retry.size && !pending.length && button) {
+			button.remove();
+			button = null;
+		}
+	}
+	function play(media, fromButton = false) {
+		media.play().then(() => {
+			retry.delete(media);
+			dismissIfDone();
+		}, () => {
+			if (cancelled) return;
+			retry.add(media);
+			showResume();
+			if (fromButton) button.textContent = "Use the page’s playback controls";
+		});
 	}
 	function stopWatching() {
 		observer?.disconnect();
@@ -630,21 +646,24 @@ function restoreWebsiteMedia(message) {
 		if (cancelled) return;
 		pending = pending.filter(entry => {
 			const media = document.querySelectorAll(entry.kind)[entry.index];
-			if (!media || media.readyState < 1) return true;
-			try { media.currentTime = entry.seconds; } catch { /* Non-seekable streams. */ }
-			if (entry.playing) {
-				retry.add(media);
-				media.play().then(() => {
-					retry.delete(media);
-					if (!retry.size && !pending.length) button?.remove();
-				}, showResume);
+			if (!media || !(media.currentSrc || media.src || media.srcObject || media.querySelector("source[src]"))) return true;
+			const seek = () => {
+				try { media.currentTime = entry.seconds; } catch { /* Non-seekable streams. */ }
+			};
+			if (media.readyState >= HTMLMediaElement.HAVE_METADATA) seek();
+			else {
+				// A preload=none player won't emit loadedmetadata on its own.
+				media.addEventListener("loadedmetadata", seek, {once:true, signal:controller.signal});
+				media.preload = "metadata";
 			}
+			if (entry.playing) play(media);
+			else media.pause();
 			return false;
 		});
 		if (!pending.length) stopWatching();
 	}
 	observer = new MutationObserver(attempt);
-	observer.observe(document, {childList: true, subtree: true});
+	observer.observe(document, {childList:true, subtree:true, attributes:true, attributeFilter:["src"]});
 	document.addEventListener("loadedmetadata", attempt, true);
 	timer = setTimeout(() => {
 		stopWatching();
@@ -652,6 +671,7 @@ function restoreWebsiteMedia(message) {
 	}, 30000);
 	gMediaRestore = () => {
 		cancelled = true;
+		controller.abort();
 		stopWatching();
 		button?.remove();
 	};

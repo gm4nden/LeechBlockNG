@@ -47,7 +47,7 @@ function render(info) {
       primary('');
       text('title',`${info.name} is blocked`);
       text('reason',info.nextTime == null ? 'There is no known time when all current restrictions will clear.' : `Next possible access: ${date(info.nextTime)}.`);
-      text('hint','All applicable restrictions must permit access. A limit that refills while you are away may require closing or leaving this tab.');
+      text('hint',info.bindings.length > 1 ? 'All listed restrictions must clear before you can return.' : '');
       break;
     case 'click':
       text('title',info.repeat ? `Time for a break from ${info.name}` : `Before entering ${info.name}`);
@@ -79,6 +79,9 @@ function render(info) {
   $('bindings').replaceChildren(...info.bindings.map(binding => {
     const li = document.createElement('li');
     li.textContent = binding.name + (binding.nextTime == null ? binding.kind === 'block' ? ' — blocked all day, every day' : ' — no known reset while here' : ` — clears ${date(binding.nextTime)}`);
+    if (binding.kind === 'budget' && info.budgets.some(b => b.id === binding.id && b.method === 'regen' && b.balance === 0 && b.nextTime == null)) {
+      li.append(' · To earn time back, close this tab or go to a site outside this allowance.');
+    }
     return li;
   }));
   $('balances').hidden = !info.budgets.length;

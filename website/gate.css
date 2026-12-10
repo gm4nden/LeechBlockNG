@@ -37,4 +37,5 @@ dt { flex: 1 1 12rem; font-weight: 600; }
 dd { margin: 0; font-variant-numeric: tabular-nums; }
 #notice { color: var(--ink); font-weight: 600; }
 .hint { color: var(--muted); font-size: .9rem; }
+.hint:empty { display: none; }
 [hidden] { display: none !important; }

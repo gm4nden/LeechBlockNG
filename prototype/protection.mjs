@@ -81,7 +81,7 @@ export function renderProtection(root, {draft,clock,savedWindow,locked,changed,l
 		const state=problems.length ? null : windowState(p,clock);
 		outcome.textContent=state && state.label!==savedWindow.label ? `After saving: ${state.label}.` : '';
 		if(state && !state.open && savedWindow.open) outcome.textContent+=' Saving will lock the selected settings now.';
-		else if(state && !p.enabled && !outcome.textContent) outcome.textContent='Protection is off. These times are not enforced.';
+		else if(state && !p.enabled && !outcome.textContent) outcome.textContent='Editing windows are off. These times do not restrict when you can change settings.';
 	}
 	function update() { summarize(); changed(); }
 	function membership(items,key,on) { const i = items.indexOf(key); if (on && i < 0) items.push(key); else if (!on && i >= 0) items.splice(i,1); }

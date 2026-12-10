@@ -199,10 +199,9 @@ def walkthrough(browser, url, screenshots):
     print('PASS restore through new version; canonical repeat wait and hard block at 0/140.')
 
     section('Rules'); fact('youtube-add-picker').click()
-    assert 'even if you have time left' in explanations('youtube-new-kind')['block']
-    choice(edit('youtube-new-kind'), 'entry'); choice(edit('youtube-new-kind'), 'budget')
-    assert not css('#draft-bar').is_displayed()
-    edit('youtube-add').click(); added = css(':focus').get_attribute('data-editor-key'); assert added.endswith('-amount') and not added.startswith('yt-short')
+    assert 'days and hours' in text('#youtube-add-block-help') and not css('#draft-bar').is_displayed()
+    edit('youtube-add-budget').click(); added = css(':focus').get_attribute('data-editor-key'); assert added.endswith('-amount') and not added.startswith('yt-short')
+    assert edit(added[:-7]+'-period-preset').is_displayed()
     shot('add-restriction', '[data-rule-id="' + added[:-7] + '"]')
     discard(); edit('yt-short-options').click(); fact('yt-short-refill').click(); fact('yt-short-pattern').click()
     examples = explanations('yt-short-method')

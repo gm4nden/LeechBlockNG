@@ -5,17 +5,20 @@ commit. The disposable build adds only a test clock. Real Firefox emits all tab,
 media, navigation and focus events. No test endpoint ships with the extension.
 """
 import argparse
+import base64
 import io
 import json
 import subprocess
 import tempfile
 import time
+import wave
 import zipfile
 from contextlib import ExitStack
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from urllib.parse import unquote, urlsplit
 
 from marionette_driver import By
 from marionette_driver.addons import Addons
@@ -61,10 +64,21 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
         for name,data in sources.items(): xpi.writestr(name,data)
 
 
+def player_page():
+    # A local, seekable track in a video element. No codec tools, network or
+    # HTTP range support needed. Like the reported player, it preloads nothing.
+    track=io.BytesIO()
+    with wave.open(track,'wb') as wav:
+        wav.setparams((1,1,8000,0,'NONE','not compressed'))
+        wav.writeframes((bytes([132])*8+bytes([124])*8)*30000)
+    return (b'<!doctype html><title>Local player</title><video id="sample" preload="none" controls src="data:audio/wav;base64,'
+            +base64.b64encode(track.getvalue())+b'"></video><button id="play" onclick="sample.play()">Play sample</button>')
+
+
 class Media(BaseHTTPRequestHandler):
+    page=player_page()
     def do_GET(self):
-        data = b'''<!doctype html><title>Local audio fixture</title><button id="play">Play tone</button>
-<script>play.onclick=async()=>{window.ctx=new AudioContext();let o=ctx.createOscillator(),g=ctx.createGain();g.gain.value=.03;o.connect(g);g.connect(ctx.destination);o.start();await ctx.resume();play.textContent='Playing';};</script>'''
+        data=self.page
         self.send_response(200); self.send_header('Content-Type','text/html'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
     def log_message(self,*_): pass
 
@@ -123,8 +137,14 @@ class Walk:
 
 def fresh(w,port):
     ws=w.settings()['workspace'];assert ws['revision']==0 and not ws['config']['sites'] and not ws['config']['protection']['enabled'];assert not w.b.find_elements(By.CSS_SELECTOR,'#clock-controls')
+    assert w.text('#window-status')=='Settings unlocked'
     w.button('+ Add website');inputs=w.b.find_elements(By.CSS_SELECTOR,'#dialog-body input');inputs[0].clear();inputs[0].send_keys('Local audio');inputs[1].clear();inputs[1].send_keys('127.0.0.1');w.click('#dialog-accept')
-    until(lambda:w.text('#view-title')=='Local audio','website was not staged');w.click('details[data-editor-detail$="-add-picker"] summary');w.button('Add restriction');w.shot('add-restriction');w.click('#save')
+    until(lambda:w.text('#view-title')=='Local audio','website was not staged')
+    assert 'Saved enforcement' not in w.text('#content') and 'Count time when' not in w.text('#content')
+    w.button('Set a time limit')
+    assert w.css('[data-editor-key$="-period-preset"]').is_displayed() and 'Count time when' in w.text('#content')
+    assert 'Saved enforcement' not in w.text('#content')
+    w.shot('add-restriction');w.click('#save')
     until(lambda:w.op('load')['workspace']['revision']==1,'first site and restriction not saved');w.shot('editable')
     rule=w.op('load')['workspace']['config']['rules'][0];site=rule['members'][0];key=f'[data-editor-key="{rule["id"]}-amount"]'
     field=w.css(key);field.clear();field.send_keys('50');w.button('Preview');w.shot('draft-preview');w.click('#save');until(lambda:w.op('load')['workspace']['revision']==2,'changed allowance not saved');w.button('History');w.click('#content article:nth-of-type(2) button');w.click('#dialog-accept');w.shot('restore-as-draft');w.click('#save');until(lambda:w.op('load')['workspace']['revision']==3,'history restore did not save')
@@ -139,11 +159,21 @@ def fresh(w,port):
     for seconds in range(4,61,4):w.reach(CLOCK+timedelta(seconds=seconds))
     until(lambda:any(t['url'].startswith(w.root+'website/gate.html#') for t in w.physical()),'background playback was not interrupted');w.b.switch_to_window(media)
     until(lambda:'Start' in w.text('#primary'),'manual restart button not shown');assert 'Personal allowance' in w.text('#budgets');w.shot('repeat-interruption')
+    capture=json.loads(unquote(urlsplit(w.b.get_url()).fragment))
+    video=next(m for m in capture['media'] if m['kind']=='video')
+    assert capture['url']==target and video['playing'] and video['seconds']>1, capture
     w.click('#primary');until(lambda:w.css('#clock').is_displayed(),'manual wait did not start');w.edit();w.reach(CLOCK+timedelta(seconds=62));w.b.switch_to_window(media)
-    until(lambda:w.b.get_url()==target and w.css('#play').is_displayed(),'original document not restored');w.click('#play');w.edit()
+    until(lambda:w.b.get_url()==target and w.css('.leechblock-resume-media').is_displayed(),'original document did not offer Resume playback')
+    position=lambda:w.b.execute_script('return document.querySelector("video").currentTime')
+    until(lambda:abs(position()-video['seconds'])<.25,'paused player lost its captured position')
+    assert w.b.execute_script('return document.querySelector("video").paused')
+    w.click('.leechblock-resume-media')
+    until(lambda:video['seconds']+.2<position()<video['seconds']+3,'Resume did not play from the captured position')
+    print(f"PASS preload=none player resumed from {video['seconds']:.2f}s with autoplay blocked",flush=True);w.edit()
     until(lambda:any(t['url']==target and t['audible'] for t in w.physical()),'second audio not observed')
     for seconds in range(66,123,4):w.reach(CLOCK+timedelta(seconds=seconds))
     w.b.switch_to_window(media);until(lambda:'Shared allowance' in w.text('#bindings'),'cap did not win over repeat');assert not w.css('#primary').is_displayed();w.shot('pool-cap-over-repeat')
+    assert 'earn time back' not in w.text('#bindings') and not w.css('#hint').is_displayed()
     w.tab(f'http://localhost:{port}/');until(lambda:'Shared allowance' in w.text('#bindings'),'pool did not block another member');w.edit()
     snapshot=w.op('load');assert snapshot['seeds']['private']['spent']==2
     print('PASS Firefox audible background tab stopped at repeat, wait restored the page, shared cap beat simultaneous repeat with two personal minutes left, second site blocked',flush=True)
@@ -205,7 +235,8 @@ def main():
         Thread(target=server.serve_forever,daemon=True).start();cleanup.callback(server.shutdown);new=Path(temp)/'website.xpi';old=Path(temp)/'classic.xpi';package(new)
         if args.case!='fresh':package(old,args.baseline)
         for case in (['fresh','upgrade'] if args.case=='both' else [args.case]):
-            browser=Marionette(bin=args.firefox,port=0,headless=True,app_args=['--remote-allow-system-access'],prefs={'media.autoplay.default':0},gecko_log='-')
+            prefs={'media.autoplay.default':5,'media.autoplay.blocking_policy':1} if case=='fresh' else {}
+            browser=Marionette(bin=args.firefox,port=0,headless=True,app_args=['--remote-allow-system-access'],prefs=prefs,gecko_log='-')
             try:
                 print('Firefox',browser.start_session()['browserVersion'],case,flush=True);browser.set_window_rect(width=1280,height=960);w=Walk(browser,args.screenshots)
                 if case=='fresh':w.install(new);fresh(w,server.server_port)

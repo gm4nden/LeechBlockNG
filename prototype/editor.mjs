@@ -245,7 +245,6 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
   };
   let refreshers = [];
   let pendingRemoval = null;
-  let addKind = 'budget';
   const expandedRules = new Set();
   const customSchedules = new Set(), previousSchedules = new Map(), customDays = new WeakSet(), refillState = new Map();
   const update = (fn, redraw = false) => {
@@ -447,7 +446,7 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     return '';
   }
 
-  function ruleCard(rule, tag, reference = false) {
+  function ruleCard(rule, tag, reference = false, tracking = null) {
     const shared = isShared(rule), listed = tag === 'li';
     const card = h(tag, { class: 'ed-rule', 'data-rule-id': rule.id });
     const heading = h('div', { class: 'ed-rule-heading' });
@@ -508,6 +507,7 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     if (rule.kind === 'budget') options.append(fact(`${rule.id}-refill`,
       () => rule.method === 'fixed' && [1440, 10080].includes(rule.period) ? 'Resets at' : 'Time returns', () => refillText(rule),
       refillEditor(rule, {h, field, selectField, choiceField, ruleNumber, check, detail, grantsEditor, store, update, keyAttrs, locked: controlsLocked, onControl, live, refillState, button})));
+    if (tracking) options.append(tracking);
     if (rule.kind === 'repeat' || rule.kind === 'entry') options.append(...waitFields(rule));
     if (rule.kind === 'budget') options.append(fact(`${rule.id}-combine`, 'Block when', () => combineChoices[rule.combine ?? 'scheduled']?.[0] || 'Choose a combination',
       choiceField('Combine active hours and allowance', `${rule.id}-combine`, rule.combine ?? 'scheduled', combineChoices,
@@ -638,13 +638,10 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     return response;
   }
 
-  function siteCard(site) {
-    return h('section', { class: 'ed-site-settings', 'aria-label': 'Website settings' },
-      lockedSite && !locked && h('p', {class: 'ed-locked'}, 'Website settings locked by a saved blocking rule.'),
-      production && site.legacyMatch && h('p',{class:'ed-hint'},'Uses the original LeechBlock domain matching behavior. Matching controls are in Edit domains.'),
-      fact(`${site.id}-tracking`, 'Count usage when', () => bases[site.basis]?.[0] || 'Choose what counts',
-        choiceField('When does a tab use time?', `${site.id}-basis`, site.basis, bases,
-          value => store(site, 'basis', value), 'Blocked pages and waits never use time.')));
+  function timeTracking(site) {
+    return fact(`${site.id}-tracking`, 'Count time when', () => bases[site.basis]?.[0] || 'Choose what counts',
+      choiceField('When does this site use time?', `${site.id}-basis`, site.basis, bases,
+        value => store(site, 'basis', value), 'Applies to rules that use this site’s time tracking. Blocked pages and waits never count.'));
   }
 
   function blockingOptions(site) {
@@ -664,7 +661,7 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     return h('section',{class:'card stack'},h('h2',{},'Classic restrictions'),h('ul',{class:'panel-list'},
       retained.map(set=>h('li',{},h('strong',{},legacy.options[`setName${set}`] || `Block set ${set}`),
         ` · ${legacy.options[`disable${set}`]?'Off':'On'}`,h('p',{class:'ed-hint'},legacy.reasons?.[set] || 'Original block-set behavior retained')))),
-      h('p',{class:'ed-hint'},'These restrictions still enforce their original settings, independently of the website-first draft and its preview.'),
+      h('p',{class:'ed-hint'},'These rules still use their classic settings and are not included in the preview.'),
       h('a',{href:'/options.html'},'Open classic advanced settings'));
   }
 
@@ -679,40 +676,53 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
           bases[site.basis]?.[0])))));
   }
 
-  function addition(site) {
-    const key = `${site.id}-new-kind`;
-    return h('div', { class: 'ed-add' },
-      detail(`${site.id}-add-picker`, 'Add restriction',
-        choiceField('Restriction type', key, addKind, kinds, value => { addKind = value; }),
-        button('Add restriction', () => {
-          root.querySelector('.ed-add details').open = false;
-          const rule = newRule(draft, site.id, addKind);
-          if (rule.kind === 'block') expandedRules.add(rule.id);
-          update(() => draft.rules.push(rule), true);
-          const firstField = rule.kind === 'budget' ? 'amount' : rule.kind === 'entry' ? 'seconds' : rule.kind === 'repeat' ? 'interval' : 'schedule-mode';
-          if (rule.kind === 'block') {
-            const details = [...root.querySelectorAll('details')].find(el => el.dataset.editorDetail === `${rule.id}-schedule`);
-            details.open = true;
-          }
-          [...root.querySelectorAll('[data-editor-key]')].find(el => el.dataset.editorKey === `${rule.id}-${firstField}`)?.focus();
-        }, { class: 'primary', 'data-editor-key': `${site.id}-add` })));
+  function addRule(site, kind) {
+    const rule = newRule(draft, site.id, kind);
+    expandedRules.add(rule.id);
+    if (kind === 'block') customSchedules.add(rule.id);
+    const picker = root.querySelector('.ed-add > details');
+    if (picker) picker.open = false;
+    update(() => draft.rules.push(rule), true);
+    const card = document.getElementById(`options-${rule.id}`);
+    const open = kind === 'budget' ? 'refill' : kind === 'block' ? 'schedule' : null;
+    if (open) card.querySelector(`[data-editor-detail="${rule.id}-${open}"]`).open = true;
+    const first = {budget: 'amount', block: 'schedule-0-days', entry: 'seconds', repeat: 'interval'}[kind];
+    card.querySelector(`[data-editor-key="${rule.id}-${first}"]`).focus();
   }
 
-  function siteRuleList(site, rules, reference = false) {
+  function addition(site, first) {
+    const choices = h('div', { class: 'ed-rule-choices' }, [
+      ['budget', 'Set a time limit', 'Choose how many minutes you get per period.'],
+      ['block', 'Block at certain times', 'Choose the days and hours the site is off limits.'],
+      ['entry', 'Add a delay', 'Wait before you can enter the site.'],
+      ['repeat', 'Pause during use', 'Take a break after a set number of minutes.'],
+    ].map(([kind, label, help]) => {
+      const key = `${site.id}-add-${kind}`;
+      const action = button(label, () => addRule(site, kind), {'data-editor-key': key, 'aria-describedby': `${key}-help`});
+      return h('div', {}, action, h('p', { class: 'ed-hint', id: `${key}-help` }, help));
+    }));
+    return first ? choices : h('div', { class: 'ed-add' }, detail(`${site.id}-add-picker`, 'Add restriction', choices));
+  }
+
+  const usesSiteTime = rule => (rule.kind === 'budget' || rule.kind === 'repeat') && !rule.basis;
+
+  function siteRuleList(site, rules, reference = false, tracking = null) {
     const titleId = `${siteId}-${reference ? 'shared' : 'site'}-restrictions`;
+    const first = !reference && !rules.length;
+    const host = tracking && rules.findLast(rule => expandedRules.has(rule.id) && usesSiteTime(rule));
     return h('section', { class: 'ed-rule-group' },
-      h('h2', { class: 'ed-section-heading', id: titleId }, reference ? 'Shared with other sites' : 'Restrictions'),
-      rules.length
-        ? h('ul', { class: 'ed-rule-list', role: 'list', 'aria-labelledby': titleId }, rules.map(rule => inScope(lockedRuleIds.has(rule.id), () => ruleCard(rule, 'li', reference))))
-        : h('p', { class: 'ed-empty ed-hint' }, production?'No website-first restrictions.':'No site-specific restrictions.'),
-      !reference && addition(site));
+      h('h2', { class: 'ed-section-heading', id: titleId }, reference ? 'Shared with other sites' : first ? 'What do you want to do on this site?' : 'Restrictions'),
+      rules.length > 0 && h('ul', { class: 'ed-rule-list', role: 'list', 'aria-labelledby': titleId },
+        rules.map(rule => inScope(lockedRuleIds.has(rule.id), () => ruleCard(rule, 'li', reference, rule === host ? tracking : null)))),
+      !reference && addition(site, first),
+      tracking && !host && h('div', {class: 'ed-list-tracking'}, tracking));
   }
 
   function liveSiteSummary(site) {
     const current=snapshot?.sites?.[site.id];
     const captured=snapshot && new Date(snapshot.capturedAt).toLocaleString();
     const card=h('section',{class:'card stack'},h('h2',{},'Saved enforcement'),
-      h('p',{class:'ed-hint'},current?`Captured ${captured}. Draft edits below do not change actual enforcement until saved.`:'This website has no saved enforcement yet.'));
+      h('p',{class:'ed-hint'},current?`Captured ${captured}. Unsaved edits do not affect these results.`:'No usage snapshot available.'));
     if(current) {
       const state=current.bindings.length?`Blocked by ${current.bindings.map(binding=>binding.name).join(' and ')}`:
         current.state==='waiting'?`Waiting · ${current.gateName ?? 'Access delay'}`:current.state==='click'?`Click to start · ${current.gateName ?? 'Access delay'}`:
@@ -736,7 +746,6 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     const group = draft.rules.find(r => r.id === groupId);
     refreshers = [];
     const section = h('div', { class: 'ed-root' });
-    if(production && site) section.append(liveSiteSummary(site));
     if (locked) section.append(h('p', { class: 'ed-locked' }, 'Locked · read-only inspection. Return during an editing window to change this draft.'));
     if (groupId) {
       if(production) section.append(button('Refresh usage snapshot',refreshSnapshot,{disabled:!refreshSnapshot}));
@@ -747,12 +756,16 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
       for (const rule of draft.rules) {
         if (rule.members.includes(siteId)) (isShared(rule) ? shared : owned).push(rule);
       }
-      section.append(inScope(lockedSite, () => siteCard(site)), h('div', { class: 'ed-site-rules' },
-        siteRuleList(site, owned), shared.length > 0 && siteRuleList(site, shared, true)),
+      if (lockedSite && !locked) section.append(h('p', {class: 'ed-locked'}, 'Website settings locked by a saved blocking rule.'));
+      if (production && site.legacyMatch) section.append(h('p', {class: 'ed-hint'}, 'Uses the original LeechBlock domain matching behavior. Matching controls are in Edit domains.'));
+      const tracking = (owned.some(usesSiteTime) || shared.some(usesSiteTime)) && inScope(lockedSite, () => timeTracking(site));
+      section.append(h('div', { class: 'ed-site-rules' },
+        siteRuleList(site, owned, false, tracking), shared.length > 0 && siteRuleList(site, shared, true)),
         inScope(lockedSite, () => blockingOptions(site)), errorList(() => siteErrors(site)));
       if(production) {
         const retained=legacyRestrictions(site);
         if(retained) section.append(retained);
+        if (savedConfig.rules.some(rule => rule.members.includes(siteId))) section.append(liveSiteSummary(site));
       }
     } else section.append(h('p', { class: 'card' }, 'Choose a website or shared rule to inspect.'));
     root.replaceChildren(section);

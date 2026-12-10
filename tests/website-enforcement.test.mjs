@@ -136,6 +136,27 @@ test('entry, background audio, overlap, repeat waits and a winning cap share the
   assert(!JSON.stringify(live.checkpoint()).includes('youtube.com'));
 });
 
+test('a transient blank tab snapshot preserves playback, but navigating away cancels it',async t=>{
+  const config=fixture();config.rules=[];
+  const media=[{kind:'video',index:0,seconds:21.85,playing:true}];
+  const stored=url=>gateURL+'#'+encodeURIComponent(JSON.stringify({url,media}));
+  const api=browserFixture([tab(1,stored(yt)),tab(2,stored(other))]);
+  const send=api.tabs.sendMessage;
+  let ready=false;
+  api.tabs.sendMessage=(id,message)=>message.type==='website-resume-media' && !ready ? undefined : send(id,message);
+  const {flush}=await setup(t,config,api);
+  api.change(1,{url:'about:blank',status:'loading'});
+  api.navigate(2,'about:blank');
+  await flush();
+  ready=true;
+  api.change(1,{url:yt,status:'complete'});
+  api.navigate(2,other);
+  await flush();
+  assert.deepEqual(api.messages.filter(m=>m.type==='website-resume-media'),[
+    {id:1,type:'website-resume-media',url:yt,media}
+  ]);
+});
+
 test('a browser restart preserves a pending repeat and each redirected tab’s target',async t=>{
   const config=fixture();
   config.rules.find(r=>r.kind==='entry').enabled=false;

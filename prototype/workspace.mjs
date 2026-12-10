@@ -43,7 +43,7 @@ export function protectionErrors(p) {
 	return [];
 }
 export function windowState(p, second) {
-	if (!p.enabled) return {open:true, next:null, label:'Protection off'};
+	if (!p.enabled) return {open:true, next:null, label:'No editing schedule'};
 	const t = ((second % WEEK) + WEEK) % WEEK;
 	const hit = ranges(p.windows).find(([,end]) => end > t);
 	const open = !!hit && hit[0] <= t;

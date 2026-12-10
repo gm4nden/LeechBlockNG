@@ -82,11 +82,16 @@ export function createEnforcement(browser, {clock = Date.now, persist = () => {}
     if (raw?.id == null || raw.id < 0) return;
     const tab = record(raw.id);
     const pending = tab.navigation;
+    // A process switch from the gate to a web page can report about:blank
+    // before the new content script is ready. An actual navigation to blank
+    // still goes through onNavigate and cancels the pending handoff.
+    const url = raw.pendingUrl ?? raw.url;
+    const switchingPlayer = tab.resume && url === 'about:blank';
     // An onUpdated notification may still describe the previous document
     // while tabs.update is switching to/from our gate. Do not undo our own
     // navigation on such a sample; the next commit or scan confirms it.
-    if (!(pending && raw.url === pending.from && clock() < pending.until)) {
-      observeUrl(tab, raw.pendingUrl ?? raw.url);
+    if (!switchingPlayer && !(pending && raw.url === pending.from && clock() < pending.until)) {
+      observeUrl(tab, url);
       if (pending && raw.url !== pending.from) tab.navigation = null;
       if (!tab.gate && raw.title !== undefined) tab.title = raw.title;
       if (raw.audible !== undefined) tab.audible = raw.audible;
@@ -194,7 +199,7 @@ export function createEnforcement(browser, {clock = Date.now, persist = () => {}
   }
   function protection(at) {
     const p = config.protection;
-    if (!p?.enabled) return {open:true, nextTime:null, label:'Protection off', surfaces:[]};
+    if (!p?.enabled) return {open:true, nextTime:null, label:'No editing schedule', surfaces:[]};
     const open = scheduleActive(schedule, at), nextTime = nextScheduleChange(schedule, at);
     return {open,nextTime,label:`${open ? 'Editing open' : 'Editing locked'}${nextTime == null ? '' : ` until ${dateText(nextTime)}`}`,surfaces:p.surfaces ?? []};
   }
