@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createEnforcement} from '../website/enforcement.mjs';
 import {sampleConfig} from '../prototype/sample.mjs';
+import {makePasswordVerifier} from '../prototype/demo-credentials.mjs';
 
 const minute = 60_000;
 const now = () => new Date(2026,11,10,14,10).getTime();
@@ -26,37 +27,59 @@ function signal() {
 }
 function browserFixture(initial) {
   const tabs = new Map(initial.map(t=>[t.id,structuredClone(t)]));
+  const sessionValues=new Map();
+  const tabValues=id=>{
+    if (!sessionValues.has(id)) sessionValues.set(id,new Map());
+    return sessionValues.get(id);
+  };
   const updates = [], messages = [], badge = new Map();
   const api = {
-    runtime:{getURL:path=>`moz-extension://test/${path}`,onMessage:signal()},
+    runtime:{id:'test-extension',getURL:path=>`moz-extension://test/${path}`,onMessage:signal()},
+    sessions:{
+      async getTabValue(id,key){return structuredClone(tabValues(id).get(key));},
+      async setTabValue(id,key,value){tabValues(id).set(key,structuredClone(value));},
+      async removeTabValue(id,key){tabValues(id).delete(key);},
+    },
     tabs:{onCreated:signal(),onUpdated:signal(),onRemoved:signal(),onActivated:signal(),onDetached:signal(),onAttached:signal(),onReplaced:signal(),
       async query() { return [...tabs.values()].map(t=>structuredClone(t)); },
       async update(id,patch) {
         const before = tabs.get(id);
         if (!before) throw Error('tab gone');
         if (patch.url && api.refuseReopen && patch.url.startsWith('about:')) throw Error('privileged page');
+        if (patch.url?.startsWith('about:reader?')) throw Error('Firefox refuses direct Reader View navigation');
         updates.push({id,...patch});
         const change = {...patch};
-        if (patch.url) change.audible = false;
-        if ('muted' in patch) { delete change.muted; change.mutedInfo={muted:patch.muted}; }
+        if (patch.url) {
+          change.audible = false;
+          if (api.loadingNavigation) change.status='loading';
+        }
+        if ('muted' in patch) {
+          delete change.muted;
+          change.mutedInfo={muted:patch.muted,reason:'extension',extensionId:api.runtime.id};
+        }
         const next = {...before,...change}; tabs.set(id,next);
         api.tabs.onUpdated.emit(id,change,structuredClone(next));
         return structuredClone(next);
       },
-      async remove(id) { tabs.delete(id); api.tabs.onRemoved.emit(id,{}); },
+      async toggleReaderMode(id) {
+        const t=tabs.get(id);
+        if (!t.isArticle) throw Error('Not a readable article');
+        api.change(id,{url:'about:reader?url='+encodeURIComponent(t.url),status:'complete',isArticle:false});
+      },
+      async remove(id) { tabs.delete(id); sessionValues.delete(id); api.tabs.onRemoved.emit(id,{}); },
       async sendMessage(id,message) {
         const t = tabs.get(id);
         if (!t || t.url.startsWith(gateURL)) throw Error('no receiver');
         messages.push({id,...structuredClone(message)});
         if (message.type==='website-pause-media' && t.url===message.url) return [{kind:'video',index:0,seconds:id*37,playing:t.audible}];
         if (message.type==='website-resume-media' || message.type==='website-filter') return {accepted:true};
-        if (message.type==='website-page-info') return {url:t.url,title:t.title,text:t.text??'',referrer:t.referrer??''};
+        if (message.type==='website-page-info' && t.status!=='loading') return {url:t.url,title:t.title,text:t.text??'',referrer:t.referrer??''};
       },
     },
     windows:{onFocusChanged:signal(),async getLastFocused() { return {id:1,focused:api.focused}; }},
     webNavigation:{onBeforeNavigate:signal(),onCommitted:signal(),onHistoryStateUpdated:signal(),onReferenceFragmentUpdated:signal()},
     action:{async setTitle(){},async setBadgeText({text,tabId}){badge.set(tabId,text);}},
-    focused:true,refuseReopen:false,tabsById:tabs,updates,messages,badge,
+    focused:true,refuseReopen:false,loadingNavigation:false,tabsById:tabs,sessionValues,updates,messages,badge,
     change(id,patch) {
       const t = {...tabs.get(id),...patch}; tabs.set(id,t);
       api.tabs.onUpdated.emit(id,patch,structuredClone(t));
@@ -70,6 +93,7 @@ function browserFixture(initial) {
     navigate(id,url,history=false) {
       const t={...tabs.get(id),url}; tabs.set(id,t);
       (history?api.webNavigation.onHistoryStateUpdated:api.webNavigation.onBeforeNavigate).emit({tabId:id,frameId:0,url});
+      if (!history) api.webNavigation.onCommitted.emit({tabId:id,frameId:0,url});
     },
     async gateAction(id,action,extra={},senderId=id) {
       const t=tabs.get(id);
@@ -368,4 +392,202 @@ test('automatic entry wait and pending repeat across a full site exit require on
   await api.gateAction(2,'start'); await step(60);
   assert.equal(live.snapshot().youtube.state,'allowed');
   assert.deepEqual(balances(live),[25,165]);
+});
+
+test('overlapping cosmetic blocks do not hide an entry or repeat gate',async t=>{
+  const config=fixture();
+  const [site]=config.sites;
+  config.sites.push({...site,id:'cosmetic',name:'Cosmetic block',blockAction:'filter',filter:'blur',mute:true});
+  site.basis='open';
+  config.rules.find(rule=>rule.kind==='repeat').interval=1;
+  config.rules.push({id:'cosmetic-block',kind:'block',name:'Filter only',enabled:true,members:['cosmetic'],schedule:config.rules[0].schedule});
+  const api=browserFixture([tab(1,yt)]);
+  const {live,step}=await setup(t,config,api);
+  assert.equal((await api.gateAction(1,'status')).state,'click');
+  assert.equal(api.tabsById.get(1).mutedInfo.muted,false);
+  await step(30);
+  assert.deepEqual(balances(live),[40,180]);
+  await api.gateAction(1,'start'); await step(60);
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.equal(api.tabsById.get(1).mutedInfo.muted,true);
+  assert(api.messages.some(m=>m.type==='website-filter'&&m.filter==='blur'));
+  await step(60);
+  assert.equal((await api.gateAction(1,'status')).repeat,true);
+  assert.equal(api.tabsById.get(1).mutedInfo.muted,false);
+  await step(30);
+  assert.deepEqual(balances(live),[39,179]);
+});
+
+test('keyword admission survives the gate-to-article loading and complete events',async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{keywords:['article'],keywordScope:'title',basis:'open'});
+  config.rules=config.rules.filter(rule=>rule.kind==='entry'||rule.id==='yt-short');
+  const api=browserFixture([tab(1,yt,{title:'An article',status:'complete'})]);
+  api.loadingNavigation=true;
+  const send=api.tabs.sendMessage;
+  api.tabs.sendMessage=(id,message)=>message.type==='website-pause-media' ? [] : send(id,message);
+  const {live,step,flush}=await setup(t,config,api);
+  await api.gateAction(1,'start'); await step(60);
+  api.change(1,{status:'loading',title:'LeechBlock'});
+  await flush();
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.equal(live.snapshot().youtube.state,'allowed');
+  api.change(1,{status:'complete',title:'An article'});
+  await flush();
+  assert.equal(api.tabsById.get(1).url,yt);
+  await step(30);
+  assert.equal(live.snapshot().youtube.budgets[0].balance,39.5);
+  // Fresh content still wins when the page is no longer a match.
+  api.change(1,{title:'Different subject'});
+  await flush();
+  assert.equal(live.snapshot().youtube.tabCount,0);
+});
+
+test('a referrer-only gate restores its decision from the owning tab session and revalidates changed targets',async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{patterns:[],referrers:['referrer.invalid'],basis:'open'});
+  config.rules=[{id:'referrer-block',kind:'block',name:'Referrer block',enabled:true,members:['youtube'],schedule:config.rules[0].schedule}];
+  const target='https://article.invalid/read';
+  const api=browserFixture([tab(1,target,{referrer:'https://referrer.invalid/start'})]);
+  const first=await setup(t,config,api);
+  assert.equal((await api.gateAction(1,'status')).state,'blocked');
+  const original=api.tabsById.get(1).url;
+  const saved=first.live.checkpoint();
+  await first.live.stop();
+  api.tabsById.get(1).referrer='';
+  assert(!JSON.stringify([...api.sessionValues.get(1)]).includes('referrer.invalid'));
+  assert(!JSON.stringify([...api.sessionValues.get(1)]).includes('article.invalid'));
+  assert(!JSON.stringify(saved).includes('article.invalid'));
+  // Even a matching site/key copied into a gate fragment isn't a trusted
+  // observation; only the original Firefox tab has the session value.
+  const proof=[...api.sessionValues.get(1).values()][0];
+  const copied=gateURL+'#'+encodeURIComponent(JSON.stringify({...gate(original),matches:proof.matches}));
+  api.open(tab(2,copied));
+  const second=await setup(t,config,api,{checkpoint:saved});
+  assert.equal(api.tabsById.get(1).url,original);
+  assert.equal((await api.gateAction(1,'status')).state,'blocked');
+  assert.equal(api.tabsById.get(2).url,target);
+  const updated=structuredClone(config);
+  updated.sites[0].referrers=['different.invalid'];
+  await second.live.configure(updated);
+  await second.flush();
+  assert.equal(api.tabsById.get(1).url,target);
+  assert.equal(second.live.snapshot().youtube.tabCount,0);
+  assert.equal(api.sessionValues.get(1).size,0);
+});
+
+test('the underlying article counts in Firefox Reader View and the gate returns to Reader View',async t=>{
+  const config=fixture();
+  config.sites[0].basis='open';
+  config.rules=config.rules.filter(rule=>rule.id==='yt-short');
+  Object.assign(config.rules[0],{amount:1,period:2});
+  const reader='about:reader?url='+encodeURIComponent(yt);
+  const api=browserFixture([tab(1,yt,{status:'complete',isArticle:true})]);
+  const {live,step,flush}=await setup(t,config,api);
+  await step(30);
+  api.navigate(1,reader); await flush();
+  assert.equal(live.snapshot().youtube.tabs[0].url,yt);
+  assert.equal(live.snapshot().youtube.budgets[0].balance,.5);
+  await step(30);
+  assert.equal(gate(api.tabsById.get(1).url).url,reader);
+  api.loadingNavigation=true;
+  await step(60);
+  assert.equal(api.tabsById.get(1).url,yt);
+  api.change(1,{status:'complete',isArticle:true}); await flush();
+  assert.equal(api.tabsById.get(1).url,reader);
+  assert.equal(live.snapshot().youtube.budgets[0].balance,1);
+});
+
+test('filter mute ownership survives restart without unmuting user or Classic-owned tabs',async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{blockAction:'filter',filter:'blur',mute:true});
+  config.rules=[{id:'filter-only',kind:'block',name:'Filter only',enabled:true,members:['youtube'],schedule:config.rules[0].schedule}];
+  const elsewhere='https://example.invalid/';
+  const api=browserFixture([tab(1,yt),tab(2,other,{mutedInfo:{muted:true,reason:'user'}}),tab(3,elsewhere,{mutedInfo:{muted:true,reason:'extension',extensionId:'test-extension'}})]);
+  const first=await setup(t,config,api);
+  assert.equal(api.tabsById.get(1).mutedInfo.muted,true);
+  await first.live.stop();
+  const second=await setup(t,config,api,{checkpoint:first.live.checkpoint()});
+  api.navigate(1,elsewhere); api.navigate(2,elsewhere);
+  await second.flush();
+  assert.equal(api.tabsById.get(1).mutedInfo.muted,false);
+  assert.equal(api.tabsById.get(2).mutedInfo.muted,true);
+  assert.equal(api.tabsById.get(3).mutedInfo.muted,true);
+  assert.equal(api.sessionValues.get(1).size,0);
+});
+
+test('overlapping schedules identify a lower bound rather than promise the latest individual opening',async t=>{
+  const config=fixture();
+  config.sites.push({...config.sites[0],id:'overlap',name:'Overlapping website'});
+  const band=(start,end)=>({days:[0,1,2,3,4,5,6],start,end});
+  config.rules=[
+    {id:'first',kind:'block',name:'First schedule',enabled:true,members:['youtube'],schedule:[band('09:00','10:00'),band('10:15','11:00')]},
+    {id:'second',kind:'block',name:'Second schedule',enabled:true,members:['overlap'],schedule:[band('09:00','10:30')]},
+  ];
+  const api=browserFixture([tab(1,yt)]);
+  const date=(hour,minute)=>new Date(2026,11,10,hour,minute).getTime();
+  const {step}=await setup(t,config,api,{start:date(9,30)});
+  const info=await api.gateAction(1,'status');
+  assert.equal(info.nextTime,date(10,30));
+  assert.equal(info.nextTimeIsLowerBound,true);
+  await step(60*60);
+  const stillBlocked=await api.gateAction(1,'status');
+  assert.equal(stillBlocked.state,'blocked');
+  assert.equal(stillBlocked.nextTime,date(11,0));
+  await step(30*60);
+  assert.equal(api.tabsById.get(1).url,yt);
+});
+
+test('password admission covers follow-up matching navigation and tabs, not a new visit',async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{blockAction:'password',blockPassword:await makePasswordVerifier('test password')});
+  config.rules=[{id:'password-block',kind:'block',name:'Password block',enabled:true,allowPassword:true,members:['youtube'],schedule:config.rules[0].schedule}];
+  const api=browserFixture([tab(1,yt)]);
+  const {live,flush}=await setup(t,config,api);
+  await api.gateAction(1,'password',{password:'test password'});
+  assert.equal(api.tabsById.get(1).url,yt);
+  api.navigate(1,other);
+  api.open(tab(2,yt));
+  await flush();
+  assert.equal(api.tabsById.get(1).url,other);
+  assert.equal(api.tabsById.get(2).url,yt);
+  assert.equal(live.snapshot().youtube.passwordGranted,true);
+  api.navigate(1,'https://example.invalid/'); api.navigate(2,'https://example.invalid/');
+  await flush();
+  api.navigate(1,yt); await flush();
+  assert.equal((await api.gateAction(1,'status')).state,'blocked');
+  assert.equal(live.snapshot().youtube.passwordGranted,false);
+});
+
+test('a converted entry delay admits only the tab and host that completed it',async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{basis:'open',exceptions:['www.youtube.com/excluded']});
+  config.rules=config.rules.filter(rule=>rule.kind==='entry'||rule.id==='yt-short');
+  config.rules.find(rule=>rule.kind==='entry').legacyEntry=true;
+  const api=browserFixture([tab(1,yt)]);
+  const {live,step,flush}=await setup(t,config,api);
+  await api.gateAction(1,'start'); await step(60);
+  api.open(tab(2,other)); await flush();
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.equal((await api.gateAction(2,'status')).state,'click');
+  await step(60);
+  assert.equal(live.snapshot().youtube.budgets[0].balance,39);
+  api.navigate(1,other); await flush();
+  assert.equal(api.tabsById.get(1).url,other);
+  const excluded='https://www.youtube.com/excluded';
+  api.navigate(1,excluded); await flush();
+  assert.equal(api.tabsById.get(1).url,excluded);
+  api.navigate(1,other); await flush();
+  assert.equal(api.tabsById.get(1).url,other);
+  api.open(tab(3,yt,{openerTabId:1})); await flush();
+  assert.equal(api.tabsById.get(3).url,yt);
+  await api.tabs.remove(3); await flush();
+  const differentHost='https://youtu.be/example';
+  api.navigate(1,differentHost); await flush();
+  assert.equal((await api.gateAction(1,'status')).state,'click');
+  await api.gateAction(2,'start'); await step(60);
+  assert.equal(api.tabsById.get(2).url,other);
+  assert.equal(gate(api.tabsById.get(1).url).url,differentHost);
+  await api.gateAction(1,'start'); await step(60);
+  assert.equal(api.tabsById.get(1).url,differentHost);
 });

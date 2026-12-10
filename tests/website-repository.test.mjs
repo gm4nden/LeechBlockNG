@@ -5,6 +5,7 @@ import {createEngine} from '../prototype/simulation.mjs';
 import {sampleConfig} from '../prototype/sample.mjs';
 import {withCurrentAccess} from '../prototype/workspace.mjs';
 import {createSyncTransfer} from '../website/sync.mjs';
+import {migrateLegacy,parseImport,exportSettings} from '../website/migration.mjs';
 
 const at=(h,m=0,s=0)=>new Date(2026,11,7,h,m,s).getTime();
 async function profile(seed=sampleConfig(),saved={},classicBudget){
@@ -68,10 +69,66 @@ test('history omits classic and native credentials; restorations retain active s
   const restored=withCurrentAccess(h,b);assert.equal(restored.legacy.options.password,'current-settings');assert.equal(restored.legacy.options.passwordSetSpec1,'current-site');
 });
 
+test('fresh-install history restores settings but keeps current Classic access, without inventing sets',async()=>{
+  for(const access of [{},{oa:'1',password:'sample-credential',prevPastePassword:true},{oa:'2',accessCodeImage:false}]) {
+    const p=await profile(migrateLegacy({}).config);
+    await p.save(migrateLegacy({numSets:'1',setName1:'Later set',sites1:'example.org',times1:'0000-2400',...access}).config);
+    if(access.password) await p.repo.unlock(7,access.password);
+    if(access.oa==='2') await p.repo.unlock(7,p.repo.status(7).challenge.code);
+    const target=withCurrentAccess(p.repo.status(7,true).workspace.versions[0].config,p.repo.config());
+    await p.save(target);
+    assert.deepEqual(p.repo.config().sites,[]);
+    assert.deepEqual(p.repo.config().legacy.sets,[]);
+    assert.equal(p.repo.config().legacy.options.numSets,undefined);
+    for(const [key,value] of Object.entries(access)) assert.equal(p.repo.config().legacy.options[key],value);
+    const roundtrip=parseImport(exportSettings(target),{previous:target}).config;
+    assert.deepEqual(roundtrip,target);
+    if(access.password) {
+      p.repo.forget(7);
+      assert.equal(p.repo.status(7,true).workspace,null);
+      assert.equal((await p.repo.unlock(7,access.password)).workspace.revision,2);
+    }
+  }
+});
+
+function syncArea(records={}) {
+  return {get:async()=>structuredClone(records),set:async patch=>Object.assign(records,patch),remove:async keys=>{for(const key of keys) delete records[key];}};
+}
+
 test('sync stages complete documents and refuses unreviewed replacements',async()=>{
-  const records={},area={get:async key=>key==null?records:{[key]:records[key]},set:async patch=>Object.assign(records,patch)};
+  const records={},area=syncArea(records);
   const a=createSyncTransfer(area),b=createSyncTransfer(area),one='a'.repeat(9010),two='second document';
   assert.equal(await a.write(1,one,()=>{}),true);await assert.rejects(b.write(7,two,()=>{}),/Review/);assert.equal(await b.read(7),one);
   await b.write(7,two,()=>{});await assert.rejects(a.write(1,one,()=>{}),/Review/);assert.equal(await a.read(1),two);
+  assert.equal(Object.keys(records).length,2,'only the head and the one live chunk remain');
   await assert.rejects(a.write(1,'blocked',()=>{throw Error('Locked');}),/Locked/);assert.equal(await b.read(7),two);
+});
+
+test('shrinking an old sync document removes retired data only after the replacement succeeds',async()=>{
+  const records={websiteSyncV1:{format:1,id:'old',parts:2},websiteSyncPart0:{id:'old',text:'old '},websiteSyncPart1:{id:'old',text:'domains'},websiteSyncPart9:{id:'older',text:'retired domains'},unrelated:'keep'};
+  const area=syncArea(records),transfer=createSyncTransfer(area),set=area.set;
+  assert.equal(await transfer.read(1),'old domains');
+  area.set=async()=>{throw Error('quota');};
+  await assert.rejects(transfer.write(1,'short',()=>{}),/quota/);
+  assert.equal(await transfer.read(1),'old domains');
+  area.set=set;
+  await transfer.write(1,'short',()=>{});
+  assert.equal(await transfer.read(1),'short');
+  assert.equal(records.unrelated,'keep');
+  assert.doesNotMatch(JSON.stringify(records),/domains/);
+  assert.equal(Object.keys(records).length,3);
+});
+
+test('late sync cleanup cannot erase a later, longer publication',async()=>{
+  const records={},first=syncArea(records),newer=createSyncTransfer(syncArea(records)),old=createSyncTransfer(first);
+  await old.write(1,'a'.repeat(2500),()=>{});
+  const remove=first.remove;
+  first.remove=async keys=>{
+    assert.equal(await newer.read(2),'short');
+    await newer.write(2,'b'.repeat(3500),()=>{});
+    await remove(keys);
+  };
+  await old.write(1,'short',()=>{});
+  assert.equal(await old.read(1),'b'.repeat(3500));
+  assert.equal(Object.keys(records).length,5);
 });

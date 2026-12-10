@@ -1,0 +1,183 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createEngine} from '../prototype/simulation.mjs';
+import {windowState} from '../prototype/workspace.mjs';
+import {createEnforcement} from '../website/enforcement.mjs';
+import {migrateLegacy,validateConfig} from '../website/migration.mjs';
+import {createRepository} from '../website/repository.mjs';
+
+const time = text => new Date(`2026-12-07T${text}`).getTime();
+const minute = 60_000;
+const allDay = [{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}];
+const site = id => ({id,name:id,basis:'open',patterns:[`${id}.example`],exceptions:[]});
+const rule = (id,kind,details) => ({id,name:id,kind,enabled:true,members:[id],schedule:allDay,...details});
+const config = (rules,protection={enabled:false,windows:[],surfaces:[]}) => ({sites:rules.map(r=>site(r.id)),rules,protection});
+const open = (engine,id) => engine.apply({type:'open',site:id,tab:id,url:`https://${id}.example/`,focused:true});
+const gateURL = 'moz-extension://test/website/gate.html';
+function clockFixture(wall,urls) {
+  let monotonic = 0;
+  const tabs = new Map(urls.map((url,index) => [index+1,{id:index+1,url,title:'Test page',windowId:1,active:index===0,audible:false,incognito:false,mutedInfo:{muted:false}}]));
+  const handlers = new Set();
+  const browser = {
+    runtime:{getURL:path=>`moz-extension://test/${path}`,onMessage:{addListener:fn=>handlers.add(fn),removeListener:fn=>handlers.delete(fn)}},
+    tabs:{query:async()=>[...tabs.values()].map(t=>({...t})),update:async(id,change)=>{
+      const next={...tabs.get(id),...change}; tabs.set(id,next);return {...next};
+    },sendMessage:async()=>undefined,remove:async id=>tabs.delete(id)},
+    windows:{getLastFocused:async()=>({id:1,focused:true})},
+  };
+  return {browser,tabs,options:{clock:()=>wall,monotonicClock:()=>monotonic,sleepCutoffMs:6*60*minute,tickMs:2**30,onError:error=>{throw error;}},
+    step(delta,adjustment=0){monotonic+=delta;wall+=delta+adjustment;},
+    async gateAction(id,action){ const tab=tabs.get(id); return Promise.all([...handlers].map(fn=>fn({type:'website-gate',action},{tab,url:tab.url}))).then(replies=>replies.find(Boolean)); },
+  };
+}
+
+test('a migrated Classic access-prevention window cannot permanently hide Protection itself',async()=>{
+  const initial=migrateLegacy({numSets:'1',apt:'1000-1020'},{now:time('12:00')});
+  const cfg=structuredClone(initial.config);
+  cfg.protection={enabled:true,surfaces:['protection'],windows:[{days:[1],start:'10:00:30',end:'10:20'}]};
+  assert.throws(()=>validateConfig(cfg),/Classic access prevention/);
+
+  // Half a minute of actual overlap remains reachable; touching endpoints do not.
+  cfg.protection.windows[0].end='10:20:30';
+  assert.equal(validateConfig(cfg),cfg);
+  cfg.protection.windows[0].end='10:19:30';
+  cfg.protection.surfaces=['sites'];
+  assert.equal(validateConfig(cfg),cfg);
+  cfg.protection.surfaces=['protection'];
+
+  // The Classic offset shifts *its* restricted hours, not the native window.
+  cfg.legacy.options.clockOffset='60';
+  assert.equal(validateConfig(cfg),cfg);
+  cfg.protection.windows[0]={days:[1],start:'09:00:30',end:'09:20'};
+  assert.throws(()=>validateConfig(cfg),/Classic access prevention/);
+  cfg.legacy.options.apt='0030-0100';
+  cfg.protection.windows[0]={days:[6],start:'23:30',end:'00:00'};
+  assert.throws(()=>validateConfig(cfg),/Classic access prevention/);
+  cfg.protection.windows[0].end='00:00:30';
+  assert.equal(validateConfig(cfg),cfg);
+  cfg.protection.windows[0]={days:[0],start:'00:30',end:'01:00'};
+  cfg.legacy.options.apt='2330-2400';
+  cfg.legacy.options.clockOffset='-60';
+  assert.throws(()=>validateConfig(cfg),/Classic access prevention/);
+  cfg.protection.windows[0].start='00:29:30';
+  assert.equal(validateConfig(cfg),cfg);
+
+  // The background transaction must reject a candidate before storage changes.
+  const f=clockFixture(time('12:00'),[]), live=createEnforcement(f.browser,f.options);
+  const saved={};
+  const storage={get:async keys=>Object.fromEntries(keys.map(k=>[k,saved[k]])),set:async data=>Object.assign(saved,structuredClone(data))};
+  const repo=createRepository({storage,live,clock:f.options.clock,initial:()=>initial});
+  await repo.start();
+  const draft=structuredClone(repo.config());
+  draft.protection={enabled:true,surfaces:['protection'],windows:[{days:[1],start:'10:00',end:'10:20'}]};
+  await assert.rejects(repo.commit({actor:1,base:0,draft}),/Classic access prevention/);
+  assert.equal(repo.revision(),0);
+  draft.protection.windows[0].end='10:21';
+  await repo.commit({actor:1,base:0,draft});
+  assert.equal(repo.revision(),1);
+});
+
+test('Settings and the Firefox management gate share exact second boundaries',async t=>{
+  const protection={enabled:true,surfaces:['about:addons','protection'],windows:[{days:[1],start:'10:00:30',end:'10:20:30'}]};
+  const f=clockFixture(time('10:00:29'),['about:addons']);
+  const live=createEnforcement(f.browser,f.options);
+  t.after(()=>live.stop());
+  await live.configure(config([],protection));await live.start();
+  const monday=24*3600;
+  assert.equal(windowState(protection,monday+10*3600+29).open,false);
+  assert.equal((await f.gateAction(1,'status')).nextTime,time('10:00:30'));
+  f.step(1000);await live.flush();
+  assert.equal(windowState(protection,monday+10*3600+30).open,true);
+  assert.equal((await f.gateAction(1,'status')).state,'management-open');
+  await f.gateAction(1,'reopen');
+  assert.equal(f.tabs.get(1).url,'about:addons');
+  f.step(20*minute-1000);await live.flush();
+  assert.equal(f.tabs.get(1).url,'about:addons');
+  f.step(1000);await live.flush();
+  assert.equal(windowState(protection,monday+10*3600+20*60+30).open,false);
+  assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
+});
+
+test('live waits and rolling usage continue across a backwards wall correction and use the corrected schedule',async t=>{
+  const cfg=config([
+    rule('wait','entry',{seconds:60,autoStart:true,autoContinue:true,requireFocus:false}),
+    rule('usage','budget',{method:'rolling',period:60,amount:10}),
+    rule('schedule','block',{schedule:[{days:[1],start:'09:00',end:'10:00'}]}),
+  ]);
+  const f=clockFixture(time('10:05'),['https://wait.example/','https://usage.example/','https://schedule.example/']);
+  const live=createEnforcement(f.browser,f.options); t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  assert.equal(live.snapshot().wait.waitSeconds,60);
+  f.step(20_000);await live.flush();
+  f.step(10_000,-60*minute);await live.flush();
+  assert.equal(live.snapshot().wait.waitSeconds,30);
+  assert.equal(live.snapshot().usage.budgets[0].spent,0.5);
+  assert.equal(live.snapshot().schedule.state,'blocked');
+  f.step(30_000);await live.flush();
+  assert.equal(live.snapshot().wait.state,'allowed');
+  assert.equal(f.tabs.get(1).url,'https://wait.example/');
+  assert.equal(live.snapshot().usage.budgets[0].spent,1);
+  const checkpoint=live.checkpoint();
+  assert.equal(checkpoint.time,time('09:06'));
+  assert.equal(checkpoint.elapsedTime,time('10:06'));
+  await live.stop();
+
+  // A restored background may begin with a wall clock earlier than its saved
+  // checkpoint. Its rolling intervals still age in the elapsed coordinate.
+  const restoredClock=clockFixture(time('08:06'),['https://usage.example/','https://wait.example/']);
+  const restored=createEnforcement(restoredClock.browser,restoredClock.options);t.after(()=>restored.stop());
+  await restored.configure(cfg,{checkpoint});await restored.start();
+  restoredClock.step(30_000);await restored.flush();
+  assert.equal(restored.snapshot().usage.budgets[0].spent,1.5);
+  assert.equal(restored.snapshot().wait.waitSeconds,30);
+  assert.deepEqual(restored.checkpoint().budgets.usage.history,[[time('10:05'),time('10:06:30')]]);
+  restoredClock.step(30_000);await restored.flush();
+  assert.equal(restored.snapshot().wait.state,'allowed');
+  assert.equal(restored.snapshot().usage.budgets[0].spent,2);
+});
+
+test('restoring at an earlier wall time cannot grant the same fixed reset or scheduled credit twice',()=>{
+  const cfg=config([
+    rule('fixed','budget',{method:'fixed',period:60,amount:2}),
+    rule('grant','budget',{method:'scheduled',amount:2,grants:[{days:[1],time:'10:00',amount:1},{days:[1],time:'11:00',amount:1}]}),
+  ]);
+  let engine=createEngine(cfg,{start:time('09:59')});
+  engine.advanceTo(time('10:00'));open(engine,'fixed');open(engine,'grant');
+  engine.advanceTo(time('10:00:30'));
+  const checkpoint=engine.checkpoint();
+  // The installed checkpoint format predating the two-clock ledger has no
+  // separate clock fields. Restoring one still must not repeat its grants.
+  delete checkpoint.elapsedTime;
+  delete checkpoint.civilHighWater;
+  engine=createEngine(cfg,{start:time('09:59:30'),checkpoint});
+  open(engine,'fixed');open(engine,'grant');
+  engine.advanceTo(time('10:00'));
+  const snap=engine.snapshot();
+  assert.equal(snap.fixed.budgets[0].balance,1);
+  assert.equal(snap.grant.budgets[0].balance,0);
+  assert.equal(snap.grant.nextTime,time('11:00'));
+  assert.equal(snap.fixed.budgets[0].nextTime,time('11:00'));
+  engine.advanceTo(time('11:00'),{idle:true});
+  assert.equal(engine.snapshot().grant.budgets[0].balance,1);
+  assert.equal(engine.snapshot().fixed.budgets[0].balance,2);
+});
+
+test('elapsed rolling releases and first-use expiry keep their timing after clock correction and restart',()=>{
+  const cfg=config([
+    rule('anchored','budget',{method:'anchored',period:2,amount:2}),
+    rule('rolling','budget',{method:'rolling',period:2,amount:2}),
+  ]);
+  let engine=createEngine(cfg,{start:time('10:00')});
+  for(const id of ['anchored','rolling']) open(engine,id);
+  engine.advanceTo(time('10:00:30'));
+  for(const id of ['anchored','rolling']) engine.apply({type:'close',site:id,tab:id});
+  engine.advanceTo(time('09:00'),{elapsed:10_000});
+  engine=createEngine(cfg,{start:time('08:00'),checkpoint:engine.checkpoint()});
+  engine.advanceTo(time('08:01:19'));
+  assert.equal(engine.snapshot().anchored.budgets[0].balance,1.5);
+  assert.equal(engine.snapshot().rolling.budgets[0].balance,1.5);
+  engine.advanceTo(time('08:01:20'));
+  assert.equal(engine.snapshot().anchored.budgets[0].balance,2);
+  engine.advanceTo(time('08:01:50'));
+  assert.equal(engine.snapshot().rolling.budgets[0].balance,2);
+});

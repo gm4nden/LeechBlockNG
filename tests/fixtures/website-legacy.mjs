@@ -42,11 +42,11 @@ export function profileFixture() {
   return options;
 }
 
-// Legacy JSON applies escape() to text controls except sites/times. Text
-// exports encode day selections as a bit mask and use CRLF on Windows.
+// Classic escapes newlines in text controls except sites/times. Text exports
+// also encode day selections as a bit mask and use CRLF on Windows.
 export function asLegacyExport(options) {
   return Object.fromEntries(Object.entries(options).filter(([key]) => !key.startsWith('timedata')).map(([key,value]) =>
-    [key,typeof value === 'string' && !/^(sites|times)\d+$/.test(key) ? escape(value) : value]));
+    [key,typeof value === 'string' && !/^(sites|times)\d+$/.test(key) ? value.replace(/\n/g, '\\n') : value]));
 }
 export function asLegacyText(options) {
   return Object.entries(asLegacyExport(options)).map(([key,value]) => `${key}=${Array.isArray(value) ? value.reduce((n,on,i) => n + (on ? 2**i : 0),0) : value}`).join('\r\n');

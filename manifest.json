@@ -103,6 +103,7 @@
 	"permissions": [
 		"alarms",
 		"menus",
+		"sessions",
 		"storage",
 		"tabs",
 		"unlimitedStorage",

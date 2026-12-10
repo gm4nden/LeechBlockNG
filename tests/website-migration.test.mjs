@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {migrateLegacy, parseImport, exportSettings, validateConfig} from '../website/migration.mjs';
+import {classicDraft} from '../website/service.mjs';
+import {createEngine} from '../prototype/simulation.mjs';
 import {matchesPage} from '../prototype/matching.mjs';
 import {sampleConfig} from '../prototype/sample.mjs';
 import {NOW, timerId, legacyFixture, profileFixture, asLegacyExport, asLegacyText} from './fixtures/website-legacy.mjs';
@@ -19,6 +21,11 @@ function optionsFor(n, sets, general = {}) {
     for (const [key,value] of Object.entries({days:allDays(),activeBlock:true,...set})) options[`${key}${i+1}`] = value;
   });
   return options;
+}
+
+function compileClassic(options, set) {
+  const compiled = globalThis.LeechBlockLegacy.getRegExpSites(options[`sites${set}`], options.matchSubdomains);
+  for (const key of ['block','allow','refer','keyword']) options[`${key}RE${set}`] = compiled[key];
 }
 
 test('fresh install is empty and unlocked, even when classic defaults have been initialized', () => {
@@ -52,6 +59,7 @@ test('12 sets become four websites plus individually preserved restrictions and 
   assert.equal(bySet(config,1).seconds,60);
   assert.equal(bySet(config,1).requireFocus,false);
   assert.equal(bySet(config,1).autoStart,true);
+  assert.equal(bySet(config,1).legacyEntry,true);
   assert.equal(bySet(config,2).amount,40);
   assert.equal(bySet(config,2).period,120);
   assert.equal(bySet(config,2).legacyPeriod,true);
@@ -93,7 +101,7 @@ test('retry is deterministic and options-only text/JSON supply no invented usage
   const first = migration(input);
   assert.deepEqual(migration(input),first);
   assert.deepEqual(input,unchanged);
-  // Current legacy exports are escaped JSON or numbered CRLF text.
+  // Current Classic exports are JSON or numbered CRLF text.
   const fromText = parseImport(asLegacyText(input),{previous:first.config,now:NOW});
   const fromJSON = parseImport(JSON.stringify(asLegacyExport(input)),{previous:first.config,now:NOW});
   for (const result of [fromText,fromJSON]) {
@@ -105,6 +113,18 @@ test('retry is deterministic and options-only text/JSON supply no invented usage
   const claimedUsage = asLegacyExport(input);
   claimedUsage.timedata2 = [0,0,0,1,0,0,0,0,0];
   assert.deepEqual(parseImport(JSON.stringify(claimedUsage),{now:NOW}).seeds,{});
+});
+
+test('Classic text and JSON decode newlines without corrupting literal percent escapes', () => {
+  const blockURL = 'https://redirect.example/?note=a%26b&link=%252F';
+  const customMsg = 'First line with %0A.\nSecond line with 100%.';
+  const input = optionsFor(1,[{sites:'media.example',times:'0000-2400',blockURL,customMsg}]);
+  for (const backup of [asLegacyText(input), JSON.stringify(asLegacyExport(input))]) {
+    const result = parseImport(backup,{now:NOW,classicOnly:true});
+    assert.deepEqual(result.legacySets,[1]);
+    assert.equal(result.config.legacy.options.blockURL1,blockURL);
+    assert.equal(result.config.legacy.options.customMsg1,customMsg);
+  }
 });
 
 test('old files lacking timer UUIDs preserve identities across reorder and rename', () => {
@@ -263,7 +283,7 @@ test('invalid files and forged legacy conversion metadata fail without mutating 
   const broken = [
     '', '{', '[]', '{}', '{"format":"leechblock-website-settings","version":999,"config":{}}',
     'unknown=1', 'numSets=12\ninvalid', 'numSets=1\ndisable1=maybe', 'numSets=1\ndays1=128',
-    'numSets=1\ntimes1=2500-2700', 'numSets=1\nlimitMins1=bad', 'numSets=1\nregexpBlock1=%5B',
+    'numSets=1\ntimes1=2500-2700', 'numSets=1\nlimitMins1=bad', 'numSets=1\nregexpBlock1=[',
     `numSets=2\ntimerId1=${timerId(1)}\ntimerId2=${timerId(1)}`,
   ];
   for (const text of broken) assert.throws(() => parseImport(text,{now:NOW,previous:config}),undefined,text);
@@ -318,4 +338,100 @@ test('a duplicate from an older file gets independent identity rather than reusi
   assert.notEqual(bySet(config,2).id,bySet(config,1).id);
   assert.notEqual(bySet(config,2).timer.id,bySet(config,1).timer.id);
   assert.deepEqual(seeds,{});
+});
+
+test('Classic saves retain spent identities for old backups resolved against actual local options', () => {
+  const input = optionsFor(1,[{setName:'Media',sites:'media.example',limitMins:'10',limitPeriod:'1800',timerId:timerId(1)}]);
+  const current = migration(input).config;
+  const installed = {...current.legacy.options,timedata1:[NOW/1000-3600,600,NOW/1000-600,300,0,0,0,0,0]};
+  const raw = {...input,setName1:'Renamed'};
+  delete raw.timerId1;
+  // The Classic picker resolves the same options-only input before the form
+  // fills defaults. A raw save without ID must resolve it in the backend too.
+  const picked = parseImport(asLegacyText(raw),{previous:{...current,legacy:{...current.legacy,options:installed}},now:NOW,classicOnly:true});
+  for (const options of [picked.config.legacy.options,raw]) {
+    const {draft,losses} = classicDraft(current,installed,options,compileClassic,NOW);
+    assert.deepEqual(losses,[]);
+    assert.equal(bySet(draft,1).id,ruleId(1));
+    assert.equal(bySet(draft,1).name,'Renamed');
+    assert.equal(bySet(draft,1).timer.id,installed.timerId1);
+  }
+});
+
+test('effective Classic advance warnings fire before a migrated budget blocks', () => {
+  const {config} = migration(optionsFor(1,[{sites:'media.example',limitMins:'2',limitPeriod:'1800'}],{warnSecs:'60',warnImmediate:true}));
+  const site = config.sites[0].id;
+  const engine = createEngine(config,{start:NOW});
+  engine.apply({type:'open',site,url:'https://media.example/',focused:true});
+  assert.equal(engine.snapshot()[site].warning,null);
+  engine.apply({type:'advance',seconds:60});
+  assert.equal(engine.snapshot()[site].warning?.seconds,60);
+  engine.apply({type:'advance',seconds:60});
+  assert.equal(engine.snapshot()[site].state,'blocked');
+  assert.equal(engine.snapshot()[site].warning,null);
+});
+
+test('converted entry admissions are per tab and host, with explicit opener inheritance', () => {
+  const {config} = migration();
+  const [site] = bySet(config,1).members;
+  let engine = createEngine(config,{start:NOW});
+  const open = (tab, url, openerTab) => engine.apply({type:'open',site,tab,url,openerTab,audio:true});
+  const tabs = () => Object.fromEntries(engine.snapshot()[site].tabs.map(tab=>[tab.id,tab.state]));
+  open(1,'https://youtube.com/');
+  engine.apply({type:'advance',seconds:60});
+  open(2,'https://youtube.com/');
+  open(3,'https://www.youtube.com:8443/',1);
+  assert.deepEqual(tabs(),{1:'allowed',2:'waiting',3:'allowed'});
+  engine.apply({type:'advance',seconds:10});
+  assert.equal(engine.snapshot()[site].countedMinutes,1/6);
+  engine = engine.reconfigure(config);
+  assert.deepEqual(tabs(),{1:'allowed',2:'waiting',3:'allowed'});
+  assert.equal(engine.snapshot()[site].tabs.find(tab=>tab.id===2).waitSeconds,50);
+  engine.apply({type:'activity',site,tab:1,url:'https://youtu.be/video'});
+  assert.equal(tabs()[1],'waiting');
+  engine.apply({type:'activity',site,tab:3,url:'https://www.youtube.com/another'});
+  assert.equal(tabs()[3],'allowed');
+});
+
+test('splitting Classic sets reserves the former domain for unchanged and native-only rules', () => {
+  const {config} = migration(optionsFor(2,[
+    {sites:'alpha.example',times:'0000-1200',timerId:timerId(1)},
+    {sites:'alpha.example',limitMins:'20',limitPeriod:'3600',timerId:timerId(2)},
+  ]));
+  const [alpha] = bySet(config,1).members;
+  config.rules.push({id:'native-alpha',name:'Native limit',kind:'budget',amount:10,period:60,method:'fixed',members:[alpha],enabled:true});
+  const raw = {...config.legacy.options,sites1:'beta.example'};
+  compileClassic(raw,1);
+  const {draft} = classicDraft(config,config.legacy.options,raw,compileClassic,NOW);
+  const [beta] = bySet(draft,1).members;
+  assert.notEqual(beta,alpha);
+  assert.deepEqual(bySet(draft,2).members,[alpha]);
+  assert.deepEqual(draft.rules.find(rule=>rule.id==='native-alpha').members,[alpha]);
+  assert.deepEqual(draft.sites.find(site=>site.id===alpha).patterns,['alpha.example']);
+  assert.deepEqual(draft.sites.find(site=>site.id===beta).patterns,['beta.example']);
+});
+
+test('moving an edited website rule back to Classic carries representable values and previews losses', () => {
+  const {config} = migration(optionsFor(1,[
+    {setName:'Media budget',sites:'media.example',limitMins:'40',limitPeriod:'7200',timerId:timerId(1)},
+  ]));
+  const rule = bySet(config,1);
+  rule.amount = 50;
+  rule.schedule = [{days:[1,2,3,4,5],start:'09:00',end:'17:00'}];
+  const raw = {...config.legacy.options,closeTab1:true};
+  const result = classicDraft(config,config.legacy.options,raw,compileClassic,NOW);
+  assert.deepEqual(result.losses,[]);
+  assert.equal(bySet(result.draft,1),undefined);
+  assert.deepEqual(result.draft.legacy.sets,[1]);
+  assert.equal(result.draft.legacy.options.timerId1,timerId(1));
+  assert.equal(result.draft.legacy.options.limitMins1,'50');
+  assert.equal(result.draft.legacy.options.times1,'0900-1700');
+  assert.deepEqual(result.draft.legacy.options.days1,[false,true,true,true,true,true,false]);
+  assert.equal(result.draft.legacy.options.conjMode1,true);
+  assert.equal(result.draft.legacy.options.closeTab1,true);
+  rule.method = 'rolling';
+  rule.legacyPeriod = false;
+  const divergent = classicDraft(config,config.legacy.options,{...raw,limitMins1:'45'},compileClassic,NOW);
+  assert.equal(divergent.draft.legacy.options.limitMins1,'45');
+  assert.match(divergent.losses.join('\n'),/media budget.*replenishment method/i);
 });

@@ -16,7 +16,9 @@ The private package uses the UI assets from the [official LeechBlock NG 1.8 rele
 
 **Settings** opens the website editor. Change an allowance directly in its restriction row. Use **Preview** to compare saved rules with the draft, including the current usage snapshot. **History → Restore as draft** restores settings, not time spent; nothing takes effect until **Save**.
 
-A fresh install has no website restrictions and no scheduled editing lock. An in-place update keeps the same add-on ID, compatible set and timer identities, counters and explicit protection choices. Sets that need the original evaluator remain available in **Advanced / Classic settings**. Settings-only imports cannot recover prior usage. Import and Firefox Sync changes are reviewed against the local settings before saving.
+A fresh install has no website restrictions and no scheduled editing lock. An in-place update keeps the same add-on ID, compatible set and timer identities, counters and explicit protection choices. A delay brought over from Classic still applies separately to each tab and host; a new website entry delay covers the whole visit. Sets that need the original evaluator remain available in **Advanced / Classic settings**.
+
+Settings backups contain rules, not browsing time. Importing a matching rule keeps the time already spent in this profile; it cannot recover time from another profile. Previewing a second backup does not replace an import you have already added to the draft.
 
 Protection applies only to the selected settings and Firefox tabs. It does not make the add-on uninstall-proof. Firefox controls whether an extension can reopen a privileged page or resume media playback; use the supplied reopen or resume instructions when needed.
 

@@ -26,18 +26,21 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     const native=settingsKey(p);
     if (native) return {key:native,mode:p.accessMode};
     if (legacy?.oa==='1' && legacy.password) return {key:'classic:'+legacy.password,mode:'password',classic:true};
-    if (+legacy?.oa>1) return {key:'classic-code:'+legacy.oa,mode:'code',size:Math.min(128,2**(+legacy.oa-2)*32)};
+    if (+legacy?.oa>1) return {key:'classic-code:'+legacy.oa,mode:'code',classic:true,size:Math.min(128,2**(+legacy.oa-2)*32)};
     return null;
   }
   function challenge(actor) {
     const cred=credential(); if (!cred || (actor!=null && sessions.get(actor)===cred.key)) return null;
-    if (cred.mode!=='code' || actor==null) return {mode:cred.mode};
+    const legacy=config().legacy?.options, presentation=cred.classic ?
+      cred.mode==='code' ? {asImage:legacy.accessCodeImage!==false,preventPaste:true} :
+        {hidePassword:legacy.hpp!==false,preventPaste:legacy.prevPastePassword===true} : {};
+    if (cred.mode!=='code' || actor==null) return {mode:cred.mode,...presentation};
     let existing=challenges.get(actor);
     if (!existing || existing.key!==cred.key) {
       let code=''; do {code+=randomAccessCode();} while(code.length<(cred.size || 8));
       existing={key:cred.key,code}; challenges.set(actor,existing);
     }
-    return {mode:'code',code:existing.code};
+    return {mode:'code',code:existing.code,...presentation};
   }
   function denyAccess(actor) {
     const p=policy(); if(p.readReason) fail(p.readReason);
@@ -106,7 +109,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     let restored=cp;
     for(const rule of draft.rules) {
       const old=Object.hasOwn(record.retired,rule.id) && record.retired[rule.id]; if(!old) continue;
-      const aged=createEngine(old.config,{start:cp.time,checkpoint:old.checkpoint}).checkpoint();
+      const aged=createEngine(old.config,{start:cp.civilHighWater ?? cp.time,startElapsed:cp.elapsedTime ?? cp.time,checkpoint:old.checkpoint}).checkpoint();
       if(restored===cp) restored=structuredClone(cp);
       if(aged.budgets[rule.id]) restored.budgets[rule.id]=aged.budgets[rule.id];
       for(const [id,s] of Object.entries(aged.sites)) if(s.repeats?.[rule.id]) {
@@ -119,7 +122,8 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     for(const rule of draft.rules) {
       if(rule.kind!=='budget' || cp.budgets[rule.id]) continue;
       const old=classicBudget(rule,cp.time);if(!old) continue;
-      const carried=new Budget(old.rule,cp.time,old.seed).checkpoint(cp.time);
+      const elapsed=cp.elapsedTime ?? cp.time;
+      const carried=new Budget(old.rule,elapsed,old.seed,undefined,{offset:cp.time-elapsed,highWater:cp.civilHighWater ?? cp.time}).checkpoint(elapsed);
       if((restored.budgets[rule.id]?.spent ?? -1)>carried.spent) continue;
       if(restored===cp) restored=structuredClone(cp);
       restored.budgets[rule.id]=carried;
@@ -141,7 +145,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
         const sites=Object.fromEntries(Object.entries(cp.sites).filter(([,s])=>s.repeats?.[r.id]).map(([id,s])=>[id,{repeats:{[r.id]:s.repeats[r.id]}}]));
         if(cp.budgets[r.id] || Object.keys(sites).length) retired[r.id]={
           config:{sites:previous.sites.filter(s=>r.members.includes(s.id)).map(({id,basis})=>({id,basis})),rules:[r]},
-          checkpoint:{time:cp.time,clockOffset:cp.clockOffset,budgets:cp.budgets[r.id]?{[r.id]:cp.budgets[r.id]}:{},sites}
+          checkpoint:{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:cp.budgets[r.id]?{[r.id]:cp.budgets[r.id]}:{},sites}
         };
       }
       for(const id of active) delete retired[id];
@@ -152,7 +156,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       const next={...record,workspace,retired,notices:notices ?? record.notices};
       const physical=project(draft,previous,cp);
       await storage.set({...physical,[STATE]:next,[USAGE]:{revision:workspace.revision,checkpoint:converted.checkpoint}});
-      ++epoch; record=next; applyClassic(draft,physical);
+      ++epoch; record=next; applyClassic(draft,physical,actor);
       return {config:draft,checkpoint:converted.checkpoint};
       });
       return status(actor,true);

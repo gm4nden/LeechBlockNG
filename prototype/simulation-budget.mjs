@@ -23,18 +23,20 @@ export function sameAccounting(rule, checkpoint) {
 }
 
 export class Budget {
-  constructor(rule, start, seed, checkpoint) {
+  constructor(rule, start, seed, checkpoint, calendar = null) {
     this.rule = rule;
     this.capacity = toMs(rule.amount);
     this.period = toMs(rule.period);
     this.method = rule.method;
+    this.calendar = calendar;
+    const wall = this.calendarTime(start);
     this.seedNote = null;
     this.spent = seed?.spent !== undefined ? toMs(seed.spent) : Math.max(0, this.capacity - toMs(seed?.balance ?? rule.amount));
     this.carry = rule.rollover ? (seed?.carry !== undefined ? toMs(seed.carry) : Math.max(0, toMs(seed?.balance) - this.capacity)) : 0;
     if (this.method === 'fixed') {
-      this.reset = nextFixedReset(rule, start);
+      this.reset = nextFixedReset(rule, wall);
       if (rule.legacyPeriod) {
-        this.legacyStart = legacyFixedStart(rule, start);
+        this.legacyStart = legacyFixedStart(rule, wall);
         this.legacyRolloverEnd = seed?.rolloverEnd ?? this.legacyStart + this.period;
         this.legacyTrackedCarry = seed?.trackedCarry !== undefined ? toMs(seed.trackedCarry) : Math.max(0, this.capacity - this.spent);
       }
@@ -49,6 +51,7 @@ export class Budget {
     }
     if (this.method === 'rolling') {
       this.use = [];
+      this.discarded = (seed?.discarded ?? []).filter(d => d.until > start).map(d => ({...d}));
       const history = (seed?.history ?? []).map(({start: a, end: b}) => [toTime(a), Math.min(start, toTime(b))]).sort((a, b) => a[0] - b[0]);
       for (const [a, b] of history) if (b > a && b > start - this.period) this.record(Math.max(a, start - this.period), b);
       this.held = seed?.held !== undefined ? toMs(seed.held) : Math.max(0, this.spent - this.rollingSpent(start));
@@ -62,7 +65,7 @@ export class Budget {
     if (this.method === 'scheduled') {
       this.grants = compileGrants(rule.grants);
       this.stock = seed ? Math.max(0, this.capacity - this.spent) : 0;
-      this.grant = nextGrant(this.grants, start, !seed && !checkpoint);
+      this.grant = nextGrant(this.grants, wall, !seed && !checkpoint && wall === this.wallTime(start));
       if (!checkpoint) this.replenish(start);
     }
     if (checkpoint) {
@@ -83,13 +86,29 @@ export class Budget {
         this.use = checkpoint.history.map(span => [...span]);
         this.held = checkpoint.held;
         this.heldUntil = checkpoint.heldUntil;
+        this.discarded = (checkpoint.discarded ?? []).map(d => ({...d}));
       }
       if (this.method === 'regen') this.stock = this.capacity - checkpoint.spent;
       if (this.method === 'scheduled') this.stock = Math.min(this.capacity, checkpoint.capacity - checkpoint.spent);
     }
   }
 
+  // The calendar watermark prevents a corrected wall clock from replaying
+  // grants/resets. Usage and every duration still run on the elapsed ledger.
+  calendarTime(time) {
+    return this.calendar ? Math.max(this.calendar.highWater, time + this.calendar.offset) : time;
+  }
+
+  elapsedTime(wall) {
+    return wall == null ? null : wall - (this.calendar?.offset ?? 0);
+  }
+
+  wallTime(time) {
+    return time == null ? null : time + (this.calendar?.offset ?? 0);
+  }
+
   refreshClock(time) {
+    time = this.calendarTime(time);
     if (this.method === 'fixed') {
       if (this.rule.legacyPeriod) this.rebaseLegacy(time);
       else this.reset = nextFixedReset(this.rule, time);
@@ -146,6 +165,7 @@ export class Budget {
       // merged. No tab identity, page, or per-visit events are stored.
       history: this.method === 'rolling' ? this.use.map(([a, b]) => [Math.max(a, time - this.period), b]) : [],
       held: this.held ?? 0, heldUntil: this.heldUntil ?? null,
+      ...(this.method === 'rolling' ? {discarded:this.discarded.map(d => ({...d}))} : {}),
       seedNote: this.seedNote,
     };
   }
@@ -158,6 +178,7 @@ export class Budget {
       ...(this.legacyStart == null ? {} : {rolloverEnd: this.legacyRolloverEnd, trackedCarry: this.legacyTrackedCarry / MINUTE}),
       anchor: checkpoint.anchor, history: checkpoint.history.map(([start, end]) => ({start, end})),
       held: checkpoint.held / MINUTE, heldUntil: checkpoint.heldUntil,
+      ...(this.method === 'rolling' ? {discarded:checkpoint.discarded} : {}),
     };
   }
 
@@ -165,8 +186,8 @@ export class Budget {
   // cannot establish an older period's consumption, and a current aggregate
   // does not establish a first-use anchor. Retain the known debit, rather
   // than inventing timestamps or minting a fresh allowance.
-  static convert(rule, time, checkpoint) {
-    const budget = new Budget(rule, time, {spent: checkpoint.spent / MINUTE});
+  static convert(rule, time, checkpoint, calendar) {
+    const budget = new Budget(rule, time, {spent: checkpoint.spent / MINUTE}, undefined, calendar);
     budget.spent = checkpoint.spent;
     if (rule.method === 'fixed' && rule.legacyPeriod) budget.legacyTrackedCarry = Math.max(0, budget.capacity - budget.spent);
     if (budget.method === 'rolling') {
@@ -188,6 +209,7 @@ export class Budget {
   rollingSpent(time) {
     const windowStart = time - this.period;
     let spent = this.heldUntil != null && time < this.heldUntil ? this.held : 0;
+    for (const debit of this.discarded) if (debit.until > time) spent += debit.amount;
     for (const [start, end] of this.use) spent += Math.max(0, Math.min(time, end) - Math.max(windowStart, start));
     return spent;
   }
@@ -200,6 +222,7 @@ export class Budget {
   releaseBoundaries(time) {
     const events = new Set();
     if (this.heldUntil > time) events.add(this.heldUntil);
+    for (const debit of this.discarded) if (debit.until > time) events.add(debit.until);
     for (const [start, end] of this.use) {
       if (start + this.period > time) events.add(start + this.period);
       if (end + this.period > time) events.add(end + this.period);
@@ -208,7 +231,7 @@ export class Budget {
   }
 
   nextReleaseBoundary(time) {
-    const held = this.heldUntil > time ? this.heldUntil : null;
+    const held = first(this.heldUntil > time ? this.heldUntil : null, this.discarded.find(d => d.until > time)?.until);
     // Intervals are sorted and nonoverlapping, so the first future edge
     // is also the earliest. Avoid sorting/copying the history every tick.
     for (const [start, end] of this.use) {
@@ -225,6 +248,30 @@ export class Budget {
   }
 
   balance(time) { return Math.max(0, this.rawBalance(time)); }
+
+  // Discarding allowance is not time spent browsing. A rolling allowance
+  // holds the discarded balance for one window, without inventing a visit or
+  // changing the release timing of earlier consumption.
+  discard(time) {
+    if (this.method === 'rolling') {
+      const amount = this.balance(time);
+      if (amount > 0) this.discarded.push({amount,until:time + this.period});
+    } else if (this.method === 'scheduled' || this.method === 'regen') {
+      this.stock = Math.min(0,this.stock);
+    } else {
+      if (this.method === 'anchored' && this.anchor == null) this.anchor = time;
+      this.spent = Math.max(this.spent,this.capacity);
+      this.carry = 0;
+      if (this.rule.legacyPeriod) {
+        this.legacyTrackedCarry = 0;
+        this.legacyRolloverEnd = this.legacyStart + this.period;
+      }
+    }
+  }
+
+  resetRollover() {
+    if (this.method === 'fixed' && this.rule.rollover) this.carry = 0;
+  }
 
   usable(time) {
     const raw = this.rawBalance(time);
@@ -246,10 +293,10 @@ export class Budget {
     const enough = value => target === 0 ? value > 0 : value >= target;
     if (enough(raw) || target === 0 && this.usable(time)) return time;
     if (this.method === 'fixed') {
-      if (this.rule.legacyPeriod) return this.legacyRefillTime(enough);
+      if (this.rule.legacyPeriod) return this.elapsedTime(this.legacyRefillTime(enough));
       const nextBalance = this.capacity + (this.rule.rollover ? Math.max(0, this.capacity - this.spent) : 0);
-      if (enough(nextBalance)) return this.reset;
-      return this.rule.rollover && enough(2 * this.capacity) && this.reset != null ? nextFixedReset(this.rule, this.reset) : null;
+      if (enough(nextBalance)) return this.elapsedTime(this.reset);
+      return this.rule.rollover && enough(2 * this.capacity) && this.reset != null ? this.elapsedTime(nextFixedReset(this.rule, this.reset)) : null;
     }
     if (this.method === 'anchored') return enough(this.capacity) && this.anchor != null ? this.anchor + this.period : null;
     if (this.method === 'regen') {
@@ -259,7 +306,7 @@ export class Budget {
     }
     if (this.method === 'scheduled') {
       if (!enough(this.capacity)) return null;
-      return grantTimeForAmount(this.grants, time, (target || 1) - this.stock);
+      return this.elapsedTime(grantTimeForAmount(this.grants, this.calendarTime(time), (target || 1) - this.stock));
     }
     if (this.method === 'rolling') {
       if (!enough(this.capacity)) return null;
@@ -280,9 +327,9 @@ export class Budget {
 
   nextIncrement(time, earning) {
     switch (this.method) {
-      case 'fixed': return this.reset;
+      case 'fixed': return this.elapsedTime(this.reset);
       case 'anchored': return this.anchor != null ? this.anchor + this.period : null;
-      case 'scheduled': return this.grant?.time ?? null;
+      case 'scheduled': return this.elapsedTime(this.grant?.time);
       case 'regen': return earning && this.stock < this.capacity ? time + Math.ceil(Math.min(1000, this.capacity - this.stock) / this.earnRate) : null;
       case 'rolling':
         if (this.releaseRate(time) > 0) return time;
@@ -295,12 +342,12 @@ export class Budget {
   // anchored period merely by displaying a forecast.
   nextRebalanceBoundary(time, counted, earning) {
     switch (this.method) {
-      case 'fixed': return this.reset;
+      case 'fixed': return this.elapsedTime(this.reset);
       case 'anchored':
         return this.anchor != null ? this.anchor + this.period : counted && this.period > 0 ? time + this.period : null;
       case 'rolling':
         return first(this.nextReleaseBoundary(time), counted && this.period > 0 ? time + this.period : null);
-      case 'scheduled': return this.grant?.time ?? null;
+      case 'scheduled': return this.elapsedTime(this.grant?.time);
       case 'regen':
         if (!counted && earning && this.stock < this.capacity) {
           const next = time + Math.ceil((this.capacity - this.stock) / this.earnRate);
@@ -350,13 +397,14 @@ export class Budget {
 
   replenish(time) {
     const events = [];
-    if (this.method === 'fixed' && this.reset != null && time >= this.reset) {
+    const wall = this.calendarTime(time);
+    if (this.method === 'fixed' && this.reset != null && wall >= this.reset) {
       if (this.rule.legacyPeriod) {
-        if (this.rebaseLegacy(time)) events.push('fixed reset');
+        if (this.rebaseLegacy(wall)) events.push('fixed reset');
       } else {
         this.carry = this.rule.rollover ? Math.max(0, this.capacity - this.spent) : 0;
         this.spent = 0;
-        this.reset = nextFixedReset(this.rule, time);
+        this.reset = nextFixedReset(this.rule, wall);
         events.push('fixed reset');
       }
     }
@@ -371,16 +419,19 @@ export class Budget {
         this.heldUntil = null;
         events.push('seed debit released');
       }
+      let discarded = 0;
+      while (discarded < this.discarded.length && this.discarded[discarded].until <= time) discarded++;
+      if (discarded) this.discarded.splice(0,discarded);
       const horizon = time - this.period;
       let expired = 0;
       while (expired < this.use.length && this.use[expired][1] <= horizon) expired++;
       if (expired) this.use.splice(0, expired);
       if (this.use.length && this.use[0][0] < horizon) this.use[0][0] = horizon;
     }
-    if (this.method === 'scheduled' && this.grant && time >= this.grant.time) {
+    if (this.method === 'scheduled' && this.grant && wall >= this.grant.time) {
       this.stock = Math.min(this.capacity, this.stock + this.grant.amount);
       events.push(`grant ${this.grant.amount / MINUTE} min`);
-      this.grant = nextGrant(this.grants, time);
+      this.grant = nextGrant(this.grants, wall);
     }
     return events;
   }
@@ -389,6 +440,14 @@ export class Budget {
   // intermediate boundaries. One unused fixed period fills rollover; all
   // scheduled grants in (time,target] sum before the capacity clamp.
   advanceIdle(time, target, earning) {
+    if (this.method === 'fixed' || this.method === 'scheduled') this.advanceCalendar(this.calendarTime(time), this.calendarTime(target));
+    else {
+      this.advance(time, target - time, false, earning);
+      this.replenish(target);
+    }
+  }
+
+  advanceCalendar(time, target) {
     if (this.method === 'fixed' && this.reset != null && this.reset <= target) {
       if (this.rule.legacyPeriod) {
         this.rebaseLegacy(target);
@@ -405,9 +464,6 @@ export class Budget {
         this.stock = Math.min(this.capacity, this.stock + grantAmountBetween(this.grants, time, target));
         this.grant = nextGrant(this.grants, target);
       }
-    } else {
-      this.advance(time, target - time, false, earning);
-      this.replenish(target);
     }
   }
 
@@ -418,8 +474,8 @@ export class Budget {
       spent: spent / MINUTE, balance: this.balance(time) / MINUTE,
       capacity: this.capacity / MINUTE,
       members: [...this.rule.members], seedNote: this.seedNote,
-      nextTime: this.nextIncrement(time, earning), nextFiveTime: this.timeForBalance(time, 5 * MINUTE, earning),
-      nextFullTime: this.timeForBalance(time, this.capacity, earning),
+      nextTime: this.wallTime(this.nextIncrement(time, earning)), nextFiveTime: this.wallTime(this.timeForBalance(time, 5 * MINUTE, earning)),
+      nextFullTime: this.wallTime(this.timeForBalance(time, this.capacity, earning)),
       nextGrant: this.grant ? {time: this.grant.time, amount: this.grant.amount / MINUTE, balance: Math.min(this.capacity, this.stock + this.grant.amount) / MINUTE} : null,
     };
   }

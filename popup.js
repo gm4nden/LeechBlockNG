@@ -107,9 +107,7 @@ function resetRollover() {
 	let message = {
 		type: "reset-rollover",
 	};
-	browser.runtime.sendMessage(message);
-
-	window.close();
+	browser.runtime.sendMessage(message).then(()=>window.close(),error=>console.warn(error.message));
 }
 
 // Discard remaining time
@@ -118,9 +116,7 @@ function discardTime() {
 	let message = {
 		type: "discard-time",
 	};
-	browser.runtime.sendMessage(message);
-
-	window.close();
+	browser.runtime.sendMessage(message).then(()=>window.close(),error=>console.warn(error.message));
 }
 
 // Open online support page

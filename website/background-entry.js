@@ -22,6 +22,31 @@ async function bootWebsite() {
     const result={...gOptions};for(let i=1;i<=gNumSets;i++) result['timedata'+i]=gOptions['timedata'+i].slice();
     return result;
   };
+  const ruleId=(data,n)=>'legacy-rule-'+data['timerId'+n].toLowerCase();
+  function statistics() {
+    const data=gGotOptions?gOptions:initial;
+    return Object.fromEntries(Array.from({length:+data.numSets},(_,i)=>{
+      const n=i+1, td=data['timedata'+n];
+      return [ruleId(data,n),{start:td[0]*1000,total:td[1]*1000}];
+    }));
+  }
+  function statisticsView(checkpoint) {
+    const result=options(), native={};
+    const rules=new Map(gWebsite.repo.config().rules.map(r=>[r.id,r]));
+    for(let n=1;n<=gNumSets;n++) {
+      if(gLegacySets.has(n)) continue;
+      const id=ruleId(result,n),rule=rules.get(id),stat=checkpoint.statistics?.[id];
+      if(!rule) continue;
+      const td=result['timedata'+n],b=checkpoint.budgets[id];
+      if(stat) {td[0]=stat.start/1000;td[1]=stat.total/1000;}
+      native[n]={name:rule.name,balance:b?b.balance/1000:null,rollover:b?.rollover?b.carry/1000:null};
+    }
+    return {options:result,native};
+  }
+  function lockdowns(config,at) {
+    const data=gGotOptions?gOptions:initial,legacy=new Set([...(config.legacy?.sets ?? []),...managedSets]);
+    return classicLockdownExpiries(config,at,data,legacy);
+  }
   function compile(data,i) {
     const re=getRegExpSites(data['sites'+i],data.matchSubdomains);
     for(const key of ['block','allow','keyword','refer']) data[key+'RE'+i]=re[key];
@@ -40,27 +65,45 @@ async function bootWebsite() {
       const re=getRegExpSites(data['sites'+i],data.matchSubdomains);
       for(const key of ['block','allow','keyword','refer']) data[key+'RE'+i] ??= re[key];
     }
-    for(const rule of previous?.rules ?? []) {
-      if(!rule.legacySet || rule.kind!=='budget' || !checkpoint?.budgets[rule.id]) continue;
-      const id=previous.legacy?.options?.['timerId'+rule.legacySet];
-      if(!id) continue;
-      for(let n=1;n<=+data.numSets;n++) if(data['timerId'+n]===id) {
-        const b=checkpoint.budgets[rule.id],td=data['timedata'+n].slice();
-        td[2]=b.legacyStart!=null?b.legacyStart/1000:getTimePeriodStart(Math.floor(checkpoint.time/1000),data['limitPeriod'+n],data['limitOffset'+n]);
-        td[3]=b.spent/1000;td[5]=(b.carry || 0)/1000;
-        if(b.legacyTrackedCarry!=null) td[6]=b.legacyTrackedCarry/1000;
-        if(b.legacyRolloverEnd!=null) td[7]=b.legacyRolloverEnd/1000;
-        data['timedata'+n]=td;break;
+    for(let n=1;n<=+data.numSets;n++) {
+      const id=ruleId(data,n),stat=checkpoint?.statistics?.[id],b=checkpoint?.budgets[id];
+      if(!stat && !b) continue;
+      const td=data['timedata'+n].slice();
+      if(stat) {td[0]=stat.start/1000;td[1]=stat.total/1000;}
+      if(b) {
+        const period=+data['limitPeriod'+n],amount=+data['limitMins'+n]*60;
+        const start=getTimePeriodStart(Math.floor(checkpoint.time/1000)+(+data.clockOffset || 0)*60,period,+data['limitOffset'+n]);
+        const aligned=b.legacyPeriod && b.period===period*1000 && b.legacyStart===start*1000;
+        td[2]=start;td[3]=b.spent/1000;
+        td[5]=aligned && data['rollover'+n]?b.carry/1000:0;
+        td[6]=aligned && b.legacyTrackedCarry!=null?b.legacyTrackedCarry/1000:Math.max(0,amount-td[3]);
+        td[7]=aligned && b.legacyRolloverEnd!=null?b.legacyRolloverEnd/1000:start+period;
       }
+      data['timedata'+n]=td;
     }
     return data;
   }
-  function apply(config,physical) {
+  function apply(config,physical,actor=null) {
+    const sources=new Map();
+    for(let n=1;n<=gNumSets;n++) if(gLegacySets?.has(n) && gOptions['sitesURL'+n]) sources.set(gOptions['timerId'+n],{n,url:gOptions['sitesURL'+n]});
     gOptions=physical ?? compat(config);gStorage=browser.storage.local;gNumSets=+gOptions.numSets;
     gLegacySets=new Set([...(config.legacy?.sets ?? []),...managedSets]);
     gGotOptions=true;gDiagMode=gOptions.diagMode;gClockOffset=+gOptions.clockOffset;gIgnoreJumpSecs=+gOptions.ignoreJumpSecs;gAllFocused=gOptions.allFocused;gUseDocFocus=gOptions.useDocFocus;
     createRegExps();refreshMenus();refreshTicker();updateIcon();
     for(let n=1;n<=gNumSets;n++) gSavedTimeData[n]=gOptions['timedata'+n].toString();
+    if(gWebsite) {
+      const changed=[], current=new Set();
+      for(const n of gLegacySets) {
+        const id=gOptions['timerId'+n], url=gOptions['sitesURL'+n];
+        if(!url) continue;
+        current.add(id);
+        const old=sources.get(id);
+        if(old?.url!==url || url.includes('$S') && old.n!==n) changed.push(n);
+      }
+      for(const id of sources.keys()) if(!current.has(id)) gSiteListRequests.delete(id);
+      if(changed.length) loadSiteLists(changed,actor);
+      processTabs(false);
+    }
   }
   function budget(rule,time) {
     if(!rule.legacySet || !gGotOptions) return null;
@@ -98,7 +141,8 @@ async function bootWebsite() {
       if(JSON.stringify(old)!==JSON.stringify(draft.rules.filter(r=>r.legacySet===+n)) || current.sites.some(s=>sites.has(s.id) && JSON.stringify(s)!==JSON.stringify(draft.sites.find(d=>d.id===s.id)))) throw Error('This block set is managed by your administrator.');
     }
   }
-  const api=await connectWebsite(browser,{initial:()=>Object.keys(raw).length?initial:{},options,compile,apply,policy,budget,check,project:compat,managedSets});
+  const api=await connectWebsite(browser,{initial:()=>Object.keys(raw).length?initial:{},options,compile,apply,policy,budget,check,project:compat,managedSets,
+    statistics,statisticsView,lockdowns,sample:sampleClassicTime,timers:classicTimerRows,refreshAllowance:refreshClassicAllowance,changeAllowance:changeClassicAllowance,restartStatistics:restartClassicStatistics});
   gWebsite=api;refreshMenus();loadSiteLists();return api;
 }
 websiteService().catch(()=>{});

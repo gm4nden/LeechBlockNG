@@ -34,11 +34,35 @@ function ranges(windows) {
 		return out;
 	}, []);
 }
-export function protectionErrors(p) {
+export function protectionErrors(p, {blocked = [], offset = 0} = {}) {
 	if (!['none','code','password'].includes(p.accessMode ?? 'none')) return ['Choose a settings access method.'];
 	if (p.accessMode === 'password' && !isPasswordVerifier(p.accessPassword)) return ['Set a sample settings password before saving.'];
-	try { if (!ranges(p.windows).length && p.enabled) return ['Add a reachable editing window before enabling protection.']; }
-	catch (e) { return [e.message]; }
+	try {
+		const openings = ranges(p.windows);
+		if (!openings.length && p.enabled) return ['Add a reachable editing window before enabling protection.'];
+		if (p.enabled && p.surfaces.includes('protection') && blocked.length) {
+			// Classic tests minute periods on an offset-adjusted local clock.
+			// Compare recurring windows on an unshifted weekly clock, including
+			// the carry from an offset that crosses midnight.
+			const shift = ((offset % 1440) + 1440) % 1440 * 60;
+			const closed = blocked.flatMap(({start,end}) => Array.from({length:8}, (_,d) => [
+				d * DAY + start * 60 - shift, d * DAY + end * 60 - shift,
+			])).sort((a,b) => a[0] - b[0]);
+			const reachable = openings.some(([start,end]) => {
+				let cursor = Math.max(0,start);
+				end = Math.min(end,WEEK);
+				if (cursor >= end) return false;
+				for (const [a,b] of closed) {
+					if (b <= cursor) continue;
+					if (a > cursor) return true;
+					cursor = b;
+					if (cursor >= end) return false;
+				}
+				return cursor < end;
+			});
+			if (!reachable) return ['Add an editing window outside Classic access prevention before protecting Protection itself.'];
+		}
+	} catch (e) { return [e.message]; }
 	if (p.enabled && !p.surfaces.length) return ['Choose at least one surface to protect, or disable protection.'];
 	return [];
 }
@@ -50,7 +74,7 @@ export function windowState(p, second) {
 	const delta = hit && ((open ? hit[1] : hit[0]) - t);
 	const next = delta && delta < WEEK ? second + delta : null;
 	const day = next !== null && Math.floor(next / DAY) !== Math.floor(second / DAY) ? DAYS[dayNumber(next)] + ' ' : '';
-	return {open, next, label: (open ? 'Editing open' : 'Locked') + (next === null ? '' : ` until ${day}${clockTime(next)}`)};
+	return {open, next, label: (open ? 'Editing open' : 'Locked') + (next === null ? '' : ` until ${day}${clockTime(next, next % 60 !== 0)}`)};
 }
 const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
 export function shared(rule) { return !!rule && (rule.shared || rule.members.length > 1); }
@@ -151,6 +175,7 @@ export function changes(old, draft) {
 	}
 	return out;
 }
+export const classicAccessFields = ['oa','ora','password','orp','orcode','hpp','prevPastePassword','accessCodeImage'];
 // With no access source this is a history snapshot. With a source it restores
 // settings without restoring the settings challenge or a retired site password.
 export function withCurrentAccess(config, active) {
@@ -168,7 +193,7 @@ export function withCurrentAccess(config, active) {
 	});
 	if (config.legacy?.options) {
 		const options={...config.legacy.options}, live=active?.legacy?.options ?? {};
-		for (const key of ['password','orp','orcode','oa','ora']) {
+		for (const key of classicAccessFields) {
 			delete options[key];
 			if (Object.hasOwn(live,key)) options[key]=live[key];
 		}

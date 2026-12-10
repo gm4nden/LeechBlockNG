@@ -1,7 +1,7 @@
 import '../common.js';
 import {registerLegacyMatcher, targetErrors} from '../prototype/matching.mjs';
 import {validateRules} from '../prototype/editor.mjs';
-import {protectionErrors, SURFACES} from '../prototype/workspace.mjs';
+import {classicAccessFields, protectionErrors, SURFACES} from '../prototype/workspace.mjs';
 import {isPasswordVerifier} from '../prototype/demo-credentials.mjs';
 
 const {PER_SET_OPTIONS, GENERAL_OPTIONS, MAX_SETS, PARSE_URL, LEECHBLOCK_URL,
@@ -71,7 +71,7 @@ function optionValue(value, key, definition, source) {
     return error(`Invalid day selection in ${key}.`);
   }
   if (typeof value !== type || type === 'number' && !Number.isFinite(value)) return error(`Invalid value for ${key}.`);
-  return type === 'string' && source === 'options-only' && !/^(sites|times)\d+$/.test(key) ? unescape(value) : value;
+  return type === 'string' && source === 'options-only' && !/^(sites|times)\d+$/.test(key) ? value.replace(/\\n/g, '\n') : value;
 }
 
 function safeTimes(value, field) {
@@ -159,9 +159,7 @@ function normalizeLegacy(input, source, previous, notices) {
   }
   if (!recognized && source !== 'profile' && source !== 'normalized') error('No recognized LeechBlock settings were found.');
   if (!recognized) return {};
-  const count = options.numSets === undefined ? Math.max(6, highest) : Number(options.numSets);
-  if (!Number.isInteger(count) || count < 1 || count > MAX_SETS || source !== 'profile' && highest > count) error('Invalid number of legacy block sets.');
-  options.numSets = String(count);
+  const accessOnly = source === 'normalized' && Object.keys(options).every(key => classicAccessFields.includes(key));
   for (const key of ['password', 'orp', 'orcode']) if (source !== 'profile' && !own(options, key) && own(prior ?? {}, key)) options[key] = prior[key];
   // A settings-only export deliberately omits credentials. Do not interpret
   // that omission as consent to replace an active challenge with a blank one.
@@ -172,6 +170,12 @@ function normalizeLegacy(input, source, previous, notices) {
       error('This import requires a legacy access credential. Import over the current configuration or use an export that explicitly includes passwords.');
     }
   }
+  // Restoring a fresh-install version can retain current access without
+  // restoring Classic block sets. Do not manufacture six numbered slots.
+  if (accessOnly) return options;
+  const count = options.numSets === undefined ? Math.max(6, highest) : Number(options.numSets);
+  if (!Number.isInteger(count) || count < 1 || count > MAX_SETS || source !== 'profile' && highest > count) error('Invalid number of legacy block sets.');
+  options.numSets = String(count);
 
   // Identify explicit UUIDs first, then match missing identifiers against the
   // previous configuration. Never reuse a UUID for the second copied set.
@@ -187,10 +191,21 @@ function normalizeLegacy(input, source, previous, notices) {
     }
     ids.add(id.toLowerCase());
   }
+  // A loosely matching earlier slot must not take an ID from a later exact
+  // match (including a renamed/reordered set in a pre-ID backup).
+  for (let set = 1; set <= count; set++) {
+    const key = `timerId${set}`;
+    if (options[key]) continue;
+    const match = priorSet(options, set, prior, ids, true);
+    if (match === null) continue;
+    const id = prior[`timerId${match}`];
+    options[key] = id;
+    ids.add(id.toLowerCase());
+  }
   for (let set = 1; set <= count; set++) {
     const key = `timerId${set}`;
     if (!options[key]) {
-      const match = priorSet(options, set, prior, ids, true) ?? priorSet(options, set, prior, ids, false);
+      const match = priorSet(options, set, prior, ids, false);
       let id = match === null ? stableUUID(`set:${set}:${fingerprint(options,set)}`) : prior[`timerId${match}`];
       for (let n = 1; ids.has(id.toLowerCase()); n++) id = stableUUID(`set:${set}:${n}:${fingerprint(options,set)}`);
       options[key] = id;
@@ -295,15 +310,18 @@ function projection(options, set, timedata, now) {
   if (!days.length || get('conjMode') && (!times || !hasLimit) || !times && !hasLimit || !!get('limitMins') !== !!get('limitPeriod')) return reason('Incomplete or inactive blocking conditions are retained without enabling a restriction.');
   if (delay && (hasLimit || !get('delayFirst') || get('delayFirstMode') !== '0' || get('delayAllowMins'))) return reason('Per-page, per-set, limited-time or budget-triggered delay requires the original delay evaluator.');
   if (!delay && !get('activeBlock')) return reason('Navigation-only (non-immediate) blocking is retained in the original engine.');
+  const warningSeconds = Number(options.warnSecs || 0);
+  if (warningSeconds > 86400 && (!options.warnImmediate || get('activeBlock'))) return reason('Advance warning exceeds the website editor range.');
   const siteBasis = basis(options,set);
   const site = {patterns,exceptions,basis:siteBasis,legacyMatch:true,matchSubdomains:options.matchSubdomains,ignoreHash:get('ignoreHash'),legacyAllowLBWebsite:options.allowLBWebsite};
+  if (warningSeconds > 0 && warningSeconds <= 86400 && (!options.warnImmediate || get('activeBlock'))) site.warningSeconds = warningSeconds;
   if (targetErrors(site).length || tokens.some(token => token === 'FILE' || token === '+FILE' || token.includes('://'))) return reason('Targets require legacy URL syntax not supported by the website editor.');
   const rule = {id:`legacy-rule-${get('timerId').toLowerCase()}`,name,legacySet:set,enabled:!get('disable'),members:[],schedule:schedule(times,days),
     timer:{id:get('timerId'),visible:get('timerVisible'),label:get('timerLabel'),size:get('timerSize'),anchor:get('timerAnchor'),offsetX:get('timerOffsetX'),offsetY:get('timerOffsetY'),badge:get('showTimer')}};
   if (delay) {
     const seconds = Number(get('delaySecs'));
     if (!Number.isInteger(seconds) || seconds < 1 || seconds > 86400) return reason('Delay value is outside the website editor range.');
-    Object.assign(rule,{kind:'entry',seconds,autoStart:true,requireFocus:get('delayCancel'),autoContinue:get('delayAutoLoad')});
+    Object.assign(rule,{kind:'entry',seconds,autoStart:true,requireFocus:get('delayCancel'),autoContinue:get('delayAutoLoad'),legacyEntry:true});
   } else if (hasLimit) {
     const period = Number(get('limitPeriod')) / 60, amount = Number(get('limitMins'));
     // The legacy multi-day anchor differs for non-week periods; retain those
@@ -341,17 +359,12 @@ function siteName(candidate) {
 function assignSites(candidates, config, previous, reasons) {
   const old = previousConfig(previous);
   const previousSites = new Map((old?.sites ?? []).filter(site => site.legacyMatch).map(site => [matchKey(site),site]));
-  const previousRules = new Map((old?.rules ?? []).map(rule => [rule.id,rule]));
   const claimed = new Set();
   const identities = new Map();
   const makeSite = (candidate, patterns) => {
     const site = {...candidate.site,patterns};
     const key = matchKey(site);
-    let prior = previousSites.get(key);
-    if (!prior && patterns.length === candidate.site.patterns.length) {
-      const oldRule = previousRules.get(candidate.rule.id);
-      if (oldRule?.members.length === 1) prior = old.sites.find(item => item.id === oldRule.members[0]);
-    }
+    const prior = previousSites.get(key);
     let id = prior && !claimed.has(prior.id) ? prior.id : `legacy-site-${hash(key)}-${hash(key,83492791)}`;
     if (claimed.has(id)) id = `legacy-site-${stableUUID(key)}`;
     claimed.add(id);
@@ -384,6 +397,7 @@ function assignSites(candidates, config, previous, reasons) {
       continue;
     }
     if (remaining.size) matched.push(makeSite(candidate,site.patterns.filter(token => remaining.has(targetList(token)[0]))));
+    if (site.warningSeconds > 0) for (const item of matched) item.warningSeconds = site.warningSeconds;
     rule.members = matched.map(item => item.id);
     if (matched.length > 1) rule.shared = true;
     if (matched.some(item => item.basis !== site.basis)) rule.basis = site.basis;
@@ -408,6 +422,34 @@ function assignSites(candidates, config, previous, reasons) {
     const value = requested.get(rule.id);
     if (rule.members.some(id => config.sites.find(site => site.id === id).basis !== value)) rule.basis = value;
     else delete rule.basis;
+  }
+}
+
+// Reserve every exact scope (including sites associated with Classic-only
+// rules) before assigning a former member's identity to a renamed scope.
+function claimFallbackSites(config, previous, members) {
+  const old = previousConfig(previous);
+  if (!old) return;
+  const exact = new Set(old.sites.filter(site => site.legacyMatch).map(matchKey));
+  const claimed = new Set(config.sites.map(site => site.id));
+  const previousRules = new Map(old.rules.map(rule => [rule.id,rule]));
+  const nativeMembers = new Set(old.rules.filter(rule => !rule.legacySet).flatMap(rule => rule.members));
+  for (const site of config.sites) {
+    if (exact.has(matchKey(site))) continue;
+    const rule = config.rules.find(rule => {
+      const prior = previousRules.get(rule.id)?.members;
+      return rule.members.length === 1 && rule.members[0] === site.id && prior?.length === 1 &&
+        !claimed.has(prior[0]) && !nativeMembers.has(prior[0]);
+    });
+    if (!rule) continue;
+    const prior = old.sites.find(item => item.id === previousRules.get(rule.id).members[0]);
+    if (!prior) continue;
+    const former = site.id;
+    site.id = prior.id;
+    site.name = prior.name;
+    claimed.add(site.id);
+    for (const rule of config.rules) rule.members = rule.members.map(id => id === former ? site.id : id);
+    for (const [set,ids] of Object.entries(members)) members[set] = ids.map(id => id === former ? site.id : id);
   }
 }
 
@@ -492,6 +534,7 @@ export function migrateLegacy(input, {source='profile',now=Date.now(),previous}=
   const converted = config.rules.map(rule => rule.legacySet);
   const legacySets = meaningful.filter(set => !converted.includes(set));
   const members = associateLegacySets(options,config,legacySets,{create:true,previous});
+  claimFallbackSites(config,previous,members);
   config.legacy = {options,sets:legacySets,converted,order: config.rules.map(rule => rule.id),reasons,members};
   for (const set of legacySets) notices.push(`Block set ${set} (${options[`setName${set}`] || `Block Set ${set}`}): ${reasons[set]}`);
   if (options.apt) notices.push('Explicit legacy options access hours are retained; edit them through the original advanced settings.');
@@ -530,7 +573,7 @@ function readTextOptions(text) {
 }
 
 const SITE_KEYS = 'id name patterns exceptions basis privacy tabScope blockAction redirectUrl blockPassword filter mute warningSeconds regexBlock regexAllow keywords keywordMode keywordScope referrers referrerMode remoteURL remoteSnapshotURL remotePatterns remoteExceptions remoteKeywords remoteReferrers legacyMatch matchSubdomains ignoreHash legacyAllowLBWebsite';
-const RULE_KEYS = 'id name kind members enabled schedule shared basis amount period method offset rollover earn away awayBasis grants seconds interval waitSeconds autoStart requireFocus autoContinue combine allowOverride allowPassword lockWhileBlocked timer legacySet legacyPeriod';
+const RULE_KEYS = 'id name kind members enabled schedule shared basis amount period method offset rollover earn away awayBasis grants seconds interval waitSeconds autoStart requireFocus autoContinue combine allowOverride allowPassword lockWhileBlocked timer legacySet legacyPeriod legacyEntry';
 const validKeys = (value, allowed) => record(value) && Object.keys(value).every(key => allowed.split(' ').includes(key));
 const safeID = value => typeof value === 'string' && value !== 'prototype' && !own(Object.prototype,value) && /^[A-Za-z0-9_.:-]{1,256}$/.test(value);
 const validWindow = window => validKeys(window,'days start end') && Array.isArray(window.days);
@@ -542,7 +585,7 @@ function validateArchive(legacy, rules) {
   const {options,sets,converted,order,reasons,members} = legacy;
   const count = Number(options.numSets || 0);
   if (!Number.isInteger(count) || count < 0 || count > MAX_SETS ||
-    (!count && Object.keys(options).length)) error('Invalid legacy block set count.');
+    (!count && Object.keys(options).some(key => !classicAccessFields.includes(key)))) error('Invalid legacy block set count.');
   for (const [key,value] of Object.entries(options)) {
     const definition = optionDefinition(key);
     if (!definition || definition.type === 'runtime' || timeKey(key)) error('Invalid legacy archived setting.');
@@ -556,8 +599,8 @@ function validateArchive(legacy, rules) {
       ids.add(id.toLowerCase());
       for (const key of [...Object.keys(PER_SET_OPTIONS),...DERIVED]) if (key !== 'passwordSetSpec' && !own(options,`${key}${set}`)) error('Incomplete legacy archive.');
     }
-    validateLegacyOptions(options);
   }
+  validateLegacyOptions(options);
   const all = [...sets,...converted];
   if (new Set(all).size !== all.length || all.some(set => !Number.isInteger(set) || set < 1 || set > count) ||
     order.some(id => !safeID(id)) || new Set(order).size !== order.length ||
@@ -598,7 +641,7 @@ export function validateConfig(config) {
     if (!validKeys(rule,RULE_KEYS) || !safeID(rule.id) || !Array.isArray(rule.schedule) ||
       rule.schedule.some(window => !validWindow(window)) ||
       rule.grants !== undefined && (!Array.isArray(rule.grants) || rule.grants.some(grant => !validKeys(grant,'days amount time') || !Array.isArray(grant.days))) ||
-      ['shared','rollover','legacyPeriod'].some(key => own(rule,key) && typeof rule[key] !== 'boolean')) error('Invalid restriction fields or identity.');
+      ['shared','rollover','legacyPeriod','legacyEntry'].some(key => own(rule,key) && typeof rule[key] !== 'boolean') || rule.legacyEntry && !own(rule,'legacySet')) error('Invalid restriction fields or identity.');
     if (own(rule,'basis') && !['open','focused','audio','focused-audio'].includes(rule.basis)) error('Invalid usage basis exception.');
     if (rule.timer !== undefined) {
       const timer = rule.timer;
@@ -613,7 +656,11 @@ export function validateConfig(config) {
   try { problems = [...protectionErrors(protection),...validateRules(config)]; }
   catch { error('Invalid rule, website or schedule structure.'); }
   if (problems.length) error(problems.join('\n'));
-  if (config.legacy !== undefined) validateArchive(config.legacy,config.rules);
+  if (config.legacy !== undefined) {
+    validateArchive(config.legacy,config.rules);
+    const errors = protectionErrors(protection,{blocked:getMinPeriods(config.legacy.options.apt),offset:Number(config.legacy.options.clockOffset) || 0});
+    if (errors.length) error(errors.join('\n'));
+  }
   else if (config.rules.some(rule => own(rule,'legacySet'))) error('Migrated rules require legacy identity metadata.');
   return config;
 }
@@ -629,15 +676,16 @@ function restoreAccess(config, previous) {
 }
 
 /** Versioned configuration imports are candidates, not commits or usage snapshots. */
-export function parseImport(text, {previous,now=Date.now()}={}) {
+export function parseImport(text, {previous,now=Date.now(),classicOnly=false}={}) {
   if (typeof text !== 'string' || !text.trim()) error('Choose a nonempty settings file.');
   const trimmed = text.trim().replace(/^\uFEFF/,'');
   let payload;
   if (/^[{[]/.test(trimmed)) {
     try { payload = JSON.parse(trimmed); } catch { error('Settings JSON is corrupt.'); }
     if (!record(payload)) error('Settings JSON must contain an object.');
-  } else return migrateLegacy(readTextOptions(trimmed),{source:'options-only',previous,now});
+  } else return migrateLegacy(readTextOptions(text.replace(/^\uFEFF/,'')),{source:'options-only',previous,now});
   if (!own(payload,'format') && !own(payload,'version')) return migrateLegacy(payload,{source:'options-only',previous,now});
+  if (classicOnly) error('Open website settings to import a website settings file.');
   if (payload.format !== FORMAT || payload.version !== VERSION) error('Unsupported website settings format or version.');
   const config = clone(payload.config);
   if (!record(config) || !Array.isArray(config.sites) || !Array.isArray(config.rules) || !record(config.protection)) error('Missing or invalid website settings.');

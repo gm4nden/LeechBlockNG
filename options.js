@@ -15,10 +15,8 @@ function warn(message) { console.warn("[LBNG] " + message); }
 
 function getElement(id) { return document.getElementById(id); }
 
-function isTrue(str) { return /^true$/i.test(str); }
 
 function escape(str) { return str.replace(/\n/g, "\\n"); }
-function unescape(str) { return str.replace(/\\n/g, "\n"); }
 
 var gIsAndroid = false;
 var gFormHTML;
@@ -957,6 +955,8 @@ function compileExportOptions(passwords) {
 // Apply imported options
 //
 function applyImportOptions(options) {
+	// The background resolves imported timer identities before we fill
+	// Classic defaults. This also handles an empty synchronized archive.
 	cleanOptions(options);
 	// Initialize form
 	initForm(options["numSets"]);
@@ -977,7 +977,7 @@ function applyImportOptions(options) {
 				} else if (type == "boolean") {
 					getElement(`${id}${set}`).checked = val;
 				} else if (type == "string") {
-					getElement(`${id}${set}`).value = unescape(val);;
+					getElement(`${id}${set}`).value = val;
 				} else if (type == "array") {
 					for (let i = 0; i < val.length; i++) {
 						getElement(`${id}${i}${set}`).checked = val[i];
@@ -1014,7 +1014,7 @@ function applyImportOptions(options) {
 			if (type == "boolean") {
 				getElement(id).checked = options[name];
 			} else if (type == "string") {
-				getElement(id).value = unescape(options[name]);
+				getElement(id).value = options[name];
 			}
 		}
 	}
@@ -1072,61 +1072,15 @@ function importOptions() {
 	reader.onload = processImportFile;
 	reader.readAsText(file);
 
-	function processImportFile(event) {
-		let text = event.target.result;
-		if (!text) {
-			$("#alertImportError").dialog("open");
-			return;
+	async function processImportFile(event) {
+		try {
+			const options = await browser.runtime.sendMessage({type:"website-settings",op:"classic-import",base:gWebsiteBase,text:event.target.result});
+			applyImportOptions(options);
+			$("#tabs").tabs("option", "active", gNumSets);
+			$("#alertImportSuccess").dialog("open");
+		} catch (error) {
+			window.alert(error.message);
 		}
-
-		// Accept both exported text and JSON options.
-		let options = {};
-		let hasOptions = false;
-		if (text.trimStart().startsWith("{")) {
-			try {
-				options = JSON.parse(text);
-				hasOptions = options !== null && typeof options == "object"
-						&& !Array.isArray(options) && Object.keys(options).length > 0;
-			} catch (error) {
-				$("#alertImportError").dialog("open");
-				return;
-			}
-		} else {
-			let regexp = /^(\w+)=(.*)$/;
-			for (let line of text.split(/[\n\r]+/)) {
-				let results = regexp.exec(line);
-				if (results) {
-					let option = results[1];
-					let value = results[2];
-					if (/^days\d+$/.test(option)) {
-						options[option] = decodeDays(value);
-					} else if (/^(true|false)$/.test(value)) {
-						options[option] = isTrue(value);
-					} else {
-						options[option] = value;
-					}
-					hasOptions = true;
-				}
-			}
-		}
-
-		if (!hasOptions) {
-			$("#alertImportError").dialog("open");
-			return;
-		}
-
-		// Preserve passwords if not imported
-		if (options["password"] == undefined) {
-			options["password"] = getElement("accessPassword").value;
-		}
-		if (options["orp"] == undefined) {
-			options["orp"] = getElement("overridePassword").value;
-		}
-
-		applyImportOptions(options);
-
-		$("#tabs").tabs("option", "active", gNumSets);
-		$("#alertImportSuccess").dialog("open");
 	}
 }
 

@@ -16,7 +16,7 @@ const live = document.documentElement.dataset.settings === 'extension';
 const sessionKey = live ? 'leechblock-settings:draft:v1' : draftKey;
 const request = (op, fields = {}) => browser.runtime.sendMessage({type:'website-settings',op,...fields});
 let liveChallenge, liveReadReason, liveLabel, liveNotices = [], liveSnapshot, liveLockedSurfaces = new Set(), liveLockedSites = new Set(), connectionError = '', refreshing = false, liveEpoch = 0, preparingSave = false, liveBusy = false;
-let updateViewClock, heldDraft, credentialWrites=0;
+let updateViewClock, heldDraft, domainReview, credentialWrites=0;
 let store, workspace, draft, base, clock = live ? 0 : initialClock, route = live ? {type:'site',id:null,view:'Rules'} : {type:'site',id:'youtube',view:'Rules'}, saving = false, navKey;
 let bus, unlockedWith = null, lockedRuleIds = new Set();
 const saved = () => current(workspace);
@@ -48,6 +48,11 @@ function updateStatus() {
 }
 function pendingCredential(delta) {credentialWrites+=delta; updateStatus();}
 function changed() {
+	if (base!==workspace.revision && !changes(origin(),draft).length) {
+		base=workspace.revision; draft=structuredClone(saved()); remember(); render();
+		message('Loaded the latest saved version.');
+		return;
+	}
 	message(''); remember(); updateStatus(); renderNav();
 	if (route.type === 'group') { const group=draft.rules.find(r=>r.id===route.id); if(group) $('view-title').textContent=group.name; }
 }
@@ -94,6 +99,7 @@ function setClock(next) { clock=next; unlockedWith=null; render(); message(`${$(
 function render() {
 	updateViewClock=null;
 	const gated=challengeLocked();
+	if(gated && domainReview && $('confirm').open) $('confirm').close('cancel');
 	$('sidebar').closest('aside').hidden=gated;
 	if(gated) {
 		clockRefresh(); navKey=null;
@@ -104,6 +110,7 @@ function render() {
 		return;
 	}
 	refreshRuleLocks();
+	domainReview?.();
 	const savedWindow=clockRefresh();
 	let site = draft.sites.find(s => s.id === route.id), group = draft.rules.find(r => r.id === route.id && shared(r));
 	if ((route.type==='site' && !site) || (route.type==='group' && !group)) { site=draft.sites[0]; route=site ? {type:'site',id:site.id,view:'Rules'} : {type:'protection',id:'protection',view:'Rules'}; }
@@ -166,7 +173,7 @@ function applyLiveLoad(reply) {
 	}
 }
 function cancelReview() {
-	if($('confirm').open) $('confirm').close('cancel');
+	if($('confirm').open && (!domainReview || challengeLocked())) $('confirm').close('cancel');
 }
 async function executeLive(op,fields) {
 	if(liveBusy || saving) return false;
@@ -193,12 +200,11 @@ async function refreshLive() {
 			const hadDraft=workspace && changes(origin(),draft).length>0;
 			const reply=await request('load');
 			if(epoch!==liveEpoch || saving || liveBusy) return;
-			cancelReview();
-			applyLiveLoad(reply); render();
+			applyLiveLoad(reply); cancelReview(); render();
 			message(challengeLocked() ? 'Settings access is locked. Your unsaved draft is retained.' : hadDraft ? 'Saved settings changed. Your draft was kept; review History before saving.' : 'Loaded the latest settings.',!!hadDraft);
 			return;
 		}
-		const priorReadReason=liveReadReason, priorSurfaces=liveLockedSurfaces, priorSites=liveLockedSites;
+		const priorReadReason=liveReadReason, priorSurfaces=liveLockedSurfaces, priorSites=liveLockedSites, priorChallenge=liveChallenge;
 		clock=status.clock; liveChallenge=status.challenge; liveReadReason=status.readReason;
 		liveLockedSurfaces=new Set(status.lockedSurfaces);
 		liveLockedSites=new Set(status.lockedSiteIds);
@@ -208,18 +214,19 @@ async function refreshLive() {
 		const rulesChanged=wasLocked.size!==lockedRuleIds.size || [...wasLocked].some(id=>!lockedRuleIds.has(id));
 		const surfacesChanged=priorSurfaces.size!==liveLockedSurfaces.size || [...priorSurfaces].some(surface=>!liveLockedSurfaces.has(surface));
 		const sitesChanged=priorSites.size!==liveLockedSites.size || [...priorSites].some(site=>!liveLockedSites.has(site));
-		if(windowChanged || rulesChanged || surfacesChanged || sitesChanged || priorReadReason!==liveReadReason) {
+		if(windowChanged || rulesChanged || surfacesChanged || sitesChanged || priorReadReason!==liveReadReason || JSON.stringify(priorChallenge)!==JSON.stringify(liveChallenge)) {
 			cancelReview(); render();
 			message('Editing permissions changed. Your draft is retained; nothing auto-applies.');
 		} else {
 			clockRefresh();
-			if(hadError) {updateStatus(); message('Settings connection restored.');}
+			if(hadError) {updateStatus(); domainReview?.(); message('Settings connection restored.');}
 			if(Math.floor(oldClock/60)!==Math.floor(clock/60)) updateViewClock?.(clock);
 		}
 	} catch(e) {
 		if(epoch===liveEpoch && !saving) {
 			const first=!connectionError;
 			connectionError=e.message || String(e); clockRefresh(); updateStatus();
+			domainReview?.();
 			if(first) message(`Could not refresh settings status. ${connectionError}`,true);
 		}
 	} finally {refreshing=false;}
@@ -248,7 +255,7 @@ function renderGeneral(root) {
 		busy=true;
 		const revision=workspace.revision, original=structuredClone(draft);
 		try {
-			const {config,notices}=await request(op,fields);
+			const {candidate,config,notices}=await request(op,fields);
 			if(!workspace || workspace.revision!==revision || changes(original,draft).length) throw Error('Settings or draft changed during import. Review the import again.');
 			const diff=changes(saved(),config), box=el('div');
 			box.append(el('p','Review how this file differs from the saved settings. Applying it replaces your current draft; nothing is saved yet.'));
@@ -257,6 +264,11 @@ function renderGeneral(root) {
 			if(!await dialog(title,box,'Use as draft')) return;
 			if(!workspace || workspace.revision!==revision || changes(original,draft).length || locked('general')) throw Error('Settings or editing permissions changed. Review the import again.');
 			const reason=lockReason(diff); if(reason) throw Error(reason);
+			// Accepting a preview changes the background's approved import plan.
+			// Keep this tab's draft stable until the matching plan is acknowledged.
+			liveBusy=true; liveEpoch++; updateStatus(); clockRefresh(); $('workspace').inert=$('sidebar').inert=true;
+			try {await request('accept-import',{candidate});}
+			finally {liveBusy=false; liveEpoch++; $('workspace').inert=$('sidebar').inert=false; updateStatus(); clockRefresh();}
 			draft=structuredClone(config); base=revision; remember(); render(); message('Settings staged as a draft. Review and save explicitly.');
 		} catch(e) {visibleError(e);}
 		finally {busy=false;}
@@ -373,9 +385,25 @@ async function toggleAccess() {
 		}
 		const challenge=liveChallenge, box=el('div');
 		if (!challenge) throw Error('The settings challenge is unavailable. Reload settings.');
-		if (challenge.mode==='code') box.append(el('p',`Type this code to access settings: ${challenge.code}`));
+		if (challenge.mode==='code') {
+			if(challenge.asImage) {
+				box.append(el('p','Type the code shown below to access settings:'));
+				const canvas=el('canvas'), ctx=canvas.getContext('2d'), lines=challenge.code.match(/.{1,32}/g);
+				canvas.setAttribute('role','img'); canvas.setAttribute('aria-label','Access code image');
+				const ratio=devicePixelRatio, font='16px monospace';
+				ctx.font=font;
+				const width=Math.ceil(ctx.measureText(lines[0]).width)+16, height=lines.length*22+16;
+				canvas.width=Math.ceil(width*ratio); canvas.height=Math.ceil(height*ratio);
+				canvas.style.width=`${width}px`; canvas.style.maxWidth='100%'; canvas.style.height='auto';
+				ctx.scale(ratio,ratio); ctx.fillStyle='#fff'; ctx.fillRect(0,0,width,height);
+				ctx.font=font; ctx.fillStyle='#000';
+				for(const [i,line] of lines.entries()) ctx.fillText(line,8,22*(i+1));
+				box.append(canvas);
+			} else box.append(el('p',`Type this code to access settings: ${challenge.code}`));
+		}
 		const input=field(box,challenge.mode==='code' ? 'Access code' : 'Settings password','');
-		input.type=challenge.mode==='password' ? 'password' : 'text'; input.autocomplete='off'; input.spellcheck=false;
+		input.type=challenge.mode==='password' && challenge.hidePassword!==false ? 'password' : 'text'; input.autocomplete='off'; input.spellcheck=false;
+		if(challenge.preventPaste) input.addEventListener('paste',e=>e.preventDefault());
 		const accepted=await dialog('Unlock settings',box,'Unlock'), value=input.value;
 		input.value='';
 		if (accepted) {
@@ -402,7 +430,8 @@ function field(box,name,placeholder) {
 	const label=el('label',name), input=el('input'); input.required=true; input.placeholder=placeholder; label.append(input); box.append(label); return input;
 }
 async function editDomains() {
-	const site=draft.sites.find(s=>s.id===route.id), readOnly=locked('sites') || siteLocked(site.id), box=el('div',undefined,'domain-fields');
+	if(!workspace || $('confirm').open) return;
+	const site=draft.sites.find(s=>s.id===route.id), readOnly=locked('sites') || siteLocked(site.id), box=el('fieldset',undefined,'domain-fields');
 	const name=field(box,'Website name',''); name.value=site.name; name.readOnly=readOnly;
 	const multiline=(label,lines)=>{
 		const wrapper=el('label',label), input=el('textarea'); input.rows=3; input.value=lines.join('\n'); input.readOnly=readOnly;
@@ -419,16 +448,32 @@ async function editDomains() {
 	const extra=matchingEditor(box,site,{readOnly,onChange:()=>{if(box.isConnected && $('confirm').open) validate();}});
 	box.append(error);
 	const values=()=>({name:name.value.trim(),patterns:lines(patterns),exceptions:lines(exceptions),...extra.read()});
+	const keys=Object.keys(values()), sameFields=target=>keys.every(key=>JSON.stringify(site[key])===JSON.stringify(target[key])) && site.legacyMatch===target.legacyMatch;
 	const close=dialog(`Domains for ${site.name}`,box,readOnly ? null : 'Apply to draft');
+	function check() {
+		const target=draft?.sites.find(s=>s.id===site.id);
+		const lockedNow=!workspace || challengeLocked() || locked('sites') || siteLocked(site.id);
+		const patch=values();
+		const problems=connectionError ? ['Settings status unavailable. Wait for the extension connection to recover.'] :
+			lockedNow ? ['Domain editing is protected now. Your inputs are retained.'] :
+			!target || !sameFields(target) ? ['This website changed while domains were open. Reopen domains to review the current version.'] :
+			siteErrors({...target,...patch});
+		return {target,patch,problems,lockedNow};
+	}
 	function validate() {
-		const problems=siteErrors({...site,...values()});
+		if(!box.isConnected || !$('confirm').open || readOnly) return;
+		const {problems,lockedNow}=check();
+		box.disabled=lockedNow;
 		error.textContent=problems.join(' '); $('dialog-accept').disabled=problems.length>0;
 	}
+	domainReview=validate;
 	if(!readOnly) { box.addEventListener('input',validate); validate(); }
-	if(!await close || readOnly) return;
-	if(locked('sites') || siteLocked(site.id) || !draft.sites.includes(site)) { message('Settings changed while domains were open. Reopen domains to review the current version.',true); return; }
-	const patch=values();
-	for(const key of Object.keys(patch)) if(patch[key]===undefined) delete site[key]; else site[key]=patch[key];
+	const accepted=await close;
+	domainReview=null;
+	if(!accepted || readOnly) return;
+	const {target,patch,problems}=check();
+	if(problems.length) {message(problems.join(' '),true);return;}
+	for(const key of Object.keys(patch)) if(patch[key]===undefined) delete target[key]; else target[key]=patch[key];
 	changed(); render();
 }
 async function addSite() {

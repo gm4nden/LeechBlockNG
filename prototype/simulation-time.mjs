@@ -1,3 +1,5 @@
+import {timeValue} from './workspace.mjs';
+
 // Civil clock arithmetic is deliberate: fixed periods, active schedules and grants
 // follow local time; rolling windows, waits and usage durations follow elapsed time.
 export const MINUTE = 60_000;
@@ -52,12 +54,12 @@ const clockMinutes = text => {
 export function compileSchedule(schedule) {
   const intervals = [];
   for (const {days, start, end} of schedule ?? []) {
-    const from = clockMinutes(start), to = clockMinutes(end);
-    if (!(from >= 0 && from < 1440 && to >= 0 && from !== to)) continue;
+    const from = timeValue(start), to = timeValue(end, true);
+    if (!Number.isFinite(from + to) || from === to) continue;
     for (const day of days ?? []) {
       if (!Number.isInteger(day) || day < 0 || day > 6) continue;
-      const a = day * DAY + from * MINUTE;
-      const b = day * DAY + (to <= from ? to + 1440 : to) * MINUTE;
+      const a = day * DAY + from * 1000;
+      const b = day * DAY + to * 1000 + (to < from ? DAY : 0);
       intervals.push([a, Math.min(b, WEEK)]);
       if (b > WEEK) intervals.push([0, b - WEEK]);
     }

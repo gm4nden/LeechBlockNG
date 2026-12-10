@@ -35,6 +35,8 @@ var gTickerID;
 var gTickerSecs = 1; // update every second by default
 var gWebsite = null;
 var gLegacySets = null; // null only before the website profile is initialized
+const gSiteListRequests = new Map();
+let gSiteListUpdates = Promise.resolve();
 
 // Initialize object to track tab (returns false if already initialized)
 //
@@ -203,57 +205,40 @@ function refreshTicker() {
 
 // Load lists of sites if URLs specified
 //
-function loadSiteLists() {
-	//log("loadSiteLists");
-
-	let time = Date.now();
-
-	const sitesURLAtRequest=new Map();
-	for (let set = 1; set <= gNumSets; set++) {
+function loadSiteLists(sets = Array.from({length:gNumSets},(_,i)=>i+1), actor = null) {
+	const time = Date.now();
+	for (const set of sets) {
 		if (gLegacySets && !gLegacySets.has(set)) continue;
-		// Get sites for block set from HTTP source (if specified)
-		let sitesURL = gOptions[`sitesURL${set}`];
-		if (sitesURL) {
-			sitesURLAtRequest.set(set,sitesURL);
-			sitesURL = sitesURL.replace(/\$S/, set).replace(/\$T/, time);
-			fetch(sitesURL).then(
-				(response) => {
-					if (response.status == 200) {
-						response.text().then((text) => { onLoad(set, text); });
-					} else {
-						warn("Cannot load sites from URL: " + sitesURL);
-					}
-				},
-				(reason) => {
-					warn("Cannot load sites from URL: " + sitesURL);
+		const source = gOptions[`sitesURL${set}`], id = gOptions[`timerId${set}`];
+		if (!source) continue;
+		const request = {};
+		gSiteListRequests.set(id,request);
+		const url = source.replace(/\$S/,set).replace(/\$T/,time);
+		fetch(url).then(response => {
+			if (response.status !== 200) throw Error("HTTP " + response.status);
+			return response.text();
+		}).then(text => {
+			// Two hosted sets may finish together. Read the latest revision and
+			// resolve the stable set identity only when this update gets its turn.
+			gSiteListUpdates = gSiteListUpdates.then(async () => {
+				if (gSiteListRequests.get(id) !== request || !gWebsite) return;
+				const n = Array.from({length:gNumSets},(_,i)=>i+1).find(n=>gOptions[`timerId${n}`]===id);
+				if (!n || !gLegacySets.has(n) || gOptions[`sitesURL${n}`] !== source || (source.includes("$S") && n !== set)) return;
+				const sites = cleanSites(text);
+				if (sites === gOptions[`sites${n}`]) return;
+				const regexps = getRegExpSites(sites,gOptions.matchSubdomains);
+				await gWebsite.classicSave(actor,gWebsite.repo.revision(),{
+					...gOptions,[`sites${n}`]:sites,[`blockRE${n}`]:regexps.block,[`allowRE${n}`]:regexps.allow,
+					[`referRE${n}`]:regexps.refer,[`keywordRE${n}`]:regexps.keyword
 				});
-		}
-	}
-
-	function onLoad(set, sites) {
-		if (set && sites) {
-			sites = cleanSites(sites);
-
-			// Get regular expressions to match sites
-			let regexps = getRegExpSites(sites, gOptions["matchSubdomains"]);
-
-			// A hosted list is an edit. Apply it against the saved lock and
-			// current revision rather than modifying the running regex first.
-			let options = {};
-			options[`sites${set}`] = sites;
-			options[`blockRE${set}`] = regexps.block;
-			options[`allowRE${set}`] = regexps.allow;
-			options[`referRE${set}`] = regexps.refer;
-			options[`keywordRE${set}`] = regexps.keyword;
-			if (!gWebsite || gOptions[`sitesURL${set}`] !== sitesURLAtRequest.get(set) || sites === gOptions[`sites${set}`]) return;
-			gWebsite.classicSave(null,gWebsite.repo.revision(),{...gOptions,...options}).catch(error=>warn("Hosted list unchanged: "+error.message));
-		}
+			}).catch(error=>warn("Hosted list unchanged: "+error.message));
+		}).catch(error=>warn("Cannot load sites from URL: "+url+" ("+error.message+")"));
 	}
 }
 
 // Save time data to storage
 //
-function saveTimeData() {
+function saveTimeData(rejectOnFailure = false) {
 	//log("saveTimeData");
 
 	if (!gGotOptions) {
@@ -272,34 +257,36 @@ function saveTimeData() {
 	}
 	if (touched) {
 		return gStorage.set(options).catch(
-			function (error) { warn("Cannot save time data: " + error); }
+			function (error) {
+				for (const [key,value] of Object.entries(options)) {
+					const set = +key.slice(8);
+					if (gSavedTimeData[set] === value.toString()) delete gSavedTimeData[set];
+				}
+				if (rejectOnFailure) throw error;
+				warn("Cannot save time data: " + error);
+			}
 		);
 	}
 }
 
 // Restart time data
 //
-function restartTimeData(set) {
-	//log("restartTimeData: " + set);
+async function restartTimeData(set) {
+	const api = await websiteService();
+	if (!Number.isInteger(set) || set < 0 || set > gNumSets) return;
+	const ids = Array.from({length:gNumSets},(_,i)=>i+1).filter(n=>!set || n===set)
+			.map(n=>"legacy-rule-"+gOptions[`timerId${n}`].toLowerCase());
+	return api.live.restartStatistics(ids);
+}
 
-	if (!gGotOptions || set < 0 || set > gNumSets) {
-		return;
+function restartClassicStatistics(ids, time) {
+	const now = Math.floor(time / 1000) + gClockOffset * 60;
+	for (let n=1;n<=gNumSets;n++) {
+		if (!ids.includes("legacy-rule-"+gOptions[`timerId${n}`].toLowerCase())) continue;
+		gOptions[`timedata${n}`][0] = now;
+		gOptions[`timedata${n}`][1] = 0;
 	}
-
-	// Get current time in seconds
-	let now = Math.floor(Date.now() / 1000) + (gClockOffset * 60);
-
-	if (!set) {
-		for (set = 1; set <= gNumSets; set++) {
-			gOptions[`timedata${set}`][0] = now;
-			gOptions[`timedata${set}`][1] = 0;
-		}
-	} else {
-		gOptions[`timedata${set}`][0] = now;
-		gOptions[`timedata${set}`][1] = 0;
-	}
-
-	saveTimeData();
+	return saveTimeData(true);
 }
 
 // Reorder time data
@@ -421,6 +408,10 @@ function checkTab(id, isBeforeNav, isRepeat) {
 
 	gTabs[id].blockable = BLOCKABLE_URL.test(url);
 	gTabs[id].clockable = CLOCKABLE_URL.test(url);
+	// An extension gate or another non-clockable page has no stale allowance.
+	gTabs[id].secsLeft = Infinity;
+	gTabs[id].secsLeftSet = 0;
+	gTabs[id].timers = [];
 
 	// Quick exit for the following cases:
 	// - about:blank
@@ -465,11 +456,6 @@ function checkTab(id, isBeforeNav, isRepeat) {
 	// Get override end time
 	let overrideEndTime = gOptions["oret"];
 
-	gTabs[id].secsLeft = Infinity;
-	gTabs[id].secsLeftSet = 0;
-	gTabs[id].showTimer = false;
-	gTabs[id].timers = [];
-
 	for (let set = 1; set <= gNumSets; set++) {
 		if (gLegacySets && !gLegacySets.has(set)) continue;
 		// Do nothing if set is disabled
@@ -481,11 +467,12 @@ function checkTab(id, isBeforeNav, isRepeat) {
 			if (secsLeft > 0) {
 				gTabs[id].secsLeft = secsLeft;
 				gTabs[id].secsLeftSet = set;
-				gTabs[id].showTimer = gOptions[`showTimer${set}`];
 				gTabs[id].timers.push({
 					set: set,
 					secsLeft: secsLeft,
-					overlayEligible: true
+					overlayEligible: true,
+					badgeEligible: gOptions[`showTimer${set}`],
+					timerId: gOptions[`timerId${set}`]
 				});
 			}
 			continue;
@@ -780,12 +767,14 @@ function checkTab(id, isBeforeNav, isRepeat) {
 			gTabs[id].timers.push({
 				set: set,
 				secsLeft: secsLeft,
-				overlayEligible: !(isAllowedCount && doBlock)
+				overlayEligible: !(isAllowedCount && doBlock),
+				badgeEligible: showTimer,
+				budgetSecsLeft: !conjMode || withinTimePeriods ? secsLeftBeforeLimit : Infinity,
+				timerId: gOptions[`timerId${set}`]
 			});
 			if (secsLeft < gTabs[id].secsLeft) {
 				gTabs[id].secsLeft = secsLeft;
 				gTabs[id].secsLeftSet = set;
-				gTabs[id].showTimer = showTimer;
 			}
 		}
 	}
@@ -833,7 +822,7 @@ function checkWarning(id) {
 
 // Clock time spent on page
 //
-function clockPageTime(id, open, focus) {
+function clockPageTime(id, open, focus, time = Date.now()) {
 	if (!gTabs[id]) {
 		return;
 	}
@@ -843,9 +832,6 @@ function clockPageTime(id, open, focus) {
 		gTabs[id].focusTime = undefined;
 		return;
 	}
-
-	// Get current time in milliseconds
-	let time = Date.now();
 
 	// Clock time during which page has been open
 	let secsOpen = 0;
@@ -881,13 +867,26 @@ function clockPageTime(id, open, focus) {
 
 	// Update time data if necessary
 	if (secsOpen > 0 || secsFocus > 0) {
-		updateTimeData(id, secsOpen, secsFocus);
+		updateTimeData(id, secsOpen, secsFocus, time);
+	}
+}
+
+// Flush the old Classic ownership before taking an accounting snapshot or
+// changing owners. Preserve the currently observed open/focused activities.
+function sampleClassicTime(time = Date.now()) {
+	if (!gGotOptions) return;
+	gSetCounted = [];
+	for (const id of Object.keys(gTabs)) {
+		const tab = gTabs[id], open = tab.openTime !== undefined, focus = tab.focusTime !== undefined;
+		if ((!open && !focus) || (open && tab.openTime > time) || (focus && tab.focusTime > time)) continue;
+		clockPageTime(+id,false,false,time);
+		clockPageTime(+id,open,focus,time);
 	}
 }
 
 // Update time data for specified page
 //
-function updateTimeData(id, secsOpen, secsFocus) {
+function updateTimeData(id, secsOpen, secsFocus, time = Date.now()) {
 	//log("updateTimeData: " + id + " " + secsOpen + " " + secsFocus);
 
 	let referrer = gTabs[id].referrer;
@@ -899,7 +898,7 @@ function updateTimeData(id, secsOpen, secsFocus) {
 	let parsedURL = getParsedURL(url);
 
 	// Get current time in seconds
-	let now = Math.floor(Date.now() / 1000) + (gClockOffset * 60);
+	let now = Math.floor(time / 1000) + (gClockOffset * 60);
 
 	// Get current time/date
 	let timedate = new Date(now * 1000);
@@ -1020,6 +1019,37 @@ function updateTimeData(id, secsOpen, secsFocus) {
 	}
 }
 
+function classicTimerRows(id,target) {
+	const tab = gTabs[id];
+	if (!tab?.clockable || tab.url !== getCleanURL(target)) return [];
+	return tab.timers.filter(row=>gLegacySets.has(row.set) && !gOptions[`disable${row.set}`]
+			&& gOptions[`timerId${row.set}`] === row.timerId);
+}
+
+function refreshClassicAllowance(id,target,time) {
+	sampleClassicTime(time);
+	if (gTabs[id]?.url === getCleanURL(target)) checkTab(id,false,true);
+	return classicTimerRows(id,target);
+}
+
+async function changeClassicAllowance(id,row,action,time) {
+	const set = row.set;
+	if (!gLegacySets.has(set) || gOptions[`timerId${set}`] !== row.timerId) return false;
+	const td = gOptions[`timedata${set}`], amount = +gOptions[`limitMins${set}`], period = +gOptions[`limitPeriod${set}`];
+	const start = getTimePeriodStart(Math.floor(time/1000)+gClockOffset*60,period,+gOptions[`limitOffset${set}`]);
+	updateRolloverTime(td,amount,period,start);
+	td[5] = 0;
+	if (action === "discard-time") {
+		td[3] = td[2] === start ? Math.max(td[3],amount*60) : amount*60;
+		td[2] = start;
+		td[6] = 0;
+		td[7] = start+period;
+	}
+	if (!checkTab(id,false,true)) updateTimer(id);
+	await saveTimeData(true);
+	return true;
+}
+
 // Update timer
 //
 function updateTimer(id) {
@@ -1028,7 +1058,7 @@ function updateTimer(id) {
 	}
 
 	let secsLeft = gTabs[id].secsLeft;
-	let showTimer = gTabs[id].showTimer;
+	let badgeMin = Math.min(...gTabs[id].timers.filter(timer=>timer.badgeEligible).map(timer=>timer.secsLeft));
 
 	let timerMaxHours = gOptions["timerMaxHours"];
 	let timers = gTabs[id].timers
@@ -1066,9 +1096,9 @@ function updateTimer(id) {
 	}
 
 	// Set badge timer (if option selected)
-	if (!gIsAndroid && gOptions["timerBadge"] && secsLeft < 600 && showTimer) {
-		let m = Math.floor(secsLeft / 60);
-		let s = Math.floor(secsLeft) % 60;
+	if (!gIsAndroid && gOptions["timerBadge"] && badgeMin < 600) {
+		let m = Math.floor(badgeMin / 60);
+		let s = Math.floor(badgeMin) % 60;
 		let text = m + ":" + ((s < 10) ? "0" + s : s);
 		browser.action.setBadgeBackgroundColor({ color: "#666" });
 		browser.action.setBadgeText({ text: text, tabId: id });
@@ -1393,12 +1423,24 @@ function cancelLockdown(set) {
 
 function projectLockdown(set) {
 	if(!gWebsite || gLegacySets?.has(set)) return;
-	const rules=gWebsite.repo.config().rules, now=Date.now()/1000+gClockOffset*60;
-	const members=new Set(rules.filter(rule=>rule.legacySet===set).flatMap(rule=>rule.members));
+	const config=gWebsite.repo.config();
+	const members=new Set(config.rules.filter(rule=>rule.legacySet===set).flatMap(rule=>rule.members));
+	const expiries=classicLockdownExpiries(config);
 	for(const site of members) {
-		const expiry=Math.max(0,...rules.filter(r=>r.legacySet && r.members.includes(site)).map(r=>gOptions["timedata"+r.legacySet][4]));
-		gWebsite.live.apply({type:"set-lockdown",site,until:expiry>now?Date.now()+(expiry-now)*1000:null}).catch(error=>warn(error.message));
+		gWebsite.live.apply({type:"set-lockdown",site,until:expiries.get(site) ?? null}).catch(error=>warn(error.message));
 	}
+}
+
+function classicLockdownExpiries(config,instant=Date.now(),options=gOptions,legacy=gLegacySets) {
+	const expiries=new Map(), offset=(+options.clockOffset || 0)*60;
+	for(const rule of config.rules) {
+		const set=rule.legacySet;
+		if(!rule.enabled || !set || legacy.has(set) || options["disable"+set]) continue;
+		const until=((options["timedata"+set]?.[4] ?? 0)-offset)*1000;
+		if(until<=instant) continue;
+		for(const site of rule.members) if(until>(expiries.get(site) ?? 0)) expiries.set(site,until);
+	}
+	return expiries;
 }
 
 // Apply override
@@ -1457,41 +1499,21 @@ function applyOverride(endTime) {
 
 // Reset rollover time for set applicable to active tab
 //
-function resetRolloverTime() {
-	//log("resetRolloverTime");
-
-	if (!gGotOptions || !gActiveTabId) {
-		return;
+async function changeActiveAllowance(action) {
+	const api = await websiteService();
+	const [tab] = await browser.tabs.query({active:true,currentWindow:true});
+	if (!tab) return;
+	initTab(tab.id);
+	gActiveTabId = tab.id;
+	const current = gTabs[tab.id], url = getCleanURL(tab.url);
+	if (current.url !== url) {
+		sampleClassicTime();
+		current.openTime = current.focusTime = undefined;
+		current.url = url;
 	}
-
-	// Get block set for currently active time limit
-	let set = gTabs[gActiveTabId].secsLeftSet;
-	if (set) {
-		// Reset rollover time for current period
-		gOptions[`timedata${set}`][5] = 0;
-	}
-}
-
-// Discard remaining time for set applicable to active tab
-//
-function discardRemainingTime() {
-	//log("discardRemainingTime");
-
-	if (!gGotOptions || !gActiveTabId) {
-		return;
-	}
-
-	// Get block set for currently active time limit
-	let set = gTabs[gActiveTabId].secsLeftSet;
-	if (set) {
-		// Set used time to time limit
-		let limitMins = gOptions[`limitMins${set}`];
-		gOptions[`timedata${set}`][3] = (limitMins * 60);
-		// Reset rollover time for current period
-		gOptions[`timedata${set}`][5] = 0;
-		// Reset rollover time for next period
-		gOptions[`timedata${set}`][6] = 0;
-	}
+	current.incog = tab.incognito;
+	current.audible = tab.audible;
+	return api.live.allowance(tab.id,action);
 }
 
 // Open extension page (either create new tab or activate existing tab)
@@ -1607,12 +1629,10 @@ function handleCommand(command) {
 			break;
 
 		case "lb-reset-rollover":
-			resetRolloverTime();
-			break;
+			return changeActiveAllowance("reset-rollover").catch(error=>warn(error.message));
 
 		case "lb-discard-time":
-			discardRemainingTime();
-			break;
+			return changeActiveAllowance("discard-time").catch(error=>warn(error.message));
 
 	}
 }
@@ -1696,8 +1716,7 @@ function handleMessage(message, sender, sendResponse) {
 			break;
 
 		case "discard-time":
-			// Discard remaining time
-			discardRemainingTime();
+			if(sender.url?.startsWith(EXTENSION_URL) && /\/popup\.html$/.test(sender.url) && !(sender.frameId>0)) return changeActiveAllowance("discard-time");
 			break;
 
 		case "focus":
@@ -1749,14 +1768,11 @@ function handleMessage(message, sender, sendResponse) {
 			break;
 
 		case "reset-rollover":
-			// Reset rollover time
-			resetRolloverTime();
+			if(sender.url?.startsWith(EXTENSION_URL) && /\/popup\.html$/.test(sender.url) && !(sender.frameId>0)) return changeActiveAllowance("reset-rollover");
 			break;
 
 		case "restart":
-			// Restart time data requested by statistics page
-			restartTimeData(message.set);
-			sendResponse();
+			if(sender.url===EXTENSION_URL+"stats.html" && !(sender.frameId>0)) return restartTimeData(message.set);
 			break;
 
 	}

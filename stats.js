@@ -41,17 +41,9 @@ function refreshPage() {
 
 	$("#form").hide();
 
-	browser.storage.local.get("sync").then(onGotSync, onError);
+	browser.runtime.sendMessage({type:"website-settings",op:"statistics"}).then(onGot,onError);
 
-	function onGotSync(options) {
-		if (options["sync"]) {
-			browser.storage.sync.get().then(onGot, onError);
-		} else {
-			browser.storage.local.get().then(onGot, onError);
-		}
-	}
-
-	function onGot(options) {
+	function onGot({options,native}) {
 		cleanOptions(options);
 		cleanTimeData(options);
 
@@ -72,7 +64,8 @@ function refreshPage() {
 		let now = Math.floor(Date.now() / 1000) + (gClockOffset * 60);
 
 		for (let set = 1; set <= gNumSets; set++) {
-			let setName = options[`setName${set}`];
+			let live = native[set];
+			let setName = live?.name ?? options[`setName${set}`];
 			let timedata = options[`timedata${set}`];
 			let limitMins = options[`limitMins${set}`];
 			let limitPeriod = options[`limitPeriod${set}`];
@@ -80,7 +73,7 @@ function refreshPage() {
 			let periodStart = getTimePeriodStart(now, limitPeriod, limitOffset);
 			let rollover = options[`rollover${set}`];
 
-			updateRolloverTime(timedata, limitMins, limitPeriod, periodStart);
+			if (!live) updateRolloverTime(timedata, limitMins, limitPeriod, periodStart);
 
 			if (setName) {
 				getElement(`blockSetName${set}`).innerText = setName;
@@ -92,7 +85,10 @@ function refreshPage() {
 			getElement(`perWeekTime${set}`).innerText = fs.perWeekTime;
 			getElement(`perDayTime${set}`).innerText = fs.perDayTime;
 
-			if (limitMins && limitPeriod) {
+			if (live) {
+				if (live.balance != null) getElement(`timeLeft${set}`).innerText = formatTime(live.balance);
+				if (live.rollover != null) getElement(`rolloverTime${set}`).innerText = formatTime(live.rollover);
+			} else if (limitMins && limitPeriod) {
 				// Calculate total seconds left in this time period
 				let secsRollover = rollover ? timedata[5] : 0;
 				let secsLeft = (timedata[2] == periodStart)

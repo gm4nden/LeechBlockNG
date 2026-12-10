@@ -193,7 +193,7 @@ function activeAt(schedule, day, minute) {
 const membersText = (config, rule) => rule.members.map(id => config.sites.find(s => s.id === id)?.name || id).join(', ') || 'No websites selected';
 
 function repeatWait(config, rule, day, minute) {
-  if (rule.waitSeconds !== null) return `${rule.waitSeconds} seconds`;
+  if (rule.waitSeconds !== null) return rule.waitSeconds === '' ? 'Enter a wait length' : `${rule.waitSeconds} seconds`;
   const waits = new Set(rule.members.map(id => inheritedWait(config, id, day, minute)));
   const seconds = waits.values().next().value;
   return waits.size === 1 && seconds ? `Same as entry delay (${seconds} seconds)` : 'Each website’s entry delay';
@@ -328,7 +328,9 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
 
   const ruleNumber = (rule, fieldName, caption, min, max, units, step = 5) => numeric(caption, `${rule.id}-${fieldName}`, fieldName === 'offset' && rule.offset === undefined ? 0 : rule[fieldName], value => {
     if (fieldName==='offset' && rule.legacyPeriod && rule.period<=60) update(()=>{rule.offset=value; delete rule.legacyPeriod;},true);
-    else store(rule,fieldName,value);
+    // null explicitly links a repeat wait to entry delays; an emptied independent
+    // numeric field must survive draft serialization without changing that mode.
+    else store(rule,fieldName,fieldName==='waitSeconds' && value===null ? '' : value);
   }, min, max, units, step, fieldName === 'amount');
   const detail = (key, title, ...body) => h('details', { class: 'ed-detail', 'data-editor-detail': key },
     h('summary', {}, title), h('div', { class: 'ed-detail-body' }, body));

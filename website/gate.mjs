@@ -46,7 +46,7 @@ function render(info) {
     case 'blocked':
       primary('');
       text('title',`${info.name} is blocked`);
-      text('reason',info.nextTime == null ? 'There is no known time when all current restrictions will clear.' : `Next possible access: ${date(info.nextTime)}.`);
+      text('reason',info.nextTime == null ? 'There is no known time when all current restrictions will clear.' : info.nextTimeIsLowerBound ? `Under current restrictions, access cannot return before ${date(info.nextTime)}. Overlapping restrictions may delay it further.` : `Next possible access: ${date(info.nextTime)}.`);
       text('hint',info.bindings.length > 1 ? 'All listed restrictions must clear before you can return.' : '');
       break;
     case 'click':
@@ -103,7 +103,7 @@ async function request(action = 'status', password) {
   busy = true;
   if (action !== 'status') for (const button of document.querySelectorAll('button')) button.disabled = true;
   try {
-    const info = await browser.runtime.sendMessage({type:'website-gate',action,...(password === undefined ? {} : {password})});
+    const info = await browser.runtime.sendMessage({type:'website-gate',action,gateURL:location.href,...(password === undefined ? {} : {password})});
     if (info || !lastInfo) render(info);
   } catch {
     text('notice','LeechBlock could not check this tab. Trying again…');

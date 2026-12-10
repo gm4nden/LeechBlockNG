@@ -1,0 +1,272 @@
+"""Installed editor review regressions in disposable Firefox profiles.
+Run: python tests/website-editor-firefox.py --firefox <binary> [--case editor|challenge|both]
+"""
+import argparse
+import hashlib
+import json
+import runpy
+import tempfile
+from pathlib import Path
+
+from marionette_driver import By
+from marionette_driver.keys import Keys
+from marionette_driver.marionette import Marionette
+
+helpers = runpy.run_path(str(Path(__file__).with_name('website-firefox.py')))
+Walk, package, until, CLOCK, ALL = (helpers[k] for k in ('Walk', 'package', 'until', 'CLOCK', 'ALL'))
+
+
+def backup(name='Alpha', domain='alpha.example'):
+    return json.dumps(dict(numSets='1', oa='0', setName1=name+' allowance', sites1=domain,
+                           limitMins1='30', limitPeriod1='7200', activeBlock1=True))
+
+
+def nav(w, name):
+    w.b.find_element(By.XPATH, f"//button[.//span[@class='name' and text()='{name}']]").click()
+
+
+def fill(w, selector, value):
+    field = w.css(selector)
+    field.send_keys(Keys.CONTROL, 'a', Keys.NULL, Keys.BACK_SPACE)
+    if value:
+        field.send_keys(value)
+
+
+def preview(w, text):
+    nav(w, 'General settings')
+    fill(w, '.settings-transfer textarea', text)
+    w.button('Review import')
+    until(lambda: w.text('#dialog-title') == 'Review imported settings' and w.css('#confirm').is_displayed(), 'import review did not open')
+
+
+def save(w, revision):
+    w.click('#save')
+    until(lambda: f'Saved version {revision}' in w.text('#notice'), 'draft was not saved')
+    return w.op('load')['workspace']['config']
+
+
+def editor_cases(w):
+    w.settings()
+    primary = w.b.current_window_handle
+    a, b = backup(), backup('Beta', 'beta.example')
+    preview(w, a)
+    w.click('#dialog-accept')
+    until(lambda: 'staged as a draft' in w.text('#notice'), 'first import was not staged')
+    nav(w, 'Alpha')
+    amount = '[data-editor-key$="-amount"]'
+    fill(w, amount, '35')
+    preview(w, b)
+    w.click('#confirm [value=cancel]')
+    until(lambda: not w.css('#confirm').is_displayed(), 'second preview did not cancel')
+
+    # Inspecting a file does not permit committing it, and a pending candidate
+    # from another settings tab is not usable here.
+    second = w.tab(w.root+'website/settings.html')
+    until(lambda: w.text('#view-title') != '', 'second settings tab did not initialize')
+    candidate = w.op('inspect-import', text=b)
+    w.b.switch_to_window(primary)
+    try:
+        w.op('accept-import', candidate=candidate['candidate'])
+        raise AssertionError('Another tab accepted the import candidate')
+    except ValueError as error:
+        assert 'preview' in str(error).lower()
+    try:
+        w.op('commit', base=0, draft=candidate['config'])
+        raise AssertionError('A canceled import was accepted at commit')
+    except ValueError as error:
+        assert 'review changed classic' in str(error).lower()
+    config = save(w, 1)
+    assert config['legacy']['options']['setName1'] == 'Alpha allowance'
+    rule = next(r for r in config['rules'] if r['kind'] == 'budget')
+    assert rule['amount'] == 35
+    site = rule['members'][0]
+    amount = f'[data-editor-key="{rule["id"]}-amount"]'
+    print('PASS canceling preview B preserves edited import A; previews and tab approvals remain separate.', flush=True)
+
+    def add_native(config):
+        config['sites'].append(dict(id='neighbor', name='Neighbor', basis='open', patterns=['neighbor.example'], exceptions=[]))
+        config['rules'] += [
+            dict(id='neighbor-budget', name='Other allowance', kind='budget', members=['neighbor'], enabled=True, schedule=ALL,
+                 method='fixed', amount=30, period=120, offset=0, rollover=False),
+            dict(id='editor-entry', name='Entry', kind='entry', members=['neighbor'], enabled=True, schedule=ALL,
+                 seconds=30, autoStart=False, requireFocus=False, autoContinue=True),
+            dict(id='editor-repeat', name='Repeat', kind='repeat', members=['neighbor'], enabled=True, schedule=ALL,
+                 interval=10, waitSeconds=None, autoStart=False, requireFocus=False, autoContinue=True),
+        ]
+        config['protection'] = dict(enabled=True, surfaces=['groups'], windows=[dict(days=list(range(7)), start='10:00', end='10:06'), dict(days=list(range(7)), start='10:10', end='11:00')])
+    w.b.switch_to_window(second)
+    w.commit(add_native)
+    w.b.switch_to_window(primary)
+    until(lambda: 'Neighbor' in w.text('#sidebar'), 'latest settings did not reach the first tab')
+    nav(w, 'Alpha')
+    w.click('#domains')
+    domain_fields = w.b.find_elements(By.CSS_SELECTOR, '#dialog-body textarea[data-domain-field]')
+    # The domain fields are each nested under their own label.
+    assert len(domain_fields) == 2
+    domains, exceptions = domain_fields
+    domains.clear();domains.send_keys('alpha.example', Keys.ENTER, 'new.example')
+    exceptions.send_keys('alpha.example/work/*')
+    pending = [domains.get_property('value'), exceptions.get_property('value')]
+
+    def assert_pending():
+        assert w.css('#confirm').is_displayed(), 'background refresh closed the domain dialog'
+        assert [field.get_property('value') for field in w.b.find_elements(By.CSS_SELECTOR, '#dialog-body textarea[data-domain-field]')] == pending
+
+    w.b.switch_to_window(second)
+    w.commit(lambda c: next(r for r in c['rules'] if r['id']=='neighbor-budget').update(amount=40))
+    w.b.switch_to_window(primary)
+    until(lambda: 'Loaded the latest settings' in w.text('#notice'), 'unrelated save was not loaded')
+    assert_pending()
+    w.b.switch_to_window(second)
+    w.clock(CLOCK.replace(minute=6))
+    w.b.switch_to_window(primary)
+    until(lambda: 'Locked' in w.text('#window-status'), 'unrelated editing window did not close')
+    assert_pending()
+    assert w.css('#dialog-accept').is_enabled(), (w.text('#dialog-body .field-error'), pending)
+
+    # Revalidate against changed permissions without destroying the user's input.
+    w.b.switch_to_window(second)
+    w.commit(lambda c: c['protection'].update(surfaces=['sites']))
+    w.b.switch_to_window(primary)
+    until(lambda: not w.css('#dialog-accept').is_enabled(), 'related site lock did not prevent applying domains')
+    assert_pending()
+    w.b.switch_to_window(second)
+    w.clock(CLOCK.replace(minute=10))
+    w.b.switch_to_window(primary)
+    until(lambda: w.css('#dialog-accept').is_enabled(), 'domain draft did not become applicable again')
+    assert_pending()
+    name = '#dialog-body .domain-fields > label:first-child input'
+    old_name = w.css(name).get_property('value')
+    fill(w, name, '')
+    assert not w.css('#dialog-accept').is_enabled(), 'empty website name accepted'
+    fill(w, name, old_name)
+    assert w.css('#dialog-accept').is_enabled()
+    w.click('#dialog-accept')
+    until(lambda: w.css('#draft-bar').is_displayed(), 'domain inputs were not applied to the draft')
+    config = save(w, 5)
+    saved_site = next(s for s in config['sites'] if s['id']==site)
+    assert saved_site['patterns'] == ['alpha.example', 'new.example'] and saved_site['exceptions']==['alpha.example/work/*']
+    assert next(r for r in config['rules'] if r['id']=='neighbor-budget')['amount']==40
+    print('PASS pending domain fields survive unrelated save and lock transitions, and are revalidated before application.', flush=True)
+
+    # Undo the only draft change after a concurrent save. The old value must
+    # not be displayed as a clean editor while the new value is enforced.
+    fill(w, amount, '55')
+    w.b.switch_to_window(second)
+    w.commit(lambda c: next(r for r in c['rules'] if r['id']==rule['id']).update(amount=45))
+    w.b.switch_to_window(primary)
+    until(lambda: 'Another version was saved' in w.text('#draft-caption'), 'conflict did not appear')
+    fill(w, amount, '35')
+    until(lambda: w.css(amount).get_property('value')=='45' and not w.css('#draft-bar').is_displayed(), 'undo left the editor silently stale')
+    print('PASS undoing last local edit adopts concurrent saved value.', flush=True)
+
+    def open_wait():
+        nav(w, 'Neighbor')
+        w.click('[data-editor-key="editor-repeat-options"]')
+        w.click('[data-editor-detail="editor-repeat-duration"] > summary')
+    open_wait()
+    w.click('[data-editor-key="editor-repeat-inherit-independent"]')
+    wait_field = '[data-editor-key="editor-repeat-waitSeconds"]'
+    fill(w, wait_field, '')
+    assert w.css(wait_field).get_property('value') == ''
+    assert w.css('[data-editor-key="editor-repeat-inherit-independent"]').is_selected()
+    w.click('#save')
+    until(lambda: 'Re-entry wait' in w.text('#notice'), 'blank independent wait was accepted as a link')
+    assert w.op('load')['workspace']['revision']==6
+    w.b.navigate(w.root+'website/settings.html')
+    until(lambda: 'Recovered your unsaved draft' in w.text('#notice'), 'blank draft did not survive reload')
+    open_wait()
+    assert w.css('[data-editor-key="editor-repeat-inherit-independent"]').is_selected()
+    assert w.css(wait_field).get_property('value')==''
+    fill(w, wait_field, '45')
+    config = save(w, 7)
+    assert next(r for r in config['rules'] if r['id']=='editor-repeat')['waitSeconds']==45
+    print('PASS blank independent wait stays invalid across draft reload; a real duration saves independently.', flush=True)
+
+
+def challenge_cases(w):
+    w.settings()
+
+    def apply_classic(**options):
+        # Use explicit, synthetic settings-only fixtures; no real profile or credentials.
+        raw = json.loads(backup())
+        raw.update(options)
+        base = w.op('status')['revision']
+        candidate = w.op('inspect-import', text=json.dumps(raw))
+        w.op('accept-import', candidate=candidate['candidate'])
+        w.op('commit', base=base, draft=candidate['config'])
+        w.settings()
+        if w.text('#settings-access') == 'Lock settings':
+            w.click('#settings-access')
+        until(lambda: w.text('#settings-access')=='Unlock settings' and w.text('#view-title')=='Settings locked', 'new access challenge not active')
+
+    def prompt(mode, *, image=False, hidden=False, paste=False):
+        challenge = w.op('status')['challenge']
+        assert challenge['mode']==mode
+        w.click('#settings-access')
+        until(lambda: w.css('#confirm').is_displayed(), 'unlock dialog did not open')
+        field = w.css('#dialog-body input')
+        assert field.get_attribute('type') == ('password' if hidden else 'text')
+        canceled = w.b.execute_script("return !arguments[0].dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true}))", script_args=[field])
+        assert canceled == paste, 'unexpected paste preference'
+        canvases = w.b.find_elements(By.CSS_SELECTOR, '#dialog-body canvas')
+        assert bool(canvases)==image
+        if image:
+            assert canvases[0].is_displayed() and challenge['code'] not in w.text('#dialog-body')
+            assert w.b.execute_script("const c=arguments[0];return c.getContext('2d').getImageData(0,0,c.width,c.height).data.some((v,i)=>i%4===0&&v<128)", script_args=[canvases[0]])
+        elif mode=='code':
+            assert challenge['code'] in w.text('#dialog-body')
+        return challenge, field
+
+    def unlock(field, value):
+        field.send_keys(value)
+        w.click('#dialog-accept')
+        until(lambda: w.text('#settings-access')=='Lock settings' and w.text('#view-title')!='Settings locked', 'active credential did not unlock settings')
+
+    apply_classic(oa='2', accessCodeImage=True)
+    c, field = prompt('code', image=True, paste=True)
+    unlock(field, c['code'])
+    apply_classic(oa='2', accessCodeImage=False)
+    c, field = prompt('code', paste=True)
+    unlock(field, c['code'])
+    fixture_password = 'disposable-example-credential'
+    apply_classic(oa='1', password=fixture_password, hpp=True, prevPastePassword=False)
+    _, field = prompt('password', hidden=True)
+    unlock(field, fixture_password)
+    apply_classic(oa='1', password=fixture_password, hpp=False, prevPastePassword=True)
+    _, field = prompt('password', paste=True)
+    unlock(field, fixture_password)
+
+    salt = b'fixture-salt-123'
+    native_password = 'different-disposable-credential'
+    digest = hashlib.pbkdf2_hmac('sha256', native_password.encode(), salt, 600000)
+    verifier = f'pbkdf2-sha256:600000:{salt.hex()}:{digest.hex()}'
+    w.commit(lambda c: c['protection'].update(accessMode='password', accessPassword=verifier))
+    until(lambda:w.text('#view-title')=='Settings locked', 'native challenge did not become active')
+    _, field = prompt('password', hidden=True)
+    unlock(field, native_password)
+    print('PASS active Classic challenge honors image, text, concealment and paste preferences; native password uses its own presentation.', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--firefox', required=True)
+    parser.add_argument('--case', choices=['editor', 'challenge', 'both'], default='both')
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as temp:
+        xpi = Path(temp)/'website.xpi'
+        package(xpi)
+        for case in (['editor', 'challenge'] if args.case=='both' else [args.case]):
+            browser = Marionette(bin=args.firefox, port=0, headless=True, app_args=['--remote-allow-system-access'], gecko_log='-')
+            try:
+                browser.start_session()
+                browser.set_window_rect(width=1280,height=960)
+                w = Walk(browser, None)
+                w.install(xpi)
+                (editor_cases if case=='editor' else challenge_cases)(w)
+            finally:
+                browser.cleanup()
+
+
+if __name__=='__main__':
+    main()

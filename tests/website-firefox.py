@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from marionette_driver import By
 from marionette_driver.addons import Addons
@@ -53,11 +53,12 @@ def package(destination, revision=None):
     if revision: assert manifest['options_ui']['page'].endswith('options.html'), 'Expected pre-redesign baseline'
     manifest['background']['scripts'].insert(0,'disposable-clock.js')
     sources['manifest.json'] = json.dumps(manifest).encode()
-    sources['disposable-clock.js'] = ('''let disposableNow=%d;
+    sources['disposable-clock.js'] = ('''let disposableNow=%d,disposableElapsed=0;
 Date.now=()=>disposableNow;
+performance.now=()=>disposableElapsed;
 browser.runtime.onMessage.addListener((msg,sender)=>{
   if(msg.type==='disposable-clock' && sender.id===browser.runtime.id && sender.url?.startsWith(browser.runtime.getURL(''))) {
-    disposableNow=msg.time;return Promise.resolve(disposableNow);
+    disposableElapsed+=Math.max(0,msg.time-disposableNow);disposableNow=msg.time;return Promise.resolve(disposableNow);
   }
 });''' % millis(CLOCK)).encode()
     with zipfile.ZipFile(destination,'w',zipfile.ZIP_DEFLATED) as xpi:
@@ -78,7 +79,9 @@ def player_page():
 class Media(BaseHTTPRequestHandler):
     page=player_page()
     def do_GET(self):
-        data=self.page
+        if self.path=='/review-reader':
+            data=b'<!doctype html><title>Local article</title><article><h1>Local article</h1>'+b'<p>A local article for the Firefox reading view. Each paragraph has enough text to be read in the simplified view.</p>'*12+b'</article>'
+        else:data=self.page
         self.send_response(200); self.send_header('Content-Type','text/html'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
     def log_message(self,*_): pass
 
@@ -205,6 +208,40 @@ def fresh(w,port):
     w.reach(CLOCK.replace(hour=12,minute=0));until(lambda:'open' in w.text('#window-status').lower(),'editor did not reopen');print('PASS selected Firefox management targets across closing and on new navigation:',', '.join(pages),'; about:preferences unaffected; stale save rejected and editor reopened',flush=True)
 
 
+def gates(w,port):
+    # Two definitions match the same document: one blurs it and one requires
+    # a keyword-dependent wait. Loading the article again must not restart it.
+    def article_rules(c):
+        site=dict(patterns=['127.0.0.1/review-keyword'],exceptions=[],basis='open')
+        rule=dict(enabled=True,schedule=ALL)
+        c['sites']=[dict(site,id='keyword',name='Article',keywords=['sample']),dict(site,id='cosmetic',name='Filter',blockAction='filter',filter='blur')]
+        c['rules']=[dict(rule,id='article-delay',name='Entry wait',kind='entry',members=['keyword'],seconds=2,autoStart=False,requireFocus=False,autoContinue=True),
+                    dict(rule,id='article-filter',name='Blur',kind='block',members=['cosmetic'])]
+    w.commit(article_rules)
+    article_url=f'http://127.0.0.1:{port}/review-keyword';article=w.tab(article_url)
+    until(lambda:'Start' in w.text('#primary'),'filter hid required keyword wait');w.click('#primary')
+    try:until(lambda:w.css('#clock').is_displayed(),'keyword wait not running')
+    except AssertionError as error:raise AssertionError((w.b.get_url(),w.text('body'),w.send({'type':'website-gate','action':'status'}))) from error
+    w.edit();w.reach(CLOCK+timedelta(seconds=2));w.b.switch_to_window(article)
+    until(lambda:w.b.get_url()==article_url and w.css('#play').is_displayed(),'keyword wait did not restore the original article')
+    w.edit();w.reach(CLOCK+timedelta(seconds=5))
+    assert w.op('load')['liveSites']['keyword']['state']=='allowed'
+    w.b.switch_to_window(article);assert w.b.get_url()==article_url
+    print('PASS required wait wins over overlapping blur, and Firefox reload preserves keyword admission',flush=True)
+    # Reader View must match its article, not the about: wrapper.
+    w.edit()
+    def reader_block(c):
+        c['sites']=[dict(id='reader',name='Reading',patterns=['127.0.0.1/review-reader'],exceptions=[],basis='open')]
+        c['rules']=[dict(id='reader-block',name='Reading hours',members=['reader'],kind='block',enabled=True,schedule=ALL)]
+    w.commit(reader_block)
+    reader_url='about:reader?url='+quote(f'http://127.0.0.1:{port}/review-reader',safe='')
+    reader=w.tab(reader_url);until(lambda:'Reading hours' in w.text('#bindings'),'Reader View did not apply the article restriction')
+    assert w.text('#target')==reader_url
+    w.edit();w.commit(lambda c:c['rules'][0].update(enabled=False));w.b.switch_to_window(reader)
+    until(lambda:w.b.get_url()==reader_url,'clearing the restriction did not restore Reader View')
+    print('PASS Reader View applied the article rule and returned to the reader after the restriction cleared',flush=True)
+
+
 def upgrade(w,old,new):
     w.install(old);w.b.navigate(w.root+'options.html');until(lambda:w.css('#form').is_displayed(),'classic editor not loaded')
     # An actual legacy extension owns the profile and writes its original format.
@@ -227,19 +264,36 @@ def upgrade(w,old,new):
     after=w.settings();assert after['workspace']['config']['rules'][0]['name']=='Renamed allowance' and after['seeds'][rule['id']]['spent']==35
     w.b.navigate(w.root+'override.html');assert w.op('override-targets')==['Classic exception']
     print('PASS advanced editor renamed the same rule without minting time; override lists the explicitly opted-in restriction',flush=True)
+    w.b.navigate(w.root+'options.html');until(lambda:w.css('#setName1').is_displayed(),'advanced editor not loaded')
+    w.click('#tabGeneral a')
+    backup=w.b.execute_script('return JSON.stringify(window.wrappedJSObject.compileExportOptions(false));')
+    backup={k:v for k,v in json.loads(backup).items() if not k.startswith('timerId')}
+    backup['setName1']='Imported allowance'
+    with tempfile.TemporaryDirectory() as tmp:
+        file=Path(tmp)/'classic-before-timer-ids.json';file.write_text(json.dumps(backup),encoding='utf-8')
+        w.css('#importFile').send_keys(str(file));w.click('#importOptions')
+        until(lambda:w.css('#alertImportSuccess').is_displayed(),'Classic options were not imported')
+        w.click('.ui-dialog[aria-describedby="alertImportSuccess"] .ui-dialog-buttonpane button')
+        w.click('#saveOptions')
+        until(lambda:w.op('classic-read')['base']==2,'Classic backup did not save')
+    imported=w.settings();limit=next(r for r in imported['workspace']['config']['rules'] if r['name']=='Imported allowance')
+    assert limit['id']==rule['id'] and limit['timer']['id']==raw['timerId1']
+    assert limit['amount']-imported['seeds'][limit['id']]['spent']==5
+    print('PASS pre-ID backup imported and saved through the Classic file picker: same timer, 5 of 40 minutes remaining',flush=True)
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','both'],default='both');args=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','gates','both','all'],default='all');args=p.parse_args()
     with tempfile.TemporaryDirectory() as temp,ThreadingHTTPServer(('127.0.0.1',0),Media) as server,ExitStack() as cleanup:
         Thread(target=server.serve_forever,daemon=True).start();cleanup.callback(server.shutdown);new=Path(temp)/'website.xpi';old=Path(temp)/'classic.xpi';package(new)
-        if args.case!='fresh':package(old,args.baseline)
-        for case in (['fresh','upgrade'] if args.case=='both' else [args.case]):
+        if args.case in ('all','both','upgrade'):package(old,args.baseline)
+        for case in {'both':['fresh','upgrade'],'all':['fresh','upgrade','gates']}.get(args.case,[args.case]):
             prefs={'media.autoplay.default':5,'media.autoplay.blocking_policy':1} if case=='fresh' else {}
             browser=Marionette(bin=args.firefox,port=0,headless=True,app_args=['--remote-allow-system-access'],prefs=prefs,gecko_log='-')
             try:
                 print('Firefox',browser.start_session()['browserVersion'],case,flush=True);browser.set_window_rect(width=1280,height=960);w=Walk(browser,args.screenshots)
                 if case=='fresh':w.install(new);fresh(w,server.server_port)
+                elif case=='gates':w.install(new);w.settings();gates(w,server.server_port)
                 else:upgrade(w,old,new)
             finally:
                 browser.cleanup()

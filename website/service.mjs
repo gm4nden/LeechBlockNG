@@ -1,8 +1,9 @@
-import {withCurrentAccess} from '../prototype/workspace.mjs';
+import {changes,withCurrentAccess} from '../prototype/workspace.mjs';
 import {migrateLegacy,parseImport,exportSettings} from './migration.mjs';
 import {createRepository} from './repository.mjs';
 import {createSyncTransfer} from './sync.mjs';
 import {createEnforcement} from './enforcement.mjs';
+import {compileSchedule,DAY,MINUTE} from '../prototype/simulation-time.mjs';
 
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 // A classic edit must not reset already edited website rules just because the
@@ -16,10 +17,14 @@ function mergeClassic(before,after,current) {
     return out;
   };
   const config={...current,legacy:after.legacy};
-  for(const k of ['sites','rules']) {
+  for(const k of ['rules','sites']) {
     const old=new Map(before[k].map(item=>[item.id,item])),next=new Map(after[k].map(item=>[item.id,item])),existing=new Map(current[k].map(item=>[item.id,item]));
-    const remaining=current[k].filter(item=>!old.has(item.id) || next.has(item.id)).map(item=>next.has(item.id)?merge(old.get(item.id),next.get(item.id),item):item);
-    const added=after[k].filter(item=>!old.has(item.id) && !existing.has(item.id));
+    const remaining=current[k].filter(item=>next.has(item.id) || (k==='rules'?!item.legacySet:!old.has(item.id))).map(item=>{
+      if(!next.has(item.id)) return item;
+      if(k==='sites' && !after.rules.some(r=>r.members.includes(item.id)) && current.rules.some(r=>!r.legacySet && r.members.includes(item.id))) return item;
+      return merge(old.get(item.id),next.get(item.id),item);
+    });
+    const added=after[k].filter(item=>!existing.has(item.id) && (!old.has(item.id) || k==='sites' && config.rules.some(r=>r.members.includes(item.id))));
     config[k]=[...remaining,...added];
     if(k==='rules' && !same(before.legacy?.order,after.legacy?.order)) {
       const byId=new Map(config.rules.map(r=>[r.id,r]));
@@ -30,9 +35,138 @@ function mergeClassic(before,after,current) {
   }
   return config;
 }
+
+const clockText=minutes=>`${String(Math.floor(minutes/60)).padStart(2,'0')}${String(minutes%60).padStart(2,'0')}`;
+const CLASSIC_PERIODS=new Set([5,10,15,20,30,60,90,120,180,240,360,480,720,1440,2880,4320,5760,10080]);
+function classicSchedule(rule) {
+  const days=Array.from({length:7},()=>[]);
+  for(const [from,to] of compileSchedule(rule.schedule)) {
+    if(from%MINUTE || to%MINUTE) return null;
+    for(let d=Math.floor(from/DAY);d<7 && d*DAY<to;d++) days[d].push([Math.max(from-d*DAY,0)/MINUTE,Math.min(to-d*DAY,DAY)/MINUTE]);
+  }
+  const periods=days.find(day=>day.length);
+  if(!periods) return rule.kind==='budget' && rule.combine==='or'?{times:'',days:Array(7).fill(true),conjMode:false}:null;
+  if(days.some(day=>day.length && !same(day,periods))) return null;
+  const allDay=same(periods,[[0,1440]]);
+  return {times:rule.kind==='budget' && allDay && rule.combine!=='or'?'':periods.map(([a,b])=>`${clockText(a)}-${clockText(b)}`).join(','),
+    days:days.map(day=>day.length>0),conjMode:rule.kind==='budget' && !allDay && rule.combine!=='or'};
+}
+
+// Classic still shows the archived projection. When a change puts a rule
+// back on the original evaluator, keep its active website values, except
+// where the user explicitly changed the corresponding Classic controls.
+function carryClassicValues(before,after,current,options,compile) {
+  const losses=[], migrated=new Map(before.rules.map(r=>[r.id,r]));
+  const activeSites=r=>r.members.map(id=>current.sites.find(s=>s.id===id));
+  const priorSites=r=>r?.members.map(id=>before.sites.find(s=>s.id===id)) ?? [];
+  const uniform=(sites,read)=>sites.length && sites.every(s=>same(read(s),read(sites[0])))?read(sites[0]):undefined;
+  const list=(sites,key)=>[...new Set(sites.flatMap(s=>s[key]))].sort();
+  for(const rule of current.rules) {
+    if(!rule.legacySet || after.rules.some(r=>r.id===rule.id)) continue;
+    const old=migrated.get(rule.id), id=rule.timer.id.toLowerCase();
+    const n=after.legacy.sets.find(n=>after.legacy.options['timerId'+n]?.toLowerCase()===id);
+    if(n===undefined) continue; // A removed set is not a switch of evaluator.
+    const oldN=old?.legacySet ?? rule.legacySet;
+    const sites=activeSites(rule), prior=priorSites(old), lost=new Set();
+    const unchanged=keys=>keys.every(key=>same(options[key+n],before.legacy.options[key+oldN]));
+    const carry=(label,keys,value,base,fields)=>{
+      if(same(value,base) || !unchanged(keys)) return;
+      if(!fields) {lost.add(label);return;}
+      for(const [key,value] of Object.entries(fields)) options[key+n]=value;
+    };
+    const field=(label,key,value,base,encoded=value)=>carry(label,[key],value,base,{[key]:encoded});
+    field('Name','setName',rule.name,old?.name);
+    field('Enabled state','disable',rule.enabled,old?.enabled,!rule.enabled);
+    const scheduleValue=r=>r && [r.schedule,r.kind,r.combine];
+    carry('Schedule',['times','days','conjMode'],scheduleValue(rule),scheduleValue(old),rule.kind==='repeat'?null:classicSchedule(rule));
+    if(rule.kind==='budget') {
+      field('Allowance','limitMins',rule.amount,old?.amount,String(rule.amount));
+      carry('Allowance period',['limitPeriod'],rule.period,old?.period,CLASSIC_PERIODS.has(rule.period)?{limitPeriod:String(rule.period*60)}:null);
+      carry('Reset offset',['limitOffset'],rule.offset??0,old?.offset??0,(rule.offset??0)%60===0?{limitOffset:String((rule.offset??0)/60)}:null);
+      field('Rollover','rollover',Boolean(rule.rollover),Boolean(old?.rollover));
+      if(rule.method!=='fixed' || Boolean(rule.legacyPeriod)!==Boolean(old?.legacyPeriod) || rule.grants?.length) lost.add('Replenishment method and grants');
+    } else if(old?.kind==='budget' && rule.kind!=='repeat') {
+      carry('Allowance',['limitMins','limitPeriod'],rule.kind,old.kind,{limitMins:'',limitPeriod:''});
+    }
+    if(rule.kind==='entry') {
+      field('Delay length','delaySecs',rule.seconds,old?.seconds,String(rule.seconds));
+      field('Focus during delay','delayCancel',Boolean(rule.requireFocus),Boolean(old?.requireFocus));
+      field('Continue after delay','delayAutoLoad',Boolean(rule.autoContinue),Boolean(old?.autoContinue));
+      if(!rule.autoStart || !rule.legacyEntry && old?.kind!=='entry') lost.add('Entry admission mode');
+      if(old?.kind!=='entry' && unchanged(['blockURL','closeTab','applyFilter'])) options['blockURL'+n]='delayed.html?$S&$U';
+      else if(options['closeTab'+n] || options['applyFilter'+n] || !/delayed\.html\?\$S&\$U$/.test(options['blockURL'+n])) lost.add('Entry delay');
+    } else if(rule.kind==='repeat') lost.add('Repeat interruption');
+    else if(old?.kind==='entry' && unchanged(['blockURL'])) options['blockURL'+n]='blocked.html?$S&$U';
+    field('Temporary override','allowOverride',Boolean(rule.allowOverride),Boolean(old?.allowOverride));
+    field('Lock while blocking','prevOpts',Boolean(rule.lockWhileBlocked),Boolean(old?.lockWhileBlocked));
+    if(rule.allowPassword!==old?.allowPassword && rule.allowPassword) lost.add('Website password admission');
+    for(const [key,legacy] of Object.entries({visible:'timerVisible',label:'timerLabel',size:'timerSize',anchor:'timerAnchor',offsetX:'timerOffsetX',offsetY:'timerOffsetY',badge:'showTimer'})) {
+      if(rule.timer[key]!==undefined) field('Countdown timer',legacy,rule.timer[key],old?.timer[key]);
+    }
+    const scope=ss=>ss.length?[list(ss,'patterns'),ss.map(s=>[...s.exceptions].sort())]:null;
+    const exceptions=uniform(sites,s=>[...s.exceptions].sort());
+    const patterns=list(sites,'patterns');
+    const representable=exceptions && [...patterns,...exceptions].every(s=>!s.includes('://'));
+    carry('Website scope',['sites'],scope(sites),scope(prior),representable?{sites:[...patterns,...exceptions.map(s=>'+'+s)].join(' ')}:null);
+    const readBasis=(r,ss)=>r?.basis ?? uniform(ss,s=>s.basis);
+    const basis=readBasis(rule,sites);
+    carry('Usage basis',['countFocus','countAudio'],basis,readBasis(old,prior),basis?{countFocus:basis.includes('focused'),countAudio:basis.includes('audio')}:null);
+    const siteField=(label,legacy,read,encode=v=>v)=>{
+      const value=uniform(sites,read);
+      carry(label,[legacy],sites.map(read),prior.map(read),value===undefined?null:{[legacy]:encode(value)});
+    };
+    siteField('Browser windows','incogMode',s=>s.privacy??'any',v=>({any:'0',normal:'1',private:'2'})[v]);
+    siteField('Tab activity','activeTabMode',s=>s.tabScope??'any',v=>({any:'0',active:'1',background:'2'})[v]);
+    siteField('Hash matching','ignoreHash',s=>s.ignoreHash??false);
+    for(const [label,legacy,key] of [['Block expression','regexpBlock','regexBlock'],['Allow expression','regexpAllow','regexAllow']]) {
+      const read=s=>s[key]??'';
+      const value=uniform(sites,read);
+      carry(label,[legacy],sites.map(read),prior.map(read),value===undefined || sites.some(s=>!s.legacyMatch)?null:{[legacy]:value});
+    }
+    const response=s=>[s.blockAction??'block',s.redirectUrl??'',s.filter??'blur',Boolean(s.mute)];
+    const choice=uniform(sites,response);
+    let action=null;
+    if(choice && rule.kind!=='entry') {
+      const [type,url,filter,mute]=choice;
+      if(type!=='password') action={closeTab:type==='close',applyFilter:type==='filter',filterName:({blur:'blur (16px)',fade:'fade (90%)',grayscale:'grayscale'})[filter],filterMute:mute,blockURL:type==='redirect'?url:type==='blank'?'about:blank':'blocked.html?$S&$U'};
+    }
+    carry('Block response',['closeTab','applyFilter','filterName','filterMute','blockURL'],sites.map(response),prior.map(response),action);
+    for(const [label,read] of [
+      ['Website-specific advance warning',s=>s.warningSeconds??0],
+      ['Website-specific matching',s=>[s.legacyMatch,s.matchSubdomains,s.legacyAllowLBWebsite]],
+      ['Custom website matching',s=>[s.keywords,s.keywordMode,s.keywordScope,s.referrers,s.referrerMode,s.remoteURL,s.remoteSnapshotURL,s.remotePatterns,s.remoteExceptions,s.remoteKeywords,s.remoteReferrers]],
+    ]) if(!same([...new Set(sites.map(s=>JSON.stringify(read(s))))],[...new Set(prior.map(s=>JSON.stringify(read(s))))])) lost.add(label);
+    if(lost.size) losses.push(`${rule.name}: moving this restriction to Classic cannot preserve ${[...lost].join(', ').toLowerCase()}. Review the resulting Classic settings before saving.`);
+    compile(options,n);
+  }
+  return losses;
+}
+
+const withClassicIdentities=(config,options)=>({...config,legacy:{...config.legacy,options}});
+
+function classicDraft(current,previous,raw,compile,now) {
+  const identities=withClassicIdentities(current,previous);
+  // Resolve missing IDs before looking up usage; imported runtime data is
+  // never a source of counters, even if a caller includes it in raw options.
+  const input=Object.fromEntries(Object.entries(raw).filter(([key])=>!/^timedata\d+$/.test(key)));
+  const effective={...migrateLegacy(input,{previous:identities,source:'profile',now}).config.legacy.options};
+  const usage=new Map(Object.entries(previous).filter(([key])=>/^timerId\d+$/.test(key)).map(([key,id])=>[id.toLowerCase(),previous['timedata'+key.slice(7)]]));
+  for(let n=1;n<=+effective.numSets;n++) {
+    const data=usage.get(effective['timerId'+n].toLowerCase());
+    if(data) effective['timedata'+n]=data;
+  }
+  const before=migrateLegacy(previous,{previous:current,source:'profile',now});
+  let after=migrateLegacy(effective,{previous:current,source:'profile',now});
+  const losses=carryClassicValues(before.config,after.config,current,effective,compile);
+  if(losses.length || current.rules.some(r=>r.legacySet && !after.config.rules.some(a=>a.id===r.id))) after=migrateLegacy(effective,{previous:current,source:'profile',now});
+  const draft=mergeClassic(before.config,after.config,current);
+  return {draft,losses,notices:[...after.notices,...losses]};
+}
+
+export {classicDraft};
 export async function connectWebsite(browser,classic) {
   let repo;
-  const live=createEnforcement(browser,{classicOnlySets:classic.managedSets,persist:cp=>repo.persist(cp),moveTimer:async(id,placement,tab)=>{
+  const live=createEnforcement(browser,{classic,classicOnlySets:classic.managedSets,persist:cp=>repo.persist(cp),moveTimer:async(id,placement,tab)=>{
     const current=repo.config(), target=current.rules.find(r=>r.id===id),actor=null;
     if(!target || !target.timer?.visible) return {saved:false};
     const draft={...current,rules:current.rules.map(r=>r===target?{...r,timer:{...r.timer,...placement}}:r)};
@@ -40,28 +174,35 @@ export async function connectWebsite(browser,classic) {
   }});
   repo=createRepository({storage:browser.storage.local,live,initial:async()=>migrateLegacy(await classic.initial(),{source:'profile'}),project:classic.project,applyClassic:classic.apply,legacyPolicy:classic.policy,classicBudget:classic.budget,checkDraft:classic.check});
   await repo.start();await live.start();
-  const sync=createSyncTransfer(browser.storage.sync), imported=new Map();
+  const sync=createSyncTransfer(browser.storage.sync), imported=new Map(), previews=new Map();
   const root=browser.runtime.getURL(''), settings=root+'website/settings.html', advanced=root+'options.html';
   function actorOf(sender){return sender?.tab?.id ?? null;}
-  function forget(id){repo.forget(id);sync.forget(id);imported.delete(id);}
+  function forget(id){repo.forget(id);sync.forget(id);imported.delete(id);previews.delete(id);}
   browser.tabs.onRemoved.addListener(forget);
   browser.tabs.onUpdated.addListener((id,change)=>{if(change.url && ![settings,advanced].includes(change.url.split(/[?#]/)[0])) forget(id);});
-  async function inspectImport(actor,text){
+  async function inspectImport(actor,text,preview=true){
     repo.denyAccess(actor);
-    const plan=await parseImport(text,{previous:repo.config(),now:Date.now()});
-    imported.set(actor,{base:repo.revision(),notices:plan.notices,config:plan.config});
-    return {config:plan.config,notices:plan.notices};
+    const base=repo.revision(), plan=await parseImport(text,{previous:repo.config(),now:Date.now()});
+    if(base!==repo.revision()) throw Error('Settings changed during import. Review the import again.');
+    repo.denyAccess(actor);
+    if(!preview) return plan;
+    const candidate=crypto.randomUUID();
+    previews.set(actor,{candidate,base,notices:plan.notices,config:plan.config});
+    return {candidate,config:plan.config,notices:plan.notices};
+  }
+  function acceptImport(actor,candidate) {
+    const plan=previews.get(actor);
+    if(!plan || plan.candidate!==candidate || plan.base!==repo.revision()) throw Error('The import preview is no longer current. Review the import again.');
+    repo.authorize(actor,[{entity:'general',surfaces:['general']},...changes(repo.config(),plan.config)]);
+    imported.set(actor,plan); previews.delete(actor);
   }
   async function classicSave(actor,base,raw,{inspect=false,allowLossy=false}={}) {
     repo.denyAccess(actor);
     if(base!==repo.revision()) throw Error('Settings changed in another editor. Reopen Classic settings to review them.');
-    const current=repo.config(), previous=classic.options();
-    const effective={...raw};
-    const usage=new Map(Object.entries(previous).filter(([key])=>/^timerId\d+$/.test(key)).map(([key,id])=>[id,previous['timedata'+key.slice(7)]]));
-    for(let n=1;n<=+raw.numSets;n++) if(usage.has(raw['timerId'+n])) effective['timedata'+n]=usage.get(raw['timerId'+n]);
-    const after=await migrateLegacy(effective,{previous:current,source:'profile'}),before=await migrateLegacy(previous,{previous:current,source:'profile'});
-    const draft=mergeClassic(before.config,after.config,current);
-    return inspect?repo.inspect(actor,draft):repo.commit({actor,base,draft,notices:after.notices,allowLossy});
+    const {draft,losses,notices}=classicDraft(repo.config(),classic.options(),raw,classic.compile,Date.now());
+    if(inspect) return {notices:[...losses,...repo.inspect(actor,draft).notices]};
+    if(losses.length && !allowLossy) throw Error(losses.join('\n')+'\nConfirm this conversion before saving.');
+    return repo.commit({actor,base,draft,notices,allowLossy});
   }
   function targets(actor) {
     repo.denyAccess(actor);
@@ -91,10 +232,16 @@ export async function connectWebsite(browser,classic) {
       return [...c.rules.filter(r=>r.enabled && r.allowOverride && !fallback.has(r.legacySet)).map(r=>r.name),...[...fallback].filter(n=>!o['disable'+n] && o['allowOverride'+n]).map(n=>o['setName'+n] || 'Block Set '+n)];
     }
     if(msg.op==='toolbar-status' && /\/popup\.html$/.test(page)) return {label:repo.status(null).label};
+    if(msg.op==='statistics' && page===root+'stats.html') return live.statisticsView();
     if(msg.op==='classic-read' && page===advanced) {repo.denyAccess(actor);return {base:repo.revision(),options:classic.options()};}
     if((msg.op==='classic-save' || msg.op==='classic-plan') && page===advanced) return classicSave(actor,msg.base,msg.options,{inspect:msg.op==='classic-plan',allowLossy:msg.allowLossy===true});
+    if(msg.op==='classic-import' && page===advanced) {
+      repo.denyAccess(actor);
+      if(msg.base!==repo.revision()) throw Error('Settings changed in another editor. Reopen Classic settings to review them.');
+      return parseImport(msg.text,{previous:withClassicIdentities(repo.config(),classic.options()),classicOnly:true}).config.legacy.options;
+    }
     if(msg.op==='classic-sync' && page===advanced){repo.authorize(actor,[{surfaces:['general'],entity:'general'}]);return sync.write(actor,await exportSettings(repo.config()),()=>repo.authorize(actor,[{surfaces:['general'],entity:'general'}]));}
-    if(msg.op==='classic-sync-read' && page===advanced){const plan=await inspectImport(actor,await sync.read(actor));if(!plan.config.legacy?.options)throw Error('Review website settings in General → Import.');return plan.config.legacy.options;}
+    if(msg.op==='classic-sync-read' && page===advanced){const plan=await inspectImport(actor,await sync.read(actor),false);if(!plan.config.legacy?.options)throw Error('Review website settings in General → Import.');return plan.config.legacy.options;}
     if(page!==settings || actor==null) throw Error('Open website settings to perform this operation.');
     switch(msg.op){
       case 'status':return repo.status(actor);
@@ -102,6 +249,7 @@ export async function connectWebsite(browser,classic) {
       case 'unlock':return repo.unlock(actor,msg.value);
       case 'lock':forget(actor);return repo.status(actor,true);
       case 'inspect-import':return inspectImport(actor,msg.text);
+      case 'accept-import':return acceptImport(actor,msg.candidate);
       case 'inspect-conversion':return repo.inspect(actor,msg.draft);
       case 'export':repo.denyAccess(actor);return exportSettings(repo.config(),{includePasswords:msg.includePasswords===true});
       case 'sync-read':return inspectImport(actor,await sync.read(actor));
@@ -116,7 +264,7 @@ export async function connectWebsite(browser,classic) {
           if(!history.some(v=>same(withCurrentAccess(v.config,repo.config()).legacy,msg.draft.legacy))) throw Error('Review changed classic settings through Import or the advanced editor.');
         }
         const notices=inspected?plan.notices:undefined;
-        const reply=await repo.commit({actor,base:msg.base,draft:msg.draft,allowLossy:msg.allowLossy===true,notices});imported.delete(actor);return reply;
+        const reply=await repo.commit({actor,base:msg.base,draft:msg.draft,allowLossy:msg.allowLossy===true,notices});imported.delete(actor);previews.delete(actor);return reply;
       }
       default:throw Error('Unknown website settings operation.');
     }
