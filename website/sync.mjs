@@ -4,21 +4,27 @@ import {classicSyncBackup} from './migration.mjs';
 const HEAD='websiteSyncV1', PREFIX='websiteSyncPart';
 const ITEM_BYTES=8192, TOTAL_BYTES=102400, MAX_ITEMS=512;
 const encoder=new TextEncoder();
-const part=(head,i)=>head.format===1 ? PREFIX+i : `${PREFIX}:${head.id}:${i}`;
+const freshPart=(id,i)=>`${PREFIX}:${id}:${i}`;
+const part=(head,i)=>head.format===1 ? PREFIX+i : head.format===3 ? head.slots[i] : freshPart(head.id,i);
 const itemBytes=(key,value)=>encoder.encode(key).length+encoder.encode(JSON.stringify(value)).length;
 const isChunk=key=>/^websiteSyncPart(?:\d+|:[^:]+:\d+)$/.test(key);
 function validHead(head) {
-  return head && (head.format===1 || head.format===2) && typeof head.id==='string' && Number.isInteger(head.parts) && head.parts>=1 && head.parts<=100;
+  if(!head || typeof head.id!=='string' || !Number.isInteger(head.parts) || head.parts<1 || head.parts>100) return false;
+  return head.format===1 || head.format===2 || head.format===3 && Array.isArray(head.slots) &&
+    head.slots.length===head.parts && head.slots.every(key=>typeof key==='string' && isChunk(key)) && new Set(head.slots).size===head.parts;
 }
 async function classicVersion(text) {
   const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
   return 'classic:'+Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
 }
-function chunks(text,head) {
+function chunks(text,id,previous) {
+  const head=previous ? {format:3,id,parts:0,slots:[]} : {format:2,id,parts:0};
   const items={[HEAD]:head};
   for(let start=0;start<text.length;) {
     if(head.parts===100) throw Error('These settings exceed Firefox Sync storage. Export them to a local file instead.');
-    const key=part(head,head.parts++), value={id:head.id,text:''};
+    const i=head.parts++, key=previous && i<previous.parts ? part(previous,i) : freshPart(id,i);
+    if(previous) head.slots.push(key);
+    const value={id,text:''};
     // Pack to the real byte limit rather than pessimistically wasting an item
     // for every 1000 code units. Escapes and non-ASCII text count as stored.
     let lo=start+1, hi=Math.min(text.length,start+ITEM_BYTES);
@@ -57,31 +63,30 @@ export function createSyncTransfer(area) {
     if(previous!=null && (!validHead(previous) || review?.website!==previous.id) ||
        classic && review?.classic!==classicId) throw Error('Firefox Sync has another version. Review both website and Classic settings, if present, before uploading.');
     if(!text.length) throw Error('These settings are empty. Export them to a local file instead.');
-    const head={format:2,id:crypto.randomUUID(),parts:0}, items=chunks(text,head);
-    // Flat keys may be the *live* settings and counters on a Classic device.
-    // Never replace or erase them. Both generations can coexist in Sync.
-    const retired=Object.keys(saved).filter(isChunk);
-    // Atomically erase the old website payload when publishing so it doesn't
-    // temporarily require bytes for both documents. Null still takes an item.
-    for(const key of retired) items[key]=null;
-    if(!fits(saved,items)) {
-      // A failed prior cleanup or a merged losing branch can occupy item
-      // slots. Free only chunks not referenced by the reviewed current head;
-      // publication failure must leave that head and all Classic data usable.
-      const active=new Set(previous ? Array.from({length:previous.parts},(_,i)=>part(previous,i)) : []);
-      const orphans=new Set(retired.filter(key=>!active.has(key)));
-      if(prune && orphans.size && fits(saved,items,orphans)) {
-        authorize();
-        await area.remove([...orphans]);
-        return publish(actor,text,authorize,false); // Recheck both versions after changing storage.
+    const id=crypto.randomUUID(), oldKeys=Object.keys(saved).filter(isChunk);
+    let items, retired;
+    // Prefer independent generation keys. At the item ceiling, overwrite the
+    // reviewed head's active slots in the same atomic set as the new manifest.
+    // Never reuse an orphan: a delayed cleanup may still own that key.
+    for(const reuse of previous ? [null,previous] : [null]) {
+      items=chunks(text,id,reuse);
+      retired=oldKeys.filter(key=>!Object.hasOwn(items,key));
+      for(const key of retired) items[key]=null;
+      if(fits(saved,items)) break;
+      if(prune) {
+        const active=new Set(previous ? Array.from({length:previous.parts},(_,i)=>part(previous,i)) : []);
+        const orphans=new Set(retired.filter(key=>!active.has(key)));
+        if(orphans.size && fits(saved,items,orphans)) {
+          authorize();
+          await area.remove([...orphans]);
+          return publish(actor,text,authorize,false);
+        }
       }
-      throw Error('Not enough Firefox Sync storage to upload without losing existing settings. Export them to a local file instead.');
+      if(reuse || !previous) throw Error('Not enough Firefox Sync storage to upload without losing existing settings. Export them to a local file instead.');
     }
     authorize();
     await area.set(items);
-    reviewed.set(actor,{website:head.id,classic:classicId});
-    // New writers never reuse retired keys. Even a late cleanup cannot
-    // remove a later upload, and failed publication leaves the old file intact.
+    reviewed.set(actor,{website:id,classic:classicId});
     if(retired.length) {
       try {await area.remove(retired);}
       catch {throw Error('Settings were uploaded, but Firefox could not remove empty Sync items. Retry the export to finish cleanup.');}
@@ -103,11 +108,9 @@ export function createSyncTransfer(area) {
         for(let i=0;i<head.parts;i++){const piece=items[part(head,i)];if(piece?.id!==head.id || typeof piece.text!=='string') throw Error('The synchronized settings are incomplete. Retry when Firefox Sync finishes.');text+=piece.text;}
         id=head.id;
       }
-      // An unreadable document (e.g. a redacted password on a fresh profile)
-      // is not an inspected version and must not authorize its replacement.
-      const result=inspect(text,source);
-      reviewed.set(actor,{...reviewed.get(actor),[source]:id});
-      return result;
+      // Parsing a backup is not the same as showing its comparison. Only the
+      // editor that actually presented this exact candidate may authorize it.
+      return inspect(text,source,()=>reviewed.set(actor,{...reviewed.get(actor),[source]:id}));
     },
     write(actor,text,authorize){
       const next=tail.then(()=>publish(actor,text,authorize));

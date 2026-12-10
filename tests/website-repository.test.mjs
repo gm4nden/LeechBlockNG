@@ -194,8 +194,10 @@ function syncArea(records={}) {
     remove:async keys=>{for(const key of keys) delete records[key];}
   };
 }
-const readText=(transfer,actor,source)=>transfer.read(actor,text=>text,source);
-const readSettings=(transfer,actor,source)=>transfer.read(actor,(text,kind)=>parseImport(text,{classicSync:kind==='classic'}),source);
+const readText=(transfer,actor,source)=>transfer.read(actor,(text,_kind,presented)=>{presented();return text;},source);
+const readSettings=(transfer,actor,source)=>transfer.read(actor,(text,kind,presented)=>{
+  const plan=parseImport(text,{classicSync:kind==='classic'});presented();return plan;
+},source);
 
 test('sync stages complete documents and refuses unreviewed replacements',async()=>{
   const records={},area=syncArea(records);
@@ -283,6 +285,22 @@ test('seven-set Classic backup leaves room for a real multi-item website export;
   const update=exportSettings({...plan.config,sites:plan.config.sites.map(s=>({...s,name:s.name+' revised'}))});
   await transfer.write(1,update,()=>{});
   assert.equal(await readText(transfer,1),update);
+  assert.deepEqual(Object.fromEntries(Object.keys(original).map(k=>[k,records[k]])),original);
+  const seven='a'.repeat(53_000);
+  const edited='b'+seven.slice(1);
+  await transfer.write(1,seven,()=>{});
+  assert.equal(records.websiteSyncV1.parts,7);
+  const stable=structuredClone(records);
+  area.set=async()=>{throw Error('publication failed');};
+  await assert.rejects(transfer.write(1,edited,()=>{}),/publication failed/);
+  assert.deepEqual(records,stable);
+  area.set=set;
+  await transfer.write(1,edited,()=>{});
+  const restarted=createSyncTransfer(area);
+  assert.equal(await readText(restarted,1),edited);
+  await readSettings(restarted,1,'classic');
+  await restarted.write(1,seven,()=>{});
+  assert.equal(await readText(transfer,1),seven);
   assert.deepEqual(Object.fromEntries(Object.keys(original).map(k=>[k,records[k]])),original);
 });
 

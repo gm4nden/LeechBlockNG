@@ -78,11 +78,13 @@ async function bootWebsite() {
       if(b && period>0 && amount>0) {
         const shift=(+data.clockOffset || 0)*60;
         const start=getTimePeriodStart(Math.floor(checkpoint.time/1000)+shift,period,+data['limitOffset'+n]);
-        const aligned=b.legacyPeriod && b.period===period*1000 && b.legacyStart===(start-shift)*1000;
-        td[2]=start;td[3]=b.spent/1000;
-        td[5]=aligned && data['rollover'+n]?b.carry/1000:0;
-        td[6]=aligned && b.legacyTrackedCarry!=null?b.legacyTrackedCarry/1000:Math.max(0,amount-td[3]);
-        td[7]=aligned && b.legacyRolloverEnd!=null?b.legacyRolloverEnd/1000+shift:start+period;
+        // Classic only charges a debit when its stored period identity
+        // matches the current start. Do not relabel an archived daily (or
+        // differently aligned) row as today's hourly consumption.
+        td[2]=b.legacyPeriod?b.legacyStart/1000+shift:start;td[3]=b.spent/1000;
+        td[5]=b.legacyPeriod || data['rollover'+n]?b.carry/1000:0;
+        td[6]=b.legacyTrackedCarry!=null?b.legacyTrackedCarry/1000:Math.max(0,amount-td[3]);
+        td[7]=b.legacyRolloverEnd!=null?b.legacyRolloverEnd/1000+shift:td[2]+period;
       }
       data['timedata'+n]=td;
     }

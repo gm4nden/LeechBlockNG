@@ -448,6 +448,10 @@ def transfer_cases(w):
     assert 'Source: website settings backup.' in w.text('#dialog-body')
     w.click('#confirm [value=cancel]')
     until(lambda:not w.css('#confirm').is_displayed(), 'website Sync comparison did not close')
+    # The background successfully inspected Classic, but this editor never
+    # presented that result (as when the draft changes during a read).
+    unseen=w.op('sync-read',source='classic')
+    w.op('cancel-import',candidate=unseen['candidate'])
     w.button('Upload saved settings')
     w.click('#dialog-accept')
     until(lambda:'Review both website and Classic settings' in w.text('#notice'), 'unreviewed Classic backup was not protected')

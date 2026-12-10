@@ -1,5 +1,5 @@
 import {changes,withCurrentAccess,classicClosedPeriods} from '../prototype/workspace.mjs';
-import {migrateLegacy,parseImport,exportSettings} from './migration.mjs';
+import {migrateLegacy,parseImport,exportSettings,validateConfig} from './migration.mjs';
 import {createRepository} from './repository.mjs';
 import {createSyncTransfer} from './sync.mjs';
 import {createEnforcement} from './enforcement.mjs';
@@ -316,8 +316,24 @@ export async function connectWebsite(browser,classic) {
     if(plan && plan.candidate!==importId) throw Error('A different import is staged. Review the current draft again.');
     if(base!==repo.revision()) throw Error('Settings changed in another editor. Review the retained import again.');
     // Session storage survives leaving Settings or restarting the background.
-    // Reinspect the entire edited draft as a new file; the old ID grants nothing.
-    if(!plan) return inspectImport(actor,exportSettings(draft,{includePasswords:true}));
+    // A retained draft is complete, not a redacted external export. The old
+    // ID grants nothing: validate and reinspect without restoring credentials
+    // from the saved configuration.
+    if(!plan) {
+      const effectiveLegacyOptions=classic.effectiveOptions;
+      validateConfig(draft,{effectiveLegacyOptions});
+      const checked=parseImport(exportSettings(draft,{includePasswords:true}),{now:Date.now(),effectiveLegacyOptions});
+      if(draft.legacy) {
+        // Deleting a website restriction does not edit the Classic archive's
+        // order. Retain these identities (including deleted native rules)
+        // only after validating the archive and its conversion metadata.
+        const {options,converted}=checked.config.legacy;
+        const ids=new Set(converted.map(n=>'legacy-rule-'+options['timerId'+n].toLowerCase()));
+        if(draft.legacy.order.some(id=>!ids.has(id))) throw Error('Invalid archived Classic order identity.');
+        checked.config.legacy.order=draft.legacy.order;
+      }
+      return previewImport(actor,base,checked.config,checked.notices);
+    }
     // History rebases credentials onto current access, but may not introduce
     // any other changes to the archive that was originally inspected.
     const config=base===plan.base?plan.config:withCurrentAccess(plan.config,repo.config());
@@ -414,7 +430,19 @@ export async function connectWebsite(browser,classic) {
       }
       case 'inspect-conversion':return repo.inspect(actor,msg.draft);
       case 'export':repo.denyAccess(actor);return exportSettings(repo.config(),{includePasswords:msg.includePasswords===true});
-      case 'sync-read':return sync.read(actor,(text,source)=>({...inspectImport(actor,text,source),syncSource:source}),msg.source);
+      case 'sync-read':return sync.read(actor,(text,source,markPresented)=>{
+        const preview=inspectImport(actor,text,source);
+        previews.get(actor).markSyncPresented=markPresented;
+        return {...preview,syncSource:source};
+      },msg.source);
+      case 'sync-presented':{
+        repo.denyAccess(actor);
+        const preview=previews.get(actor);
+        if(!preview?.markSyncPresented || preview.candidate!==msg.candidate || preview.base!==repo.revision()) throw Error('The Sync comparison is no longer current. Review it again.');
+        preview.markSyncPresented();
+        delete preview.markSyncPresented;
+        return;
+      }
       case 'sync-write':{
         const authorize=()=>{if(msg.base!==repo.revision()) throw Error('Settings changed. Review them before syncing.');repo.authorize(actor,[{entity:'general',surfaces:['general']}]);};
         authorize();return sync.write(actor,await exportSettings(repo.config()),authorize);

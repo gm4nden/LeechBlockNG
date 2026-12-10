@@ -6,6 +6,7 @@ import {webcrypto} from 'node:crypto';
 import {createEngine} from '../prototype/simulation.mjs';
 import {legacyFixedStart} from '../prototype/simulation-time.mjs';
 import {withCurrentAccess} from '../prototype/workspace.mjs';
+import {exportSettings} from '../website/migration.mjs';
 
 const root='moz-extension://compat-test/';
 const target='https://limits.example/article';
@@ -27,7 +28,7 @@ function clock(t) {
   let now=date, elapsed=0;
   t.mock.method(Date,'now',()=>now);
   t.mock.method(performance,'now',()=>elapsed);
-  return {now:()=>now,advance(seconds){now+=seconds*1000;elapsed+=seconds*1000;}};
+  return {now:()=>now,advance(seconds){now+=seconds*1000;elapsed+=seconds*1000;},correct(seconds){now+=seconds*1000;}};
 }
 const scripts=['common.js','background.js','website/background-entry.js'].map(name=>readFileSync(new URL('../'+name,import.meta.url),'utf8')).join('\n');
 
@@ -73,13 +74,22 @@ async function launch(t,saved,tabs=[tab()],synced={}) {
 }
 
 const editorOp=(profile,op,fields={})=>profile.send({type:'website-settings',op,...fields},'website/settings.html');
+async function presentSync(p,fields) {
+  const preview=await editorOp(p,'sync-read',fields);
+  await editorOp(p,'sync-presented',{candidate:preview.candidate});
+  return preview;
+}
 
 test('a live Classic Sync store remains the startup source with counters when a second profile upgrades after a website upload',async t=>{
   clock(t);
   const synced=profile({sync:true}),initial=structuredClone(synced);
   const first=await launch(t,{sync:true},[],synced);
   assert.equal(first.api.live.checkpoint().budgets[ruleId(1)].spent,600_000);
-  assert.equal((await editorOp(first,'sync-read')).syncSource,'classic');
+  const unseen=await editorOp(first,'sync-read');
+  await editorOp(first,'cancel-import',{candidate:unseen.candidate});
+  await assert.rejects(editorOp(first,'sync-presented',{candidate:unseen.candidate}),/no longer current/);
+  await assert.rejects(editorOp(first,'sync-write',{base:first.api.repo.revision()}),/Review/);
+  assert.equal((await presentSync(first)).syncSource,'classic');
   await editorOp(first,'sync-write',{base:first.api.repo.revision()});
   assert.deepEqual(Object.fromEntries(Object.keys(initial).map(k=>[k,synced[k]])),initial);
   // This profile was still on Classic with only sync:true stored locally. It
@@ -94,11 +104,11 @@ test('a live Classic Sync store remains the startup source with counters when a 
   assert.equal(stats.options.timedata2[1],1000);
   assert.equal(stats.options.timedata2[3],590);
   assert.equal(second.api.repo.config().legacy.options.setName2,'Later Classic set');
-  const website=await editorOp(second,'sync-read');
+  const website=await presentSync(second);
   assert.equal(website.syncSource,'website');
   assert.notEqual(website.config.legacy.options.setName2,'Later Classic set');
   await assert.rejects(editorOp(second,'sync-write',{base:second.api.repo.revision()}),/Review/);
-  const classic=await editorOp(second,'sync-read',{source:'classic'});
+  const classic=await presentSync(second,{source:'classic'});
   assert.equal(classic.syncSource,'classic');
   assert.equal(classic.config.legacy.options.setName2,'Later Classic set');
   await editorOp(second,'sync-write',{base:second.api.repo.revision()});
@@ -131,7 +141,7 @@ test('failed inspection of a redacted website backup cannot authorize replacemen
   await editorOp(source,'sync-write',{base:source.api.repo.revision()});
   Object.assign(synced,{numSets:'1',sites1:'valid-classic.example',times1:'0000-2400'});
   const dest=await launch(t,{},[],synced);
-  assert.equal((await editorOp(dest,'sync-read',{source:'classic'})).syncSource,'classic');
+  assert.equal((await presentSync(dest,{source:'classic'})).syncSource,'classic');
   const backup=structuredClone(synced);
   await assert.rejects(editorOp(dest,'sync-read'),/access credential/);
   await assert.rejects(editorOp(dest,'sync-write',{base:dest.api.repo.revision()}),/Review/);
@@ -139,10 +149,10 @@ test('failed inspection of a redacted website backup cannot authorize replacemen
   // A source which can read the backup replaces it with a valid, unprotected
   // configuration. The destination may now inspect it and upload; it need not
   // discard or repeat its independent successful Classic comparison.
-  await editorOp(source,'sync-read',{source:'classic'});
+  await presentSync(source,{source:'classic'});
   await source.classicSave({oa:'0',password:''});
   await editorOp(source,'sync-write',{base:source.api.repo.revision()});
-  assert.equal((await editorOp(dest,'sync-read')).syncSource,'website');
+  assert.equal((await presentSync(dest)).syncSource,'website');
   await editorOp(dest,'sync-write',{base:dest.api.repo.revision()});
   assert.equal(synced.sites1,'valid-classic.example');
 });
@@ -352,6 +362,129 @@ for(const owner of ['Classic','native']) for(const expired of [false,true]) test
   } else {
     assert.equal(p.api.live.checkpoint().budgets[ruleId(2)].spent,expired?0:300_000);
   }
+});
+
+test('retiring a Classic daily debit does not charge it to a restored hourly allowance',async t=>{
+  const time=clock(t),saved=retirementProfile({limitMins2:'10',closeTab2:true,timedata2:usage(900,0,0,600)});
+  let p=await launch(t,saved,[]);
+  const offset=legacyFixedStart({period:1440},date)===periodStart*1000?1:0;
+  const dailyStart=legacyFixedStart({period:1440,offset:offset*60},date)/1000;
+  await p.classicSave({limitMins2:'40',limitPeriod2:'86400',limitOffset2:String(offset)});
+  await openArticle(p);time.advance(1200);await p.tickClassic();
+  assert.equal((await p.stats()).options.timedata2[3],1200);
+  await p.classicSave({numSets:'1'});
+  await p.api.live.stop();p=await launch(t,saved,[]);
+  await restoreVersion(p,0);
+  const restored=(await p.stats()).options.timedata2;
+  assert.equal(restored[2],dailyStart,'the archived debit retains its source period');
+  assert.equal(restored[3],1200);
+  await openArticle(p);
+  assert.equal(p.records.get(1).url,target,'the hourly allowance is still available');
+  time.advance(60);await p.tickClassic();
+  assert.equal((await p.stats()).options.timedata2[3],60);
+});
+
+test('removing a whole two-hour Classic clock shift preserves earned rollover without lossy conversion',async t=>{
+  clock(t);
+  const shift=120*60_000,rule={period:120,classicClockShift:shift};
+  const start=legacyFixedStart(rule,date)/1000+shift/1000;
+  const saved=retirementProfile({clockOffset:'120',limitPeriod2:'7200',rollover2:true,
+    timedata2:[start-86400,900,start,600,0,300,1800,start+7200,0]});
+  const p=await launch(t,saved,[]);
+  assert.equal(p.context.gLegacySets.has(2),true);
+  const options={...p.context.gOptions,clockOffset:'0'};
+  const review=await p.send({type:'website-settings',op:'classic-plan',base:p.api.repo.revision(),options},'options.html');
+  assert.ok(!review.notices.some(notice=>notice.includes('accounting method')));
+  await p.send({type:'website-settings',op:'classic-save',base:p.api.repo.revision(),options},'options.html');
+  const view=await p.stats();
+  assert.equal(view.native[2].balance,2100);
+  assert.equal(view.native[2].rollover,300);
+  assert.equal(p.api.live.checkpoint().budgets[ruleId(2)].legacyTrackedCarry,1800_000);
+});
+
+test('restoring a Classic timer with rollover switched off retains the credit for subsequent enablement',async t=>{
+  clock(t);
+  const saved=retirementProfile({limitMins2:'10',closeTab2:true,timedata2:usage(900,600,120,0)});
+  let p=await launch(t,saved,[]);
+  await p.classicSave({numSets:'1'});
+  await p.api.live.stop();p=await launch(t,saved,[]);
+  await restoreVersion(p,0);
+  assert.equal((await p.stats()).options.timedata2[5],120);
+  await p.classicSave({rollover2:true});
+  await openArticle(p);
+  assert.equal(p.records.get(1).url,target,'the restored credit can now pay for access');
+  await p.classicSave({closeTab2:false});
+  assert.equal((await p.stats()).native[2].balance,120);
+});
+
+test('migrated dormant rollover is only usable when its switch is enabled',async t=>{
+  clock(t);
+  const p=await launch(t,retirementProfile({limitMins2:'10',timedata2:usage(900,600,120,0)}),[]);
+  assert.equal((await p.stats()).native[2].balance,0);
+  await p.classicSave({rollover2:true});
+  assert.equal((await p.stats()).native[2].balance,120);
+  await p.classicSave({rollover2:false});
+  assert.equal((await p.stats()).native[2].balance,0);
+  await p.classicSave({rollover2:true});
+  assert.equal((await p.stats()).native[2].balance,120);
+});
+
+for(const expired of [false,true]) test(`a retired Classic debit from a corrected clock ${expired?'expires':'remains charged'} at its actual hour`,async t=>{
+  const time=clock(t),saved=retirementProfile({closeTab2:true});
+  let p=await launch(t,saved,[]);
+  time.correct(-17*60);await p.api.live.flush();
+  await openArticle(p);time.advance(300);await p.tickClassic();
+  const sampled=(await p.stats()).options.timedata2;
+  assert.equal(sampled[2],periodStart-3600);
+  assert.equal(sampled[3],300);
+  assert.ok(p.api.live.checkpoint().civilHighWater>=date);
+  await p.classicSave({numSets:'1'});
+  await p.api.live.stop();
+  time.advance(expired?240:60);
+  p=await launch(t,saved,[]);
+  await restoreVersion(p,0);
+  const restored=(await p.stats()).options.timedata2;
+  assert.equal(restored[2],expired?periodStart:periodStart-3600);
+  assert.equal(restored[3],expired?0:300);
+});
+
+test('an archived native repeat interruption and a later Classic allowance are independently restorable',async t=>{
+  const time=clock(t),saved=retirementProfile();
+  let p=await launch(t,saved,[]);
+  const draft=structuredClone(p.api.repo.config()),index=draft.rules.findIndex(r=>r.id===ruleId(2));
+  const {amount,period,method,offset,rollover,legacyPeriod,combine,...repeat}=draft.rules[index];
+  draft.rules[index]={...repeat,kind:'repeat',interval:15,waitSeconds:10,autoStart:false,requireFocus:false,autoContinue:true,
+    schedule:[{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}]};
+  const plan=await editorOp(p,'inspect-import',{text:exportSettings(draft)});
+  const {base,importId}=await editorOp(p,'accept-import',{candidate:plan.candidate});
+  await editorOp(p,'commit',{base,importId,draft:plan.config});
+  const repeatVersion=p.api.repo.revision(),site=plan.config.rules.find(r=>r.id===ruleId(2)).members[0];
+  await openArticle(p);
+  for(let i=0;i<168;i++) {time.advance(5);await p.api.live.flush();}
+  assert.equal(p.api.live.snapshot()[site].repeats[0].countedMinutes,14);
+  await p.classicSave({closeTab2:true});
+  const classicVersion=p.api.repo.revision();
+  await p.tickClassic();await p.tickClassic();
+  time.advance(180);await p.tickClassic();
+  const classicSpent=(await p.stats()).options.timedata2[3];
+  assert.ok(classicSpent>=180);
+  await p.classicSave({numSets:'1'});
+  await p.api.live.stop();
+  // Either History version can be selected after the same deletion/restart.
+  const budgetBranch=structuredClone(saved);
+  p=await launch(t,budgetBranch,[]);
+  await restoreVersion(p,classicVersion);
+  assert.equal((await p.stats()).options.timedata2[3],classicSpent);
+  await p.api.live.stop();
+  p=await launch(t,saved,[]);
+  await restoreVersion(p,repeatVersion);
+  assert.equal(p.api.live.snapshot()[site].repeats[0].countedMinutes,14);
+  await openArticle(p);
+  for(let i=0;i<11;i++) {time.advance(5);await p.api.live.flush();}
+  assert.equal(p.records.get(1).url,target);
+  time.advance(5);await p.api.live.flush();
+  assert.equal(p.api.live.snapshot()[site].state,'click');
+  assert.match(p.records.get(1).url,/website\/gate\.html/);
 });
 
 test('lockdown uses the longest enabled overlapping expiry, ignoring a disabled converted set',async t=>{

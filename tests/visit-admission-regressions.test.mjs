@@ -55,15 +55,25 @@ function browserFixture(initial) {
   };
 }
 
-async function liveFixture(t,settings,initial) {
+async function liveFixture(t,settings,initial,customize) {
   const api=browserFixture(initial),errors=[];
   let wall=start;
-  const live=createEnforcement(api.browser,{clock:()=>wall,tickMs:2**30,sleepCutoffMs:60_000,onError:error=>errors.push(error)});
+  customize?.(api);
+  const launch=()=>createEnforcement(api.browser,{clock:()=>wall,tickMs:2**30,sleepCutoffMs:60_000,onError:error=>errors.push(error)});
+  let live=launch();
   t.after(async()=>{await live.stop();assert.deepEqual(errors,[]);});
   await live.configure(validateConfig(settings));
   await live.start();
-  return {...api,live,async flush(){await live.flush();},async step(seconds){wall+=seconds*1000;await live.flush();},
-    async commit(settings){await live.transaction(checkpoint=>({config:validateConfig(settings),checkpoint}));await live.flush();}};
+  return {...api,get live(){return live;},async flush(){await live.flush();},async step(seconds){wall+=seconds*1000;await live.flush();},
+    async commit(settings){await live.transaction(checkpoint=>({config:validateConfig(settings),checkpoint}));await live.flush();},
+    async restart(settings,placeholder){
+      const checkpoint=live.checkpoint();
+      await live.stop();
+      api.records.set(placeholder.id,placeholder);
+      live=launch();
+      await live.configure(validateConfig(settings),{checkpoint});
+      await live.start();
+    }};
 }
 
 function assertGateTarget(raw,target) {
@@ -202,11 +212,170 @@ function navigationDelayConfig(schedule=band) {
   return {settings,delay};
 }
 
-test('Firefox restoring a navigation-only gate after an initial about:blank still requires the full wait',async t=>{
+const until = end => [{days:[0,1,2,3,4,5,6],start:'13:00',end}];
+const addHardBlock = (settings,delay,end='14:00') => settings.rules.push({...block(...delay.members),allowPassword:false,schedule:until(end)});
+
+for (const [eventType,late] of [['onCommitted',false],['onCommitted',true],['onHistoryStateUpdated',false],['onHistoryStateUpdated',true]]) test(`a hard gate preserves only a genuine intervening article commit (${eventType}, ${late?'late delivery':'queued delivery'})`,async t=>{
+  const {settings,delay}=navigationDelayConfig();
+  settings.sites.find(site=>delay.members.includes(site.id)).patterns=['navigate.example/article'];
+  addHardBlock(settings,delay);
+  const article='https://navigate.example/article', prior='https://navigate.example/public';
+  const p=await liveFixture(t,settings,[tab(1,prior)]);
+  const signal=p.browser.webNavigation[eventType];
+  if (eventType==='onCommitted') p.browser.webNavigation.onBeforeNavigate.emit({tabId:1,frameId:0,url:article});
+  await p.browser.tabs.update(1,{url:article,status:eventType==='onCommitted'?'loading':'complete'});
+  if (late) {
+    await p.flush();
+    assertGateTarget(p.url(1),article);
+  }
+  signal.emit({tabId:1,frameId:0,url:article});
+  await p.flush();
+  assertGateTarget(p.url(1),article);
+  const gate=p.url(1);
+  p.browser.webNavigation.onBeforeNavigate.emit({tabId:1,frameId:0,url:gate});
+  p.browser.webNavigation.onCommitted.emit({tabId:1,frameId:0,url:gate});
+  await p.flush();
+  assert.equal((await p.gateAction(1,'status')).state,'blocked');
+  await p.step(60);
+  if (eventType==='onCommitted') {
+    assertGateTarget(p.url(1),article);
+    const pending=await p.gateAction(1,'status');
+    assert.equal(pending.state,'waiting');
+    assert.equal(pending.waitSeconds,30);
+    await p.step(29);
+    assertGateTarget(p.url(1),article);
+    await p.step(1);
+  }
+  assert.equal(p.url(1),article);
+});
+
+for (const owed of [false,true]) test(`restarting through about:blank restores only an actually owed navigation delay under a hard gate (${owed?'owed':'already open'})`,async t=>{
+  const {settings,delay}=navigationDelayConfig([{days:[0,1,2,3,4,5,6],start:'14:00',end:'15:00'}]);
+  addHardBlock(settings,delay,'14:01');
+  const article='https://navigate.example/';
+  const p=await liveFixture(t,settings,[tab(1,owed?outside:article)]);
+  if (!owed) assertGateTarget(p.url(1),article);
+  await p.step(60);
+  if (owed) { await p.go(1,article);await p.flush(); }
+  assertGateTarget(p.url(1),article);
+  const gate=p.url(1);
+  await p.restart(settings,tab(1,'about:blank'));
+  p.browser.webNavigation.onBeforeNavigate.emit({tabId:1,frameId:0,url:gate});
+  await p.flush();
+  await p.browser.tabs.update(1,{url:gate,status:'loading'});
+  p.browser.webNavigation.onCommitted.emit({tabId:1,frameId:0,url:gate});
+  await p.browser.tabs.update(1,{status:'complete'});
+  await p.flush();
+  assert.equal((await p.gateAction(1,'status')).state,'blocked');
+  await p.step(60);
+  if (owed) {
+    assertGateTarget(p.url(1),article);
+    assert.equal((await p.gateAction(1,'status')).waitSeconds,30);
+    await p.step(30);
+  }
+  assert.equal(p.url(1),article);
+});
+
+test('restarting a gate that actually represents a navigation-only delay restarts its full countdown',async t=>{
+  const {settings}=navigationDelayConfig();
+  const article='https://navigate.example/';
+  const p=await liveFixture(t,settings,[tab(1,outside)]);
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+  await p.step(10);
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,20);
+  const gate=p.url(1);
+  await p.restart(settings,tab(1,'about:blank'));
+  await p.browser.tabs.update(1,{url:gate,status:'complete'});
+  await p.flush();
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,30);
+  await p.step(29);
+  assertGateTarget(p.url(1),article);
+  await p.step(1);
+  assert.equal(p.url(1),article);
+});
+
+test('broadening a navigation-only rule cannot transfer a delay to a previously nonmatching path',async t=>{
+  const {settings,delay}=navigationDelayConfig();
+  const target=settings.sites.find(site=>delay.members.includes(site.id));
+  target.patterns=['navigate.example/watched'];
+  const article='https://navigate.example/public';
+  const p=await liveFixture(t,settings,[tab(1,outside)]);
+  await p.go(1,article);await p.flush();
+  assert.equal(p.url(1),article);
+  const edited=structuredClone(settings);
+  edited.sites.find(site=>site.id===target.id).patterns=['navigate.example'];
+  edited.rules.find(rule=>rule.id===delay.id).seconds=60;
+  await p.commit(edited);
+  assert.equal(p.url(1),article);
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,60);
+});
+
+for (const matches of [false,true]) test(`a navigation-only selector may resolve after the commit (${matches?'matching':'nonmatching'} article)`,async t=>{
+  const {settings,delay}=navigationDelayConfig();
+  const target=settings.sites.find(site=>delay.members.includes(site.id));
+  Object.assign(target,{keywords:['matchphrase'],keywordScope:'text'});
+  const article='https://navigate.example/';
+  const p=await liveFixture(t,settings,[tab(1,outside)],api=>{
+    const send=api.browser.tabs.sendMessage;
+    api.browser.tabs.sendMessage=async(id,message)=>{
+      if (message.type!=='website-page-info') return send(id,message);
+      const raw=api.records.get(id);
+      if (raw.status==='complete') return {url:raw.url,documentId:'article',title:'Article',text:matches?'matchphrase':'other',referrer:''};
+    };
+  });
+  p.browser.webNavigation.onBeforeNavigate.emit({tabId:1,frameId:0,url:article});
+  await p.browser.tabs.update(1,{url:article,status:'loading'});
+  p.browser.webNavigation.onCommitted.emit({tabId:1,frameId:0,url:article});
+  await p.flush();
+  assert.equal(p.url(1),article);
+  await p.browser.tabs.update(1,{status:'complete'});
+  await p.flush();
+  if (matches) {
+    assertGateTarget(p.url(1),article);
+    assert.equal((await p.gateAction(1,'status')).waitSeconds,30);
+    await p.step(30);
+  }
+  assert.equal(p.url(1),article);
+});
+
+test('an unrelated save preserves a deferred Start until a loading article resolves',async t=>{
+  const original='https://wait.example/one',late='https://wait.example/two';
+  const settings=config([{...site('wait',['wait.example']),keywords:['matchphrase'],keywordScope:'text'},site('unrelated',['unrelated.example'])],
+    [{id:'wait-rule',name:'Wait',kind:'entry',enabled:true,members:['wait'],schedule:always,seconds:30,autoStart:false,autoContinue:true,requireFocus:false},block('unrelated')]);
+  const p=await liveFixture(t,settings,[tab(1,original),tab(2,late,{status:'loading'})],api=>{
+    const send=api.browser.tabs.sendMessage;
+    api.browser.tabs.sendMessage=async(id,message)=>{
+      if (message.type!=='website-page-info') return send(id,message);
+      const raw=api.records.get(id);
+      if (raw.status==='complete') return {url:raw.url,documentId:String(id),title:'Article',text:'matchphrase',referrer:''};
+    };
+  });
+  assertGateTarget(p.url(1),original);
+  const requested=await p.gateAction(1,'start');
+  assert.equal(requested.state,'click');
+  assert.equal(requested.waitReady,false);
+  assert.equal(requested.startRequested,true);
+  const edited=structuredClone(settings);
+  edited.sites[1].name='Renamed unrelated website';
+  await p.commit(edited);
+  assert.equal((await p.gateAction(1,'status')).startRequested,true);
+  await p.browser.tabs.update(2,{status:'complete'});
+  await p.flush();
+  assertGateTarget(p.url(2),late);
+  assert.equal((await p.gateAction(1,'status')).state,'waiting');
+  await p.step(30);
+  assert.equal(p.url(1),original);
+  assert.equal(p.url(2),late);
+});
+
+for (const forged of [false,true]) test(`Firefox restoring an earlier-build navigation-only gate after about:blank still requires the full wait${forged?' even with URL-supplied obligation IDs':''}`,async t=>{
   const {settings}=navigationDelayConfig();
   const article='https://navigate.example/';
   const p=await liveFixture(t,settings,[tab(1,'about:blank')]);
-  const restored=gateURL+'#'+encodeURIComponent(JSON.stringify({url:article,media:[]}));
+  const restored=gateURL+'#'+encodeURIComponent(JSON.stringify({url:article,media:[],...(forged?{navigationObligations:[]}: {})}));
   p.browser.webNavigation.onBeforeNavigate.emit({tabId:1,frameId:0,url:restored});
   await p.flush(); // The tab still reports the restore placeholder.
   await p.browser.tabs.update(1,{url:restored,status:'loading'});

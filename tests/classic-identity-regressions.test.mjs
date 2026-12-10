@@ -321,6 +321,84 @@ test('file and Sync restore the actual native and Classic ownership of overlappi
   assert.ok(deleted.legacy.converted.includes(1));
 });
 
+test('file and Sync retain shared website partitions after deletion of their original singleton rule',async()=>{
+  const news=budget(1,'news.example'), shared=budget(2,'news.example video.example',{setName:'Shared News and Video'});
+  const delay={setName:'News and Social navigation delay',sites:'news.example social.example',timerId:timerId(3),
+    times:'0000-2400',blockURL:'delayed.html?$S&$U',delaySecs:'30'};
+  const {config:current}=migrateLegacy(optionsFor([news,shared,delay]),{now:NOW});
+  const newsId=byId(current,ruleId(1)).members[0], videoId=byId(current,ruleId(2)).members.find(id=>id!==newsId);
+  const socialId=byId(current,ruleId(3)).members.find(id=>id!==newsId);
+  // Format v1's earlier writer also converted navigation-only delays.
+  current.legacy.options.activeBlock3=false;
+  current.rules=current.rules.filter(rule=>rule.id!==ruleId(1));
+  validateConfig(current);
+  const backup=exportSettings(current), items={};
+  const storage={async get(){return structuredClone(items);},async set(values){Object.assign(items,structuredClone(values));}};
+  await createSyncTransfer(storage).write(1,backup,()=>{});
+  const check=text=>{
+    for(const previous of [undefined,current]) {
+      const {config,seeds}=parseImport(text,{previous,now:NOW});
+      assert.deepEqual(seeds,{});
+      assert.deepEqual(config.rules,current.rules);
+      assert.deepEqual(config.sites,current.sites);
+      assert.deepEqual(config.legacy.converted,[1,2,3]);
+      assert.deepEqual(config.legacy.sets,[]);
+      assert.equal(config.legacy.options.activeBlock3,false);
+      assert.deepEqual(byId(config,ruleId(2)).members,[newsId,videoId]);
+      assert.deepEqual(byId(config,ruleId(3)).members,[newsId,socialId]);
+      const engine=createEngine(config,{start:NOW,requireGate:true});
+      assert.equal(balance(engine,newsId,ruleId(1)),undefined);
+      assert.equal(balance(engine,newsId,ruleId(2)),10);
+      assert.equal(balance(engine,videoId,ruleId(2)),10);
+      assert.equal(balance(engine,socialId,ruleId(2)),undefined);
+      const url='https://social.example/';
+      const tab={id:1,site:socialId,url,navigation:0,gated:false};
+      engine.applyAll([{type:'open',site:socialId,tab:1,url,focused:true}], [tab]);
+      assert.equal(engine.snapshot()[socialId].tabs[0].state,'allowed','restore does not interrupt an already-open article');
+      tab.navigation=1;
+      engine.applyAll([],[tab]);
+      assert.equal(engine.snapshot()[socialId].tabs[0].state,'click','a subsequent genuine navigation requires the saved delay');
+      assert.equal(engine.snapshot()[socialId].tabs[0].waitSeconds,30);
+    }
+  };
+  check(backup);
+  await createSyncTransfer(storage).read(2,(text,source)=>{
+    assert.equal(source,'website');
+    check(text);
+  });
+});
+
+test('broadening one Classic scope does not remove the untouched Website-edited shared allowance',()=>{
+  for(const reversed of [false,true]) {
+    const beta=budget(1,'beta.example',{limitMins:'60'});
+    const shared=budget(2,'beta.example gamma.example',{setName:'Shared allowance'});
+    const {config:current}=migrateLegacy(optionsFor([beta,shared]),{now:NOW});
+    const betaId=byId(current,ruleId(1)).members[0], group=byId(current,ruleId(2));
+    const gammaId=group.members.find(id=>id!==betaId);
+    group.members=[gammaId]; // Remove Beta in Website settings.
+    const engine=createEngine(current,{start:NOW,seeds:{[group.id]:{spent:9}}});
+    const broadened={...beta,sites:'beta.example gamma.example'};
+    const raw=optionsFor(reversed?[shared,broadened]:[broadened,shared]);
+    const draft=save(current,raw);
+    assert.deepEqual(draft.legacy.sets,[]);
+    assert.deepEqual(draft.legacy.converted,[1,2]);
+    assert.deepEqual(byId(draft,group.id).members,[gammaId]);
+    assert.deepEqual(new Set(byId(draft,ruleId(1)).members),new Set([betaId,gammaId]));
+    assert.deepEqual(patterns(draft,betaId),['beta.example']);
+    assert.deepEqual(patterns(draft,gammaId),['gamma.example']);
+    const next=engine.reconfigure(draft);
+    assert.equal(balance(next,gammaId,group.id),1);
+    assert.equal(balance(next,betaId,group.id),undefined);
+    assert.equal(balance(next,betaId,ruleId(1)),60);
+    assert.equal(balance(next,gammaId,ruleId(1)),60);
+    next.apply({type:'open',site:gammaId,url:'https://gamma.example/',focused:true});
+    next.apply({type:'advance',seconds:60});
+    assert.equal(balance(next,gammaId,group.id),0);
+    assert.equal(next.snapshot()[gammaId].state,'blocked');
+    assert.equal(balance(next,betaId,ruleId(1)),59,'the broadened allowance charges once across both websites');
+  }
+});
+
 test('disjoint Website and Classic membership removals preview a removed group, never resurrect either member',()=>{
   const beta=budget(1,'beta.example'), gamma=budget(2,'gamma.example');
   const shared=budget(3,'beta.example gamma.example',{setName:'Shared allowance',limitMins:'20'});

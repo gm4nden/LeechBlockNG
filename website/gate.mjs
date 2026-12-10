@@ -43,6 +43,12 @@ function render(info) {
       text('hint','If Firefox does not allow LeechBlock to reopen a privileged page, type its address into the address bar yourself.');
       primary('reopen','Reopen Firefox page');
       break;
+    case 'file-open':
+      primary('');
+      text('title','You can reopen this file');
+      text('reason','Firefox does not let LeechBlock open a local file for you.');
+      text('hint','Use Back if the file was the previous page, or paste the file address above into the address bar.');
+      break;
     case 'blocked':
       primary('');
       text('title',`${info.name} is blocked`);

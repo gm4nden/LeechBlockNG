@@ -20,6 +20,8 @@ A fresh install has no website restrictions and no scheduled editing lock. An in
 
 If Firefox cannot identify an open Reader View article after a restart, LeechBlock keeps its referrer-based restrictions but does not assume a saved exemption still applies. Reopen the article from its referring page to re-establish that exemption.
 
+When a block on a local file ends, reopen the file yourself: use Back if it was the previous page, or paste the file address shown on the gate into Firefox’s address bar. Firefox does not let extensions navigate a tab directly to a file.
+
 Settings backups contain rules, not browsing time. Importing a matching rule keeps the time already spent in this profile; it cannot recover time from another profile. If you leave Settings with an edited import, reopen it in the same tab. **History → Review retained import** compares your edited draft with the current settings. You must still confirm and save it.
 
 Firefox Sync backups are manual. In **General settings → Browser sync**, **Review synced settings** opens the website backup, or the Classic backup if it is the only one. If both exist, use **Review Classic synced settings** to inspect the Classic copy too. **Upload saved settings** replaces only the website backup, never unsaved edits or the settings and counters used by installations still running Classic.

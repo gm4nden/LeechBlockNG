@@ -17,7 +17,7 @@ from contextlib import ExitStack
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from urllib.parse import quote, unquote, urlsplit
 
 from marionette_driver import By
@@ -80,9 +80,17 @@ def player_page():
 
 class Media(BaseHTTPRequestHandler):
     page=player_page()
+    reader_delays={}
     def do_GET(self):
         if self.path=='/review-reader':
             data=b'<!doctype html><title>Local article</title><article><h1>Local article</h1>'+b'<p>A local article for the Firefox reading view. Each paragraph has enough text to be read in the simplified view.</p>'*12+b'</article>'
+        elif self.path.startswith('/review-wait/'):
+            delay=self.reader_delays.get(self.path)
+            if delay:
+                requested,release=delay
+                requested.set();release.wait(45)
+            title='Different subject' if self.path.endswith('nonmatch') else 'Waitmarker article'
+            data=f'<!doctype html><title>{title}</title><article><h1>{title}</h1>'.encode()+b'<p>A local article for this reading test. Each paragraph has enough text to be read in the simplified view.</p>'*12+b'</article>'
         else:data=self.page
         self.send_response(200); self.send_header('Content-Type','text/html'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
     def log_message(self,*_): pass
@@ -251,6 +259,7 @@ def gates(w,port):
             return dict(id=key+'-rule',name=title,members=[key],kind='block',enabled=True,
                         schedule=[dict(days=list(range(7)),start='09:00',end=end)])
         c['rules']=[block('hard','Reading hours','10:10'),block('soft','Monochrome','11:00')]
+        c['rules'][0]['schedule'].append(dict(days=list(range(7)),start='10:12',end='10:14'))
     w.commit(layered)
     url=f'http://127.0.0.1:{port}/review-forecast'
     layered_tab=w.tab(url)
@@ -264,6 +273,104 @@ def gates(w,port):
     until(lambda:w.b.get_url()==url and 'grayscale' in w.b.execute_script('return getComputedStyle(document.documentElement).filter'),
           'clearing the hard block did not restore the filtered article')
     print('PASS gate separates a hard block from a longer filter; Firefox returns to the filtered article at the earlier boundary.',flush=True)
+    # An SPA can retain its filter after changing to an address where the
+    # manifest will not inject that receiver on the next full navigation.
+    w.b.execute_script("history.pushState(null,'','/review-forecast/lb-custom')")
+    w.edit();w.reach(CLOCK.replace(minute=12));w.b.switch_to_window(layered_tab)
+    until(lambda:'Reading hours' in w.text('#bindings'),'second hard block did not gate the SPA route')
+    assert 'cannot return before' in w.text('#reason')
+    w.edit();w.reach(CLOCK.replace(minute=14));w.b.switch_to_window(layered_tab)
+    until(lambda:'filter unavailable' in w.text('#bindings'),'fresh excluded document did not fall back to the filter gate')
+    print('PASS filtering an SPA route does not promise early access after Firefox reloads an excluded URL.',flush=True)
+
+    # A session-restored gate can point at a filesystem URL. Exercise the
+    # actual gate UI without trying to access the user’s filesystem.
+    target='file:///leechblock-test/article.html'
+    w.tab(w.root+'website/gate.html#'+quote(json.dumps(dict(url=target,media=[])),safe=''))
+    until(lambda:w.text('#title')=='You can reopen this file','file gate did not offer manual return')
+    assert w.text('#target')==target and 'address bar' in w.text('#hint')
+    print('PASS Firefox file gate shows the original address and manual return instead of retrying.',flush=True)
+
+
+def shared_wait(w,port,new):
+    base=f'http://127.0.0.1:{port}/review-wait/'
+    reader=lambda path:'about:reader?url='+quote(base+path,safe='')
+    # Start the background with an already-rendered Reader document. Firefox
+    # reports the article title before any extension title-change listener.
+    cold=w.tab(reader('cold'))
+    def content_title():
+        with w.b.using_context('chrome'):
+            return w.b.execute_script('return gBrowser.selectedBrowser.contentTitle')
+    until(lambda:content_title()=='Waitmarker article','cold Reader article did not load')
+    w.tab('about:blank');w.install(new);w.settings()
+    gate_prefix=w.root+'website/gate.html#'
+    def tabs():
+        w.edit();return w.api('return await api.tabs.query({});')
+    def observe(id):
+        return next((tab for tab in tabs() if tab['id']==id),None)
+    def create(path,discarded=False):
+        w.edit()
+        return w.api('return (await api.tabs.create(JSON.parse(args[0]))).id;',
+                     json.dumps(dict(url=base+path,active=False,discarded=discarded)))
+    match=create('discard-match',True)
+    nonmatch=create('discard-nonmatch',True)
+    excluded=create('lb-custom')
+    until(lambda:(t:=observe(excluded)) and t['status']=='complete','excluded document did not complete')
+    assert observe(match)['discarded'] and observe(nonmatch)['discarded']
+    def rules(c):
+        c['sites']=[dict(id='wait',name='Shared wait',patterns=['127.0.0.1/review-wait/'],exceptions=[],basis='open',keywords=['waitmarker'],keywordScope='title')]
+        c['rules']=[dict(id='wait-rule',name='Shared entry',kind='entry',enabled=True,members=['wait'],schedule=ALL,seconds=60,autoStart=True,autoContinue=True,requireFocus=False)]
+    w.commit(rules);w.b.switch_to_window(cold)
+    until(lambda:w.b.get_url().startswith(gate_prefix),'cold Reader title did not match')
+    original=w.tab(base+'ordinary')
+    def countdown():
+        w.b.switch_to_window(original)
+        return w.text('#clock') if w.css('#clock').is_displayed() else None
+    def paused():
+        w.b.switch_to_window(original)
+        return 'paused' in w.text('#reason')
+    until(lambda:w.b.get_url().startswith(gate_prefix),'ordinary article did not enter the shared gate')
+    until(lambda:countdown()=='1:00' and not paused(),'discarded or excluded candidates stopped the shared wait')
+    current=CLOCK+timedelta(seconds=10)
+    w.edit();w.reach(current)
+    until(lambda:countdown()=='0:50','shared countdown did not advance ten seconds')
+    for id,matches in [(match,True),(nonmatch,False)]:
+        w.edit();w.api('await api.tabs.update(args[0],{active:true});return true;',id)
+        def activated():
+            tab=observe(id)
+            return tab and not tab['discarded'] and (tab['url'].startswith(gate_prefix) if matches else tab['url']==base+'discard-nonmatch' and tab['status']=='complete')
+        until(activated,'activated discarded article did not resolve its match')
+        until(lambda:countdown()=='0:50' and not paused(),'activated article still holds the shared wait')
+    assert observe(excluded)['url']==base+'lb-custom'
+    print('PASS a cold real Reader title matches, excluded and discarded candidates do not hold the wait, and activated candidates resolve independently.',flush=True)
+
+    for matches in (True,False):
+        path='reader-match' if matches else 'reader-nonmatch'
+        requested,release=Event(),Event()
+        Media.reader_delays['/review-wait/'+path]=(requested,release)
+        try:
+            handle=w.tab(reader(path))
+            assert requested.wait(10),'Reader did not request the delayed article'
+            # Reader's privileged shell completes even while its article
+            # fetch (and thus document.title) is pending.
+            until(lambda:any(t['url']==reader(path) and t['status']=='complete' for t in tabs()),'Reader shell did not complete before article delivery')
+            until(paused,'completed Reader shell released the shared wait')
+            current+=timedelta(seconds=120)
+            w.edit();w.reach(current)
+            assert paused() and countdown()=='0:50'
+        finally:
+            release.set();Media.reader_delays.pop('/review-wait/'+path,None)
+        if matches:
+            w.b.switch_to_window(handle)
+            until(lambda:w.b.get_url().startswith(gate_prefix),'late matching Reader article escaped the gate')
+            until(lambda:w.text('#target')==reader(path),'Reader gate lost the selected article')
+        else:
+            until(lambda:any(t['url']==reader(path) and t['title']=='Different subject' for t in tabs()),'late nonmatching Reader title did not arrive')
+        until(lambda:countdown()=='0:50' and not paused(),'Reader title did not settle the shared wait')
+    w.edit();w.reach(current+timedelta(seconds=50));w.b.switch_to_window(original)
+    until(lambda:w.b.get_url()==base+'ordinary','shared countdown did not finish')
+    assert observe(excluded)['url']==base+'lb-custom'
+    print('PASS Reader shell completion did not release a pending title; only the matching article was gated, and the shared wait completed.',flush=True)
 
 
 def upgrade(w,old,new):
@@ -307,17 +414,18 @@ def upgrade(w,old,new):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','gates','both','all'],default='all');args=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','gates','shared-wait','both','all'],default='all');args=p.parse_args()
     with tempfile.TemporaryDirectory() as temp,ThreadingHTTPServer(('127.0.0.1',0),Media) as server,ExitStack() as cleanup:
         Thread(target=server.serve_forever,daemon=True).start();cleanup.callback(server.shutdown);new=Path(temp)/'website.xpi';old=Path(temp)/'classic.xpi';package(new)
         if args.case in ('all','both','upgrade'):package(old,args.baseline)
-        for case in {'both':['fresh','upgrade'],'all':['fresh','upgrade','gates']}.get(args.case,[args.case]):
+        for case in {'both':['fresh','upgrade'],'all':['fresh','upgrade','gates','shared-wait']}.get(args.case,[args.case]):
             prefs={'media.autoplay.default':5,'media.autoplay.blocking_policy':1} if case=='fresh' else {}
             browser=Marionette(bin=args.firefox,port=0,headless=True,app_args=['--remote-allow-system-access'],prefs=prefs,gecko_log='-')
             try:
                 print('Firefox',browser.start_session()['browserVersion'],case,flush=True);browser.set_window_rect(width=1280,height=960);w=Walk(browser,args.screenshots)
                 if case=='fresh':w.install(new);fresh(w,server.server_port)
                 elif case=='gates':w.install(new);w.settings();gates(w,server.server_port)
+                elif case=='shared-wait':shared_wait(w,server.server_port,new)
                 else:upgrade(w,old,new)
             finally:
                 browser.cleanup()

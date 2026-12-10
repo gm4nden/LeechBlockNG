@@ -63,16 +63,35 @@ function optionDefinition(key) {
   return null;
 }
 
+// Manual Classic exports contain the form options, with multiline text
+// escaped. The automatic/live writer also saves simplified and compiled
+// matching state. Neither writer stamps a format, and Sync merges keys:
+// when the payload is partial or still has raw-state markers, preserve
+// literal text rather than guessing how it was written.
+function manualClassicSync(items, keys) {
+  const count = Number(items.numSets);
+  if (!Number.isInteger(count) || count < 1 || count > MAX_SETS || own(items,'simplified') ||
+    keys.some(key => timeKey(key) || DERIVED.some(prefix => key.startsWith(prefix)))) return false;
+  // Older releases stored the timer controls in General instead of per set.
+  const fields = Object.keys(PER_SET_OPTIONS).filter(key => !key.startsWith('timer'));
+  for (let set = 1; set <= count; set++) if (!fields.every(key => own(items,key+set))) return false;
+  return Object.entries(GENERAL_OPTIONS).every(([key,definition]) => !definition.id || own(items,key));
+}
+
 // Classic Firefox Sync stored each option separately. Old saves merged keys,
 // so a reduced set count can leave stale numbered slots in the same storage.
 export function classicSyncBackup(items) {
   if (!own(items,'numSets') || !own(items,'sites1')) return null;
   const keys=Object.keys(items).filter(key=>optionDefinition(key)).sort();
   const options={};
+  const escaped = manualClassicSync(items,keys);
   for (const key of keys) {
     const index=/\d+$/.exec(key);
     if (timeKey(key) || index && (+index[0]>Number(items.numSets) || DERIVED.includes(key.slice(0,index.index)))) continue;
-    options[key]=items[key];
+    const value = items[key];
+    // The only escaped multiline form controls are the message and CSS.
+    // Passwords and other single-line controls may contain a literal \n.
+    options[key] = escaped && typeof value === 'string' && /^(customStyle|customMsg\d+)$/.test(key) ? value.replace(/\\n/g,'\n') : value;
   }
   return {text:JSON.stringify(options)};
 }
@@ -406,7 +425,31 @@ function siteIdentity(previous) {
   };
 }
 
-function assignSites(candidates, config, identifySite, reasons) {
+// Retain a previously saved split into exact, disjoint whole websites. A
+// changed rule can reuse that split even if the smallest remaining Classic
+// scope is now a group. Never seed an overlapping or partially matching
+// website, or trust an edited site's custom matcher to justify a conversion.
+function partitionHints(candidates, partition) {
+  const scopes = candidates.map(({site}) => ({site,key:exceptionKey(site),patterns:targetList(site.patterns.join(' '))}));
+  return partition.flatMap(site => {
+    if (!site?.legacyMatch || !Array.isArray(site.patterns) || !site.patterns.every(pattern => typeof pattern === 'string') ||
+      !Array.isArray(site.exceptions) || !site.exceptions.every(pattern => typeof pattern === 'string') ||
+      site.regexBlock || site.regexAllow || site.referrers?.length || site.keywords?.length || site.remoteURL) return [];
+    const key = exceptionKey(site), patterns = targetList(site.patterns.join(' '));
+    if (!patterns.length) return [];
+    let used = false;
+    for (const scope of scopes) {
+      const whole = key === scope.key && patterns.every(pattern => scope.patterns.includes(pattern));
+      const remaining = whole ? scope.patterns.filter(pattern => !patterns.includes(pattern)) : scope.patterns;
+      if (remaining.some(a => patterns.some(b => patternOverlap(a,b,site.matchSubdomains || scope.site.matchSubdomains)))) return [];
+      used ||= whole;
+    }
+    return used ? [{key,patterns}] : [];
+  });
+}
+
+function assignSites(candidates, config, identifySite, reasons, partition) {
+  const hints = partitionHints(candidates,partition);
   const identities = new Map();
   const makeSite = (candidate, patterns) => {
     const site = {...candidate.site,patterns};
@@ -438,6 +481,11 @@ function assignSites(candidates, config, identifySite, reasons) {
     if (ambiguous) {
       reasons[rule.legacySet] = 'Overlapping or partially matching website groups are ambiguous; original URL scope and accounting are retained.';
       continue;
+    }
+    for (const hint of hints) {
+      if (hint.key !== key || !hint.patterns.every(pattern => remaining.has(pattern))) continue;
+      matched.push(makeSite(candidate,site.patterns.filter(token => hint.patterns.includes(targetList(token)[0]))));
+      for (const pattern of hint.patterns) remaining.delete(pattern);
     }
     if (remaining.size) matched.push(makeSite(candidate,site.patterns.filter(token => remaining.has(targetList(token)[0]))));
     if (site.warningSeconds > 0) for (const item of matched) item.warningSeconds = site.warningSeconds;
@@ -562,12 +610,12 @@ function usageSeed(rule, data, options, now) {
     const rolled = data ? [...data] : Array(9).fill(0);
     updateRolloverTime(rolled,rule.amount,Number(options[`limitPeriod${rule.legacySet}`]),expected);
     seed.spent = data?.[2] === expected ? data[3] / 60 : 0;
-    if (rule.rollover) {
-      seed.carry = rolled[5] / 60;
-      seed.trackedCarry = rolled[6] / 60;
-      seed.rolloverEnd = rolled[7] * 1000;
-      seed.balance = Math.max(0,rule.amount + seed.carry - seed.spent);
-    }
+    // Classic tracks credit even with rollover disabled; the switch only
+    // decides whether that credit can be spent.
+    seed.carry = rolled[5] / 60;
+    seed.trackedCarry = rolled[6] / 60;
+    seed.rolloverEnd = rolled[7] * 1000;
+    seed.balance = Math.max(0,rule.amount + (rule.rollover?seed.carry:0) - seed.spent);
   }
   return seed;
 }
@@ -577,7 +625,7 @@ export function migrateLegacy(input, {source='profile',now=Date.now(),previous}=
   return projectLegacy(input,{source,now,previous});
 }
 
-function projectLegacy(input, {source,now,previous}, savedNativeSets) {
+function projectLegacy(input, {source,now,previous}, savedNativeSets, partition) {
   if (source === 'options' || source === 'import') source = 'options-only';
   if (!['profile','options-only','classic-sync','normalized'].includes(source) || !Number.isFinite(now)) error('Invalid migration source or time.');
   const notices = [];
@@ -606,7 +654,7 @@ function projectLegacy(input, {source,now,previous}, savedNativeSets) {
     else candidates.push(candidate);
   }
   const identifySite = siteIdentity(previous);
-  assignSites(candidates,config,identifySite,reasons);
+  assignSites(candidates,config,identifySite,reasons,partition ?? (source === 'profile' ? old?.sites : undefined) ?? []);
   const converted = config.rules.map(rule => rule.legacySet);
   const legacySets = meaningful.filter(set => !converted.includes(set));
   const members = associateLegacySets(options,config,legacySets,{create:true,identifySite});
@@ -779,9 +827,11 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false,cla
     // Format v1 was also written by a build that converted navigation-only
     // and warned scheduled entry delays. Check the saved native owners
     // together, without letting a Classic-owned overlapping set (or a
-    // deleted native rule) compete for their website scopes.
+    // deleted native rule) compete for their website scopes. Deleting a
+    // singleton may have removed the reason those groups were originally
+    // split; use the saved partition rather than recombining the scopes.
     const retained = [...active].some(set => !eligible.has(set))
-      ? new Set(projectLegacy(config.legacy.options,{source:'normalized',previous,now},active).config.legacy.converted)
+      ? new Set(projectLegacy(config.legacy.options,{source:'normalized',previous,now},active,config.sites).config.legacy.converted)
       : eligible;
     const count = Number(original.config.legacy.options.numSets || 0);
     if (converted.size !== config.legacy.converted.length || [...converted].some(set =>

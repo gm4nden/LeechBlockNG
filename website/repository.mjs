@@ -115,21 +115,28 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     if(!correct || credential()?.key!==cred.key) fail('The settings challenge did not match.');
     sessions.set(actor,cred.key);challenges.delete(actor);return status(actor,true);
   }
+  function ageClassic(carried,time) {
+    const budget=new Budget(carried.rule,time,undefined,carried.budget);
+    budget.refreshClock(time);
+    return {...carried,budget:budget.checkpoint(time)};
+  }
   function ageRetired(old,cp) {
-    return createEngine(old.config,{start:cp.civilHighWater ?? cp.time,startElapsed:cp.elapsedTime ?? cp.time,checkpoint:old.checkpoint}).checkpoint();
+    const checkpoint=createEngine(old.config,{start:cp.civilHighWater ?? cp.time,startElapsed:cp.elapsedTime ?? cp.time,checkpoint:old.checkpoint}).checkpoint();
+    // Native retirement uses the native calendar watermark. Classic's
+    // separately sampled ledger follows its own (possibly corrected) clock.
+    return {...old,checkpoint,...(old.classicBudget?{classicBudget:ageClassic(old.classicBudget,cp.time)}:{})};
   }
   function classicCheckpoint(rule,cp) {
     const old=classicBudget(rule,cp.time);if(!old) return null;
-    const elapsed=cp.elapsedTime ?? cp.time;
-    return {rule:old.rule,budget:new Budget(old.rule,elapsed,old.seed,undefined,{offset:cp.time-elapsed,highWater:cp.civilHighWater ?? cp.time}).checkpoint(elapsed)};
+    return {rule:old.rule,budget:new Budget(old.rule,cp.time,old.seed).checkpoint(cp.time)};
   }
   function classicRules(cfg) {
     return (cfg.legacy?.sets ?? []).map(n=>({id:'legacy-rule-'+cfg.legacy.options['timerId'+n].toLowerCase(),legacySet:n,members:[],kind:'block'}));
   }
-  function preferClassic(carried,previous) {
+  function preferClassic(carried,previous,time) {
     // Two debits can be compared only when they describe the same current
     // period. On an accounting change the actual Classic period is authoritative.
-    return !previous || !sameAccounting(carried.rule,previous) ||
+    return !previous || !sameAccounting(carried.rule,previous,time) ||
       previous.legacyStart!==carried.budget.legacyStart || previous.reset!==carried.budget.reset ||
       previous.spent<=carried.budget.spent;
   }
@@ -141,14 +148,20 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     // for the compatibility projection, without replacing an extant owner's row.
     for(const rule of [...draft.rules,...classicRules(draft).filter(r=>!ownedClassic.has(r.id) && !nativeIds.has(r.id))]) {
       const old=Object.hasOwn(record.retired,rule.id) && record.retired[rule.id]; if(!old) continue;
-      const aged=ageRetired(old,cp);
+      const aged=ageRetired(old,cp), archived=aged.checkpoint;
       if(restored===cp) restored=structuredClone(cp);
-      if(aged.budgets[rule.id]) restored.budgets[rule.id]=aged.budgets[rule.id];
-      if(aged.statistics?.[rule.id]) {
+      const sampled=aged.classicBudget;
+      // Once running natively, Classic's real period must also respect any
+      // later calendar boundary already reached by the destination ledger.
+      const budget=sampled
+        ? (rule.kind==='budget' && cp.civilHighWater>cp.time?ageClassic(sampled,cp.civilHighWater).budget:sampled.budget)
+        : archived.budgets[rule.id];
+      if(budget) restored.budgets[rule.id]=budget;
+      if(archived.statistics?.[rule.id]) {
         restored.statistics ??= {};
-        restored.statistics[rule.id]=aged.statistics[rule.id];
+        restored.statistics[rule.id]=archived.statistics[rule.id];
       }
-      for(const [id,s] of Object.entries(aged.sites)) if(nativeIds.has(rule.id) && s.repeats?.[rule.id]) {
+      for(const [id,s] of Object.entries(archived.sites)) if(nativeIds.has(rule.id) && s.repeats?.[rule.id]) {
         restored.sites[id] ??= {repeats:{}}; restored.sites[id].repeats[rule.id]=s.repeats[rule.id];
       }
     }
@@ -167,9 +180,9 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       }
       if(rule.kind!=='budget' || cp.budgets[rule.id]) continue;
       const carried=classicCheckpoint(rule,cp);if(!carried) continue;
-      if(!preferClassic(carried,restored.budgets[rule.id])) continue;
+      if(!preferClassic(carried,restored.budgets[rule.id],cp.time)) continue;
       if(restored===cp) restored=structuredClone(cp);
-      restored.budgets[rule.id]=carried.budget;
+      restored.budgets[rule.id]=cp.civilHighWater>cp.time?ageClassic(carried,cp.civilHighWater).budget:carried.budget;
     }
     return convertCheckpoint(restored,draft);
   }
@@ -182,14 +195,13 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       const source=old?.config.rules[0] ?? rule;
       const stat=classicStatistics(source), carried=classicCheckpoint(source,cp);
       if(!stat && !carried) continue;
-      const checkpoint=old?ageRetired(old,cp):{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:{},statistics:{},sites:{}};
-      let archivedConfig=old?.config ?? {sites:[],rules:[rule]};
-      if(stat) checkpoint.statistics[id]=stat;
-      if(carried && preferClassic(carried,checkpoint.budgets[id])) {
-        checkpoint.budgets[id]=carried.budget;
-        archivedConfig={...archivedConfig,rules:[carried.rule]};
-      }
-      retired[id]={config:archivedConfig,checkpoint};
+      const archived=old?ageRetired(old,cp):{config:{sites:[],rules:[rule]},checkpoint:{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:{},statistics:{},sites:{}}};
+      if(stat) archived.checkpoint.statistics[id]=stat;
+      // A native repeat and the subsequent Classic allowance share a timer
+      // identity but not accounting. Keep both without replacing the archived
+      // native rule that makes its repeat counters recoverable.
+      if(carried && preferClassic(carried,archived.classicBudget?.budget ?? archived.checkpoint.budgets[id],cp.time)) archived.classicBudget=carried;
+      retired[id]=archived;
     }
   }
   // The live queue owns this mutation, so a simultaneous settings commit

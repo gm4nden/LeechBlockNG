@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {migrateLegacy, parseImport, exportSettings, validateConfig} from '../website/migration.mjs';
 import {classicDraft} from '../website/service.mjs';
+import {createSyncTransfer} from '../website/sync.mjs';
 import {createEngine} from '../prototype/simulation.mjs';
 import {matchesPage} from '../prototype/matching.mjs';
 import {sampleConfig} from '../prototype/sample.mjs';
@@ -125,6 +126,47 @@ test('Classic text and JSON decode newlines without corrupting literal percent e
     assert.equal(result.config.legacy.options.blockURL1,blockURL);
     assert.equal(result.config.legacy.options.customMsg1,customMsg);
   }
+});
+
+test('manual Classic Sync exports restore multiline messages and CSS without decoding raw Sync escapes',async()=>{
+  const password='literal\\ncredential', override='override\\ncredential', sitePassword='site\\ncredential';
+  const message='First line.\nSecond line.', style='p {\n  color: red;\n}';
+  const raw=optionsFor(1,[{sites:'media.example',times:'0000-2400',timerId:timerId(1),customMsg:message,passwordSetSpec:sitePassword}],
+    {oa:'1',password,ora:'9',orp:override,customStyle:style});
+  // Reproduce the released compileExportOptions(true) shape: every form
+  // field is present, with no cached regexps or internal state fields.
+  const options=migration(raw).config.legacy.options;
+  const {PER_SET_OPTIONS,GENERAL_OPTIONS}=globalThis.LeechBlockLegacy;
+  const form=Object.fromEntries([
+    ...Object.keys(PER_SET_OPTIONS).map(key=>[key+1,options[key+1]]),
+    ...Object.entries(GENERAL_OPTIONS).filter(([,definition])=>definition.id).map(([key])=>[key,options[key]]),
+    ['sync',false],['autoExportSync',true],
+  ]);
+  const check=async(items,expectedMessage,expectedStyle)=>{
+    const storage={async get(){return structuredClone(items);}};
+    await createSyncTransfer(storage).read(1,(text,source)=>{
+      assert.equal(source,'classic');
+      const {config,seeds,legacySets}=parseImport(text,{now:NOW,classicSync:true});
+      assert.deepEqual(seeds,{});
+      assert.deepEqual(legacySets,[1]);
+      for(const archive of [config.legacy.options,parseImport(exportSettings(config,{includePasswords:true}),{now:NOW}).config.legacy.options]) {
+        assert.equal(archive.customMsg1,expectedMessage);
+        assert.equal(archive.customStyle,expectedStyle);
+        assert.equal(archive.password,password);
+        assert.equal(archive.orp,override);
+        assert.equal(archive.passwordSetSpec1,sitePassword);
+      }
+    });
+  };
+  await check(asLegacyExport(form),message,style);
+  // An auto backup saves raw controls with compiler output and a live Sync
+  // store can also carry counters. Literal CSS escapes must survive both.
+  const literalMessage='First\\nSecond', literalStyle='p::after { content: "\\n"; }';
+  const automatic={...form,simplified:true,customMsg1:literalMessage,customStyle:literalStyle};
+  compileClassic(automatic,1);
+  await check(automatic,literalMessage,literalStyle);
+  await check({...automatic,sync:true,timedata1:[0,0,0,0,0,0,0,0,0]},literalMessage,literalStyle);
+  await check({...raw,customMsg1:literalMessage,customStyle:literalStyle},literalMessage,literalStyle);
 });
 
 test('old files lacking timer UUIDs preserve identities across reorder and rename', () => {

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {connectWebsite} from '../website/service.mjs';
 import {withCurrentAccess} from '../prototype/workspace.mjs';
+import {makePasswordVerifier} from '../prototype/demo-credentials.mjs';
 
 const root='moz-extension://draft-test/';
 const initialTime=new Date(2026,11,7,10,5).getTime();
@@ -11,12 +12,14 @@ const backup=(name='Alpha')=>({numSets:'1',oa:'0',setName1:name+' allowance',sit
 const budget=config=>config.rules.find(rule=>rule.kind==='budget');
 function signal(){const handlers=new Set();return {addListener:fn=>handlers.add(fn),removeListener:fn=>handlers.delete(fn),emit:(...args)=>[...handlers].map(fn=>fn(...args))};}
 function storage(){const data={};return {async get(keys){return structuredClone(keys==null?data:Object.fromEntries(keys.filter(key=>Object.hasOwn(data,key)).map(key=>[key,data[key]])));},async set(patch){Object.assign(data,structuredClone(patch));}};}
-async function setup(t,local=storage()) {
+async function setup(t,local=storage(),{initial=backup(),managedSets=new Set()}={}) {
   let now=initialTime;
   t.mock.method(Date,'now',()=>now);
   const browser={runtime:{id:'draft-test',getURL:path=>root+path,onMessage:signal()},
     tabs:{onCreated:signal(),onActivated:signal(),onUpdated:signal(),onRemoved:signal(),async query(){return [];}},storage:{local,sync:storage()}};
-  const service=await connectWebsite(browser,{initial:async()=>backup(),managedSets:new Set()});
+  const service=await connectWebsite(browser,{initial:async()=>initial,managedSets,policy:config=>({
+    lockedSets:managedSets,lockedRuleIds:config.rules.filter(rule=>managedSets.has(rule.legacySet)).map(rule=>rule.id)
+  })});
   t.after(()=>service.live.stop());
   const send=async(actor,op,fields={})=>structuredClone(await service.request(structuredClone({op,...fields}),{id:browser.runtime.id,url:root+'website/settings.html',frameId:0,tab:{id:actor}}));
   const read=async actor=>(await send(actor,'load')).workspace;
@@ -24,7 +27,8 @@ async function setup(t,local=storage()) {
   const inspect=(actor,name)=>send(actor,'inspect-import',{text:JSON.stringify(backup(name))});
   const accept=(actor,plan)=>send(actor,'accept-import',{candidate:plan.candidate});
   const review=(actor,importId,base,draft)=>send(actor,'review-retained-import',{importId,base,draft});
-  return {send,read,commit,inspect,accept,review,browser,advance:minutes=>{now=initialTime+minutes*60_000;}};
+  const leave=actor=>browser.tabs.onUpdated.emit(actor,{url:'about:blank'},{id:actor,url:'about:blank',windowId:1,active:true});
+  return {send,read,commit,inspect,accept,review,leave,browser,advance:minutes=>{now=initialTime+minutes*60_000;}};
 }
 
 test('an edited import can be explicitly re-reviewed after a concurrent save without replacing its edits or admitting a new archive',async t=>{
@@ -105,7 +109,7 @@ test('after leaving settings a recovered draft is inspected from scratch and nee
   initial.config.protection=protection; await f.commit(1,0,initial.config);
   const plan=await f.inspect(1,'Beta'), approval=await f.accept(1,plan);
   budget(plan.config).amount=39;
-  f.browser.tabs.onUpdated.emit(1,{url:'about:blank'},{id:1,url:'about:blank',windowId:1,active:true});
+  f.leave(1);
   assert.equal((await f.send(1,'status')).importApproval,undefined);
   await assert.rejects(f.review(1,approval.importId,0,plan.config),/changed in another editor/i);
   const corrupt=structuredClone(plan.config);corrupt.rules[0].id='not-its-timer';
@@ -121,6 +125,57 @@ test('after leaving settings a recovered draft is inspected from scratch and nee
   const result=await f.commit(1,1,fresh.config,renewed.importId);
   assert.equal(budget(result.workspace.config).amount,39);
   assert.equal(result.workspace.config.legacy.options.sites1,'beta.example');
+});
+
+test('a recovered import keeps deliberate website password removal, unlike a redacted external file',async t=>{
+  const f=await setup(t), original=await f.read(1);
+  const verifier=await makePasswordVerifier('example website password');
+  Object.assign(original.config.sites[0],{blockAction:'password',blockPassword:verifier});
+  await f.commit(1,0,original.config);
+  const text=await f.send(1,'export');
+  assert.equal(JSON.parse(text).config.sites[0].blockPassword,undefined);
+  const staged=await f.send(1,'inspect-import',{text});
+  assert.equal(staged.config.sites[0].blockPassword,verifier,'external redaction preserves the saved credential');
+  const {importId}=await f.accept(1,staged);
+  staged.config.sites[0].blockAction='block';
+  delete staged.config.sites[0].blockPassword;
+  f.leave(1);
+  const fresh=await f.review(1,importId,1,staged.config);
+  assert.equal(fresh.config.sites[0].blockAction,'block');
+  assert.equal(Object.hasOwn(fresh.config.sites[0],'blockPassword'),false);
+  await assert.rejects(f.commit(1,1,fresh.config,importId),/review the retained import/i);
+  const renewed=await f.accept(1,fresh);
+  const saved=await f.commit(1,1,fresh.config,renewed.importId);
+  assert.equal(saved.workspace.config.sites[0].blockAction,'block');
+  assert.equal(Object.hasOwn(saved.workspace.config.sites[0],'blockPassword'),false);
+});
+
+for(const reopen of [false,true]) test(`an unmanaged restriction can be deleted from a staged import ${reopen?'after reopening':'before reopening'} with an unrelated managed set`,async t=>{
+  const initial={...backup(),numSets:'2',setName2:'Managed allowance',sites2:'managed.example',limitMins2:'45',limitPeriod2:'7200',activeBlock2:true};
+  const f=await setup(t,storage(),{initial,managedSets:new Set([2])});
+  const original=await f.read(1);
+  const staged=await f.send(1,'inspect-import',{text:await f.send(1,'export',{includePasswords:true})});
+  const {importId}=await f.accept(1,staged);
+  staged.config.rules=staged.config.rules.filter(rule=>rule.legacySet!==1);
+  let approval={importId}, draft=staged.config;
+  if(reopen) {
+    f.leave(1);
+    const forged=structuredClone(draft);
+    forged.legacy.order.push('not-an-archived-timer');
+    await assert.rejects(f.review(1,importId,0,forged),/order identity/i);
+    forged.legacy.order=draft.legacy.order;
+    forged.legacy.options.setName2='Changed managed set';
+    const unauthorized=await f.review(1,importId,0,forged);
+    await assert.rejects(f.accept(1,unauthorized),/classic set protects/i);
+    const fresh=await f.review(1,importId,0,draft);
+    assert.deepEqual(fresh.config.legacy.order,original.config.legacy.order);
+    await assert.rejects(f.commit(1,0,fresh.config,importId),/review the retained import/i);
+    approval=await f.accept(1,fresh);
+    draft=fresh.config;
+  }
+  const saved=await f.commit(1,0,draft,approval.importId);
+  assert.deepEqual(saved.workspace.config.rules,original.config.rules.filter(rule=>rule.legacySet!==1));
+  assert.deepEqual(saved.workspace.config.legacy,original.config.legacy);
 });
 
 test('a background restart restores saved settings but does not restore import approval from a tab draft',async t=>{

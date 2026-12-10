@@ -285,7 +285,9 @@ async function reviewImport(op,fields,title,retained=false) {
 		if(preview.syncSource) box.append(el('p',preview.syncSource==='classic'?'Source: Classic Sync backup.':'Source: website settings backup.'));
 		if(notices.length) box.append(list(notices));
 		box.append(diff.length ? list(diff.map(d=>d.text)) : el('p','No changes from the saved settings.'));
-		if(!await dialog(title,box,retained?'Keep edited draft':'Use as draft')) return;
+		const decision=dialog(title,box,retained?'Keep edited draft':'Use as draft');
+		if(preview.syncSource && box.closest('dialog[open]')) await request('sync-presented',{candidate});
+		if(!await decision) return;
 		if(!unchanged() || locked('general')) throw Error('Settings or editing permissions changed. Review the import again.');
 		const reason=lockReason(importDiff(diff)); if(reason) throw Error(reason);
 		await withStableDraft(async()=>{

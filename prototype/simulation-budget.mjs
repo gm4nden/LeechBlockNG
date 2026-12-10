@@ -19,10 +19,15 @@ export function accountingIdentity(rule) {
   };
 }
 
-export function sameAccounting(rule, checkpoint) {
+export function sameAccounting(rule, checkpoint, wall) {
   const identity = accountingIdentity(rule);
-  return (identity.classicClockShift ?? 0) === (checkpoint.classicClockShift ?? 0) &&
-    Object.keys(identity).every(key => identity[key] === (key === 'legacyPeriod' ? Boolean(checkpoint[key]) : checkpoint[key]));
+  if ((identity.classicClockShift ?? 0) === (checkpoint.classicClockShift ?? 0) &&
+      Object.keys(identity).every(key => identity[key] === (key === 'legacyPeriod' ? Boolean(checkpoint[key]) : checkpoint[key]))) return true;
+  // A Classic clock shift can name exactly the same real period. Rollover
+  // enablement also changes availability, not the underlying Classic ledger.
+  return wall != null && identity.legacyPeriod && checkpoint.legacyPeriod && checkpoint.method === 'fixed' &&
+    identity.period === checkpoint.period && checkpoint.legacyStart === legacyFixedStart(rule, wall) &&
+    checkpoint.reset === nextFixedReset(rule, wall);
 }
 
 export class Budget {
@@ -35,7 +40,8 @@ export class Budget {
     const wall = this.calendarTime(start);
     this.seedNote = null;
     this.spent = seed?.spent !== undefined ? toMs(seed.spent) : Math.max(0, this.capacity - toMs(seed?.balance ?? rule.amount));
-    this.carry = rule.rollover ? (seed?.carry !== undefined ? toMs(seed.carry) : Math.max(0, toMs(seed?.balance) - this.capacity)) : 0;
+    this.carry = rule.rollover || rule.method === 'fixed' && rule.legacyPeriod
+      ? (seed?.carry !== undefined ? toMs(seed.carry) : Math.max(0, toMs(seed?.balance) - this.capacity)) : 0;
     if (this.method === 'fixed') {
       this.reset = nextFixedReset(rule, wall);
       if (rule.legacyPeriod) {
@@ -72,7 +78,7 @@ export class Budget {
       if (!checkpoint) this.replenish(start);
     }
     if (checkpoint) {
-      if (!sameAccounting(rule, checkpoint)) throw new RangeError(`Accounting conversion required for ${rule.name ?? rule.id}.`);
+      if (!sameAccounting(rule, checkpoint, wall)) throw new RangeError(`Accounting conversion required for ${rule.name ?? rule.id}.`);
       this.spent = checkpoint.spent;
       this.carry = checkpoint.capacity === this.capacity ? checkpoint.carry : Math.min(this.capacity, checkpoint.carry);
       this.seedNote = checkpoint.seedNote ?? null;
@@ -125,7 +131,7 @@ export class Budget {
     // Mirror the classic rollover fields: DST can change the current period
     // identity before the previously tracked rollover timestamp has arrived.
     if (this.legacyRolloverEnd <= start) {
-      if (this.rule.rollover) this.carry = this.legacyRolloverEnd === start ? this.legacyTrackedCarry : this.capacity;
+      this.carry = this.legacyRolloverEnd === start ? this.legacyTrackedCarry : this.capacity;
       this.legacyTrackedCarry = this.capacity;
       this.legacyRolloverEnd = start + this.period;
     }
@@ -247,7 +253,7 @@ export class Budget {
   rawBalance(time) {
     if (this.method === 'rolling') return this.capacity - this.rollingSpent(time);
     if (this.method === 'scheduled' || this.method === 'regen') return this.stock;
-    return this.capacity + this.carry - this.spent;
+    return this.capacity + (this.rule.rollover ? this.carry : 0) - this.spent;
   }
 
   balance(time) { return Math.max(0, this.rawBalance(time)); }
@@ -275,7 +281,7 @@ export class Budget {
   }
 
   resetRollover() {
-    if (this.method === 'fixed' && this.rule.rollover) this.carry = 0;
+    if (this.method === 'fixed' && (this.rule.rollover || this.rule.legacyPeriod)) this.carry = 0;
   }
 
   usable(time) {

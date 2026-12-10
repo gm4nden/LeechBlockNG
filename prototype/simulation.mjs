@@ -499,6 +499,10 @@ export function convertCheckpoint(checkpoint, config) {
     if (rule.kind !== 'budget') continue;
     const saved = converted.budgets[rule.id];
     if (!saved || sameAccounting(rule, saved)) continue;
+    if (sameAccounting(rule, saved, clock.highWater)) {
+      converted.budgets[rule.id] = new Budget(rule, elapsed, undefined, saved, clock).checkpoint(elapsed);
+      continue;
+    }
     const replacement = Budget.convert(rule, elapsed, saved, clock);
     converted.budgets[rule.id] = replacement;
     const expiry = rule.method === 'rolling' ? wallTime(clock, replacement.heldUntil)
@@ -548,6 +552,14 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       host: visit.host, navigation: visit.navigation, observedAddress: visit.observedAddress,
       done: new Set([...visit.done].filter(id => unchanged.has(id))),
       navigationRules: new Set([...visit.navigationRules].filter(id => activeNavigation.has(id) && !visit.done.has(id))),
+      navigationTarget: visit.navigationTarget,
+      navigationCandidates: new Map([...visit.navigationCandidates].flatMap(([ruleId, members]) => {
+        if (!activeNavigation.has(ruleId) || visit.done.has(ruleId)) return [];
+        const rule = legacyRules.find(rule => rule.id === ruleId);
+        const pending = members.filter(id => rule.members.includes(id) && sites.has(id) &&
+          sameSelector(liveSites.get(id), sites.get(id)));
+        return pending.length ? [[ruleId,pending]] : [];
+      })),
     });
   }
   // Classic Statistics tracks lifetime use independently of the allowance
@@ -621,7 +633,10 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       const wasActive = rule.active;
       rule.active = Boolean(rule.enabled && scheduleAt(rule.countSchedule, now, clock));
       if (wasActive && rule.legacyEntry && !rule.legacyActiveBlock && !rule.active)
-        for (const visit of legacyVisits.values()) visit.navigationRules.delete(rule.id);
+        for (const visit of legacyVisits.values()) {
+          visit.navigationRules.delete(rule.id);
+          visit.navigationCandidates.delete(rule.id);
+        }
     }
     for (const site of sites.values()) {
       for (const [field, label] of [['lockdownUntil', 'lockdown'], ['overrideUntil', 'override']]) {
@@ -740,7 +755,10 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
         for (const rule of legacyRules) if (!rule.legacyActiveBlock && rule.active) {
           const boundary = nextScheduleAt(rule.compiledSchedule, now, clock);
           if (boundary != null && boundary <= target)
-            for (const visit of legacyVisits.values()) visit.navigationRules.delete(rule.id);
+            for (const visit of legacyVisits.values()) {
+              visit.navigationRules.delete(rule.id);
+              visit.navigationCandidates.delete(rule.id);
+            }
         }
         for (const rule of budgetRules) rule.budget.advanceIdle(now, target, rule.budget.earning(sites));
         now = target;
@@ -862,10 +880,11 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
   function createTab(tabId, openerTabId) {
     if (!legacyRules.length) return;
     const opener = legacyVisits.get(openerTabId);
-    legacyVisits.set(tabId, {host:opener?.host ?? '',done:new Set(opener?.done),navigation:0,navigationRules:new Set(),observedAddress:false});
+    legacyVisits.set(tabId, {host:opener?.host ?? '',done:new Set(opener?.done),navigation:0,
+      navigationRules:new Set(),navigationCandidates:new Map(),observedAddress:false});
   }
 
-  function observeVisit(id, url, {navigation, navigate=false, gated=false} = {}) {
+  function observeVisit(id, url, {navigation, navigate=false, gated=false, navigationObligations, matchingSites, pendingSites=[]} = {}) {
     if (url?.startsWith('view-source:')) url = url.slice(12);
     const prior = legacyVisits.get(id);
     // Match Classic's quick exits, including its own blocking pages and
@@ -877,20 +896,65 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     const host = exempt ? prior?.host ?? '' : legacyEntryHost(url);
     let visit = prior;
     if (!visit || host !== visit.host) {
-      visit = {host,done:new Set(),navigation:prior?.navigation ?? 0,navigationRules:new Set(),observedAddress:prior?.observedAddress ?? false};
+      visit = {host,done:new Set(),navigation:prior?.navigation ?? 0,navigationRules:new Set(),
+        navigationCandidates:new Map(),observedAddress:prior?.observedAddress ?? false};
       legacyVisits.set(id,visit);
     }
-    // Firefox may expose an empty or exempt placeholder before restoring a
-    // gate. Its first real address is evidence of the pending navigation
-    // even though the gate itself does not increment documentGeneration.
-    const navigated = navigate || navigation != null && navigation !== visit.navigation || !visit.observedAddress && gated;
+    // The first real address after Firefox's restore placeholder may be a
+    // gate, but only a real navigation (or an older, untyped restored gate)
+    // can establish a new obligation. The session proof identifies what
+    // the newer gate actually owed; a hard block alone does not imply one.
+    const restored = !visit.observedAddress && gated;
+    const navigated = navigate || navigation != null && navigation !== visit.navigation;
     if (!exempt) visit.observedAddress = true;
     if (navigation != null) visit.navigation = navigation;
-    if (navigated && (!exempt || !url)) {
-      visit.navigationRules.clear();
-      for (const rule of legacyRules)
-        if (!rule.legacyActiveBlock && rule.active) visit.navigationRules.add(rule.id);
+    if (!matchingSites && (navigated || restored || visit.navigationCandidates.size)) {
+      matchingSites = [];
+      for (const site of sites.values()) if (site.tabs.get(id)?.matched) matchingSites.push(site.id);
     }
+    if ((navigated || restored) && (!exempt || !url)) {
+      visit.navigationRules.clear();
+      visit.navigationCandidates.clear();
+      visit.navigationTarget = url;
+      for (const rule of legacyRules) {
+        if (rule.legacyActiveBlock || !rule.active || visit.done.has(rule.id)) continue;
+        if (!navigated && Array.isArray(navigationObligations) &&
+            !navigationObligations.some(entry => Array.isArray(entry) && entry[0] === rule.id &&
+              (entry[1] === null || Number.isFinite(entry[1]) && entry[1] > wallTime(clock, now)))) continue;
+        if (rule.members.some(id => matchingSites.includes(id))) visit.navigationRules.add(rule.id);
+        else {
+          const candidates = rule.members.filter(id => pendingSites.includes(id));
+          if (candidates.length) visit.navigationCandidates.set(rule.id,candidates);
+        }
+      }
+    } else if (url !== visit.navigationTarget) visit.navigationCandidates.clear();
+    else for (const [ruleId, members] of visit.navigationCandidates) {
+      // Keyword/referrer data may settle after the commit. Only selectors
+      // that were still unresolved on that navigation can arm a wait later.
+      if (members.some(id => matchingSites.includes(id))) visit.navigationRules.add(ruleId);
+      else {
+        const pending = members.filter(id => pendingSites.includes(id));
+        if (pending.length) {
+          visit.navigationCandidates.set(ruleId,pending);
+          continue;
+        }
+      }
+      visit.navigationCandidates.delete(ruleId);
+    }
+  }
+
+  function navigationObligations(tabId) {
+    const visit = legacyVisits.get(tabId);
+    if (!visit) return undefined;
+    let owed;
+    for (const rule of legacyRules) {
+      if (rule.legacyActiveBlock || !rule.enabled ||
+          !rule.members.some(id => sites.get(id)?.tabs.get(tabId)?.matched)) continue;
+      owed ??= [];
+      if (!rule.active || !visit.navigationRules.has(rule.id) || visit.done.has(rule.id)) continue;
+      owed.push([rule.id,wallTime(clock,nextScheduleAt(rule.countSchedule,now,clock))]);
+    }
+    return owed;
   }
 
   // Preview's implicit "main" tabs represent independent website visits,
@@ -924,9 +988,9 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
   function observeBrowserVisits(browserTabs) {
     if (!legacyRules.length) return;
     const live = new Set();
-    for (const {id,url,navigation,gated} of browserTabs) {
-      live.add(id);
-      observeVisit(id,url,{navigation,gated});
+    for (const tab of browserTabs) {
+      live.add(tab.id);
+      observeVisit(tab.id,tab.url,tab);
     }
     for (const id of legacyVisits.keys()) if (!live.has(id)) legacyVisits.delete(id);
   }
@@ -934,6 +998,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
   function mutateTab(site, action, browserObserved = false) {
     const tabId = action.tab ?? 'main';
     let key = tabId;
+    let navigate = false;
     if (!browserObserved && legacyRules.length && action.type !== 'close') {
       if (tabId === 'main') {
         const tab = site.tabs.get(tabId);
@@ -941,8 +1006,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       }
       if (action.type === 'open' && !legacyVisits.has(key)) createTab(key,action.openerTab === 'main' ? site.tabs.get('main')?.legacyVisitId : action.openerTab);
       const previous = site.tabs.get(tabId);
-      if (action.type === 'open' || previous) observeVisit(key,action.url,{navigate:action.type === 'open' ||
-        action.url !== undefined && action.url !== previous?.url});
+      navigate = action.type === 'open' || action.url !== undefined && action.url !== previous?.url;
     }
     if (action.type === 'open') {
       site.response = null;
@@ -955,6 +1019,10 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       const tab = site.tabs.get(tabId);
       if (tab) updateTab(site, tab, action);
     }
+    if (!browserObserved && legacyRules.length && action.type !== 'close') {
+      const tab = site.tabs.get(tabId);
+      if (tab) observeVisit(key,tab.url,{navigate,matchingSites:tab.matched ? [site.id] : []});
+    }
   }
 
   function applyAll(actions, browserTabs) {
@@ -962,15 +1030,15 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     // matched tab and opening a replacement in that same sample must not
     // manufacture a new visit or cancel a focused wait.
     if (actions.some(action => !tabAction(action) || !sites.has(action.site))) throw new RangeError('Batch requires known-site tab actions.');
-    if (browserTabs) observeBrowserVisits(browserTabs);
-    else pruneVisits();
+    if (!browserTabs) pruneVisits();
     const changed = new Set();
     for (const action of actions) {
       const site = sites.get(action.site);
       mutateTab(site, action, Boolean(browserTabs));
       changed.add(site);
     }
-    if (!browserTabs) pruneVisits();
+    if (browserTabs) observeBrowserVisits(browserTabs);
+    else pruneVisits();
     attachVisits();
     for (const site of changed) updateActivity(site);
     settleAll();
@@ -1121,6 +1189,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       if (continuingSites.has(id) && sameWait(old,wait)) {
         wait.stage = old.stage;
         wait.end = old.end;
+        wait.startRequested = old.startRequested;
       }
       if (site.legacyEntries.length) for (const [tabId,tab] of site.tabs) {
         const prior = previous?.tabs.get(tabId);
@@ -1136,7 +1205,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
   onEvent = record;
   return {
     get time() { return wallTime(clock, now); },
-    advanceTo, apply, applyAll, createTab, snapshot, nextAccessTime, waitMayDelayAccess,
+    advanceTo, apply, applyAll, createTab, snapshot, nextAccessTime, waitMayDelayAccess, navigationObligations,
     checkpoint: checkpointNow,
     allowanceCommand, restartStatistics,
     seeds: () => Object.fromEntries(budgetRules.map(rule => [rule.id, rule.budget.seed(now)])),

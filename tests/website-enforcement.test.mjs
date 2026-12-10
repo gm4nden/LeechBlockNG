@@ -892,7 +892,7 @@ for (const sameDocument of [true,false]) for (const tabsFirst of [true,false]) t
   }
 });
 
-test('Firefox Reader View supplied title works on cold start independently of unavailable body and referrer metadata',async t=>{
+for (const status of ['loading','complete']) for (const matches of [true,false]) test(`a cold ${status} Reader title establishes its ${matches?'match':'non-match'} independently of unavailable body and referrer metadata`,async t=>{
   const config=fixture();
   const [site]=config.sites;
   Object.assign(site,{keywords:['article'],keywordScope:'title',basis:'open'});
@@ -902,25 +902,62 @@ test('Firefox Reader View supplied title works on cold start independently of un
   Object.assign(config.rules[0],{amount:1,period:2});
   for (const id of ['body','referrer']) config.rules.push({id:id+'-block',kind:'block',name:'Unknown '+id,enabled:true,members:[id],schedule:config.rules[0].schedule});
   const reader='about:reader?url='+encodeURIComponent(yt);
-  const api=browserFixture([tab(1,reader,{status:'complete',title:'An article'})]);
-  // The fixture supplies no content-script receiver inside Reader View.
-  const {live,step}=await setup(t,config,api);
-  assert.equal(live.snapshot().youtube.matchedTabCount,1);
+  const api=browserFixture([tab(1,reader,{status,title:matches?'An article':'Different subject'})]);
+  // Reader initialization can set the genuine title before the shell completes.
+  // No distinct title event is required after that cold observation.
+  const {live,step,flush}=await setup(t,config,api);
+  if (status==='loading') {
+    assert.equal(live.snapshot().youtube.matchedTabCount,0);
+    api.change(1,{status:'complete'});
+    await flush();
+  }
+  assert.equal(live.snapshot().youtube.matchedTabCount,matches?1:0);
   assert.equal(live.snapshot().body.matchedTabCount,0);
   assert.equal(live.snapshot().referrer.matchedTabCount,0);
   await step(30);
-  assert.equal(live.snapshot().youtube.budgets[0].balance,.5);
+  assert.equal(live.snapshot().youtube.budgets[0].balance,matches ? .5 : 1);
   await step(30);
-  assert.equal(gate(api.tabsById.get(1).url).url,reader);
+  if (matches) assert.equal(gate(api.tabsById.get(1).url).url,reader);
+  else assert.equal(api.tabsById.get(1).url,reader);
 });
 
-for (const [status,label] of [['loading','New Tab'],['complete',yt],['complete',yt.replace(/^https?:\/\//,'')],['complete','']]) test(`a cold Reader ${status} label ${JSON.stringify(label)} cannot override a title exemption`,async t=>{
+for (const matches of [true,false]) test(`activating a discarded candidate rejoins the countdown until its ${matches?'match is gated':'non-match is confirmed'}`,async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{keywords:['article'],keywordScope:'text',basis:'open'});
+  config.rules=[{...config.rules.find(rule=>rule.kind==='entry'),seconds:60,autoStart:true,autoContinue:true,requireFocus:false}];
+  const api=browserFixture([tab(1,yt,{status:'complete',text:'An article'}),
+    tab(2,other,{status:'loading',discarded:true})]);
+  const {step}=await setup(t,config,api);
+  assert.equal((await api.gateAction(1,'status')).waitReady,true);
+  await step(10);
+  assert.equal((await api.gateAction(1,'status')).waitSeconds,50);
+  // Activation can precede a separate discarded/status onUpdated event.
+  // The next observation must already account for the restored live tab.
+  Object.assign(api.tabsById.get(2),{discarded:false});
+  api.activate(2);
+  assert.equal((await api.gateAction(1,'status')).waitReady,false);
+  await step(120);
+  assert.equal((await api.gateAction(1,'status')).waitSeconds,50);
+  api.change(2,{status:'complete',text:matches?'Another article':'Unrelated topic'});
+  assert.equal((await api.gateAction(1,'status')).waitReady,true);
+  assert.equal(api.tabsById.get(2).url.startsWith(gateURL+'#'),matches);
+  await step(50);
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.equal(api.tabsById.get(2).url,other);
+});
+
+for (const [status,label] of [['loading','New Tab'],['loading','Nouvel onglet'],['complete',yt],['complete',yt.replace(/^https?:\/\//,'')],['complete',yt.replace(/^https?:\/\/www\./,'')],['complete','']]) test(`a cold Reader ${status} label ${JSON.stringify(label)} cannot override a title exemption`,async t=>{
   const config=fixture();
   Object.assign(config.sites[0],{keywords:['article'],keywordMode:'allow',keywordScope:'title'});
   config.rules=[{id:'keyword-block',kind:'block',name:'Non-articles',enabled:true,members:['youtube'],schedule:config.rules[0].schedule}];
   const reader='about:reader?url='+encodeURIComponent(yt);
   const api=browserFixture([tab(1,reader,{status,title:label})]);
+  if (label==='Nouvel onglet') api.open(tab(2,'about:newtab',{status:'complete',title:label}));
   const {live,flush}=await setup(t,config,api);
+  assert.equal(api.tabsById.get(1).url,reader);
+  assert.equal(live.snapshot().youtube.matchedTabCount,0);
+  // An unchanged empty-tab label at shell completion is not article evidence.
+  api.change(1,{status:'complete'}); await flush();
   assert.equal(api.tabsById.get(1).url,reader);
   assert.equal(live.snapshot().youtube.matchedTabCount,0);
   api.change(1,{status:'complete',title:'An article'});
@@ -971,7 +1008,7 @@ for (const tabsFirst of [true,false]) for (const titleFirst of [true,false]) tes
   assert.equal((await api.gateAction(1,'status')).state,'blocked');
 });
 
-for (const identity of ['document ID','legacy Firefox','pending toggle','old Reader key']) test(`returned Reader referrer decisions survive restart using ${identity}`,async t=>{
+for (const identity of ['document ID','legacy Firefox','pending toggle','old Reader key','old fragment Reader key']) test(`returned Reader referrer decisions survive restart using ${identity}`,async t=>{
   const config=fixture();
   const [site]=config.sites;
   config.sites.push({...site,id:'except',name:'Referral exemption',basis:'open',referrers:['referrer.invalid'],referrerMode:'allow'});
@@ -997,12 +1034,16 @@ for (const identity of ['document ID','legacy Firefox','pending toggle','old Rea
   // Stop before any Reader observation if the asynchronous toggle was the
   // last effect. The saved handoff must not silently drop the restriction.
   if (identity!=='pending toggle') await first.flush();
+  if (identity==='old fragment Reader key') {
+    api.change(1,{url:reader+'#first-section'},false);
+    await first.flush();
+  }
   await first.live.stop();
-  assert.equal(api.tabsById.get(1).url,reader);
+  assert.equal(api.tabsById.get(1).url,reader+(identity==='old fragment Reader key'?'#first-section':''));
   const values=api.sessionValues.get(1);
   const proof=values.get(gateSessionKey);
   assert(proof.readerKey);
-  const verified=identity==='document ID'||identity==='old Reader key';
+  const verified=identity==='document ID'||identity==='old Reader key'||identity==='old fragment Reader key';
   assert.equal(Boolean(proof.readerDocumentId),verified);
   assert.equal(Boolean(proof.documentId),identity==='pending toggle');
   const storage=JSON.stringify([...values]);
@@ -1010,8 +1051,8 @@ for (const identity of ['document ID','legacy Firefox','pending toggle','old Rea
   // The outer Reader fragment changes independently of the encoded
   // article address and of the top-frame document identity. The frame may
   // even continue to report the original URL on restart.
-  if (identity==='old Reader key') {
-    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(reader));
+  if (identity==='old Reader key'||identity==='old fragment Reader key') {
+    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(api.tabsById.get(1).url));
     proof.readerKey=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
   }
   const section=reader+'#second-section';

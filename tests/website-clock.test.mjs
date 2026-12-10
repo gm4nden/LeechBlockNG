@@ -359,7 +359,7 @@ test('an unavailable filter that has fallen back to a navigation gate remains in
   assert.equal(knownFailure.nextTimeIsLowerBound,false);
   assert.deepEqual(knownSupport.bindings.map(binding=>binding.id),['hard']);
   assert.deepEqual(knownSupport.filterBindings.map(binding=>[binding.id,binding.nextTime]),[['cosmetic',time('11:00')]]);
-  assert.equal(knownSupport.nextTimeIsLowerBound,false);
+  assert.equal(knownSupport.nextTimeIsLowerBound,true,'the returned document must confirm filter support again');
   f.step(45*minute);await live.flush();
   assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
   assert.equal(f.tabs.get(2).url,sharedURL);
@@ -507,6 +507,35 @@ for (const lateMatches of [true,false]) test(`a body-dependent shared wait pause
   assert.equal(f.tabs.get(2).url,late);
 });
 
+for (const discarded of [true,false]) test(`a ${discarded?'discarded':'completed, unreadable'} candidate cannot hold a shared wait indefinitely`,async t=>{
+  const cfg=config([rule('wait','entry',{seconds:60,autoStart:true,autoContinue:true})]);
+  Object.assign(cfg.sites[0],{keywords:['matchphrase'],keywordScope:'text'});
+  const original='https://wait.example/one', unavailable=discarded?'https://wait.example/two':'https://wait.example/lb-custom';
+  const f=clockFixture(time('09:30'),[original,unavailable]);
+  Object.assign(f.tabs.get(2),{status:'loading',discarded});
+  f.browser.tabs.sendMessage=async(id,message)=>{
+    const raw=f.tabs.get(id);
+    if (message.type==='website-page-info') {
+      if (id===2) throw Error('Receiving end does not exist.');
+      return {url:raw.url,documentId:String(id),title:'Article',text:'matchphrase',referrer:''};
+    }
+  };
+  const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  if (!discarded) {
+    assert.equal((await f.gateAction(1,'status')).waitReady,false);
+    f.step(120_000);await live.flush();
+    assert.equal((await f.gateAction(1,'status')).waitSeconds,60);
+    f.tabs.get(2).status='complete';await live.flush();
+  }
+  assert.equal((await f.gateAction(1,'status')).waitReady,true);
+  f.step(59_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,1);
+  f.step(1000);await live.flush();
+  assert.equal(f.tabs.get(1).url,original);
+  assert.equal(f.tabs.get(2).url,unavailable);
+});
+
 for (const automatic of [false,true]) test(`a ${automatic?'automatic':'manual'} shared wait cannot start before a fresh article's body is resolved`,async t=>{
   const cfg=config([rule('wait','entry',{seconds:60,autoStart:automatic,autoContinue:true})]);
   Object.assign(cfg.sites[0],{keywords:['matchphrase'],keywordScope:'text'});
@@ -540,7 +569,7 @@ for (const automatic of [false,true]) test(`a ${automatic?'automatic':'manual'} 
   assert.equal(f.tabs.get(2).url,late);
 });
 
-test('a loading Reader title candidate pauses the shared wait until its title establishes the match',async t=>{
+for (const lateMatches of [true,false]) test(`a Reader shell finishing before its article title does not release a shared wait until ${lateMatches?'the article is gated':'its non-match arrives'}`,async t=>{
   const cfg=config([rule('wait','entry',{seconds:60,autoStart:true,autoContinue:true})]);
   Object.assign(cfg.sites[0],{keywords:['matchphrase'],keywordScope:'title'});
   const original='https://wait.example/one', reader='about:reader?url='+encodeURIComponent('https://wait.example/two');
@@ -552,15 +581,22 @@ test('a loading Reader title candidate pauses the shared wait until its title es
   const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
   await live.configure(cfg);await live.start();
   f.step(10_000);await live.flush();
-  f.tabs.set(2,{...template,id:2,url:reader,title:reader,active:false,status:'loading'});
+  f.tabs.set(2,{...template,id:2,url:reader,title:'New Tab',active:false,status:'loading'});
   await live.flush();
   f.step(60_000);await live.flush();
   assert.equal((await f.gateAction(1,'status')).waitSeconds,50);
   assert.equal(f.tabs.get(2).url,reader);
-  Object.assign(f.tabs.get(2),{title:'matchphrase in Reader',status:'complete'});
+  f.tabs.get(2).status='complete';
+  await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitReady,false);
+  f.step(120_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,50);
+  assert.equal(f.tabs.get(2).url,reader);
+  f.tabs.get(2).title=lateMatches?'matchphrase in Reader':'Other article';
   await live.flush();
   assert.equal((await f.gateAction(1,'status')).waitReady,true);
-  assert.equal(JSON.parse(decodeURIComponent(f.tabs.get(2).url.slice(gateURL.length+1))).url,reader);
+  if (lateMatches) assert.equal(JSON.parse(decodeURIComponent(f.tabs.get(2).url.slice(gateURL.length+1))).url,reader);
+  else assert.equal(f.tabs.get(2).url,reader);
   f.step(50_000);await live.flush();
   assert.equal(f.tabs.get(1).url,original);
 });
@@ -589,10 +625,15 @@ test('a different unreadable Reader article cannot freeze an already-running rep
   assert.equal(f.tabs.get(2).url,reader);
 });
 
-test('a migrated host pattern filters scriptable file shares and falls back to a restorable gate when necessary',async t=>{
+test('a migrated host filters accessible files and offers manual return from a fallback file gate',async t=>{
   const {config:cfg}=migrateLegacy({numSets:'1',sites1:'share.example',times1:'0900-1000',days1:Array(7).fill(true),activeBlock1:true},{now:time('09:30')});
   Object.assign(cfg.sites[0],{blockAction:'filter',filter:'grayscale'});
   const url='file://share.example/archive/article.html', f=clockFixture(time('09:30'),[url,url]), attempts=[];
+  const update=f.browser.tabs.update,attemptedFileReturns=[];
+  f.browser.tabs.update=async(id,change)=>{
+    if(change.url?.startsWith('file:')) {attemptedFileReturns.push(change.url);throw Error('URL not allowed');}
+    return update(id,change);
+  };
   f.browser.tabs.sendMessage=async(id,message)=>{
     if (message.type==='website-filter'&&message.filter) {
       attempts.push(id);
@@ -616,7 +657,10 @@ test('a migrated host pattern filters scriptable file shares and falls back to a
   assert.equal((await f.gateAction(2,'status')).target,url);
   f.step(30*minute);await live.flush();
   assert.equal(f.tabs.get(1).url,url);
-  assert.equal(f.tabs.get(2).url,url);
+  assert.equal(f.tabs.get(2).url,gate);
+  assert.equal((await f.gateAction(2,'status')).state,'file-open');
+  assert.equal((await f.gateAction(2,'status')).target,url);
+  assert.deepEqual(attemptedFileReturns,[]);
 });
 
 test('file-target gate support does not decode unsafe or unsupported privileged destinations',async t=>{
