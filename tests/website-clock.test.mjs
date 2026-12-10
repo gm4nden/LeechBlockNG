@@ -322,7 +322,7 @@ test('an overlapping future cosmetic filter does not delay document return after
   await live.configure(cfg);await live.start();
   const info=await f.gateAction(1,'status');
   assert.equal(info.nextTime,time('10:00'));
-  assert.equal(info.nextTimeIsLowerBound,false);
+  assert.equal(info.nextTimeIsLowerBound,true,'the future filter may require a fallback gate until its capability is tested');
   f.step(30*minute);await live.flush();
   assert.equal(f.tabs.get(1).url,sharedURL);
   assert.equal(live.snapshot().cosmetic.state,'blocked');
@@ -353,6 +353,13 @@ test('an unavailable filter that has fallen back to a navigation gate remains in
   f.step(10*minute);await live.flush();
   assert.equal((await f.gateAction(1,'status')).nextTime,time('11:00'));
   assert.equal((await f.gateAction(2,'status')).nextTime,time('10:00'));
+  const knownFailure=await f.gateAction(1,'status'), knownSupport=await f.gateAction(2,'status');
+  assert.deepEqual(knownFailure.bindings.map(binding=>[binding.id,binding.filterFallback]),[['hard',undefined],['cosmetic','blur']]);
+  assert.deepEqual(knownFailure.filterBindings,[]);
+  assert.equal(knownFailure.nextTimeIsLowerBound,false);
+  assert.deepEqual(knownSupport.bindings.map(binding=>binding.id),['hard']);
+  assert.deepEqual(knownSupport.filterBindings.map(binding=>[binding.id,binding.nextTime]),[['cosmetic',time('11:00')]]);
+  assert.equal(knownSupport.nextTimeIsLowerBound,false);
   f.step(45*minute);await live.flush();
   assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
   assert.equal(f.tabs.get(2).url,sharedURL);
@@ -463,4 +470,208 @@ for (const returning of [true,false]) test(`discard action skips a ${returning?'
   assert.deepEqual(live.checkpoint().budgets.rolling.discarded,[]);
   assert.equal((await f.gateAction(1,'status')).state,'blocked');
   assert.equal(await live.allowance(1,'discard-time'),false,'no positive allowance remains to discard');
+});
+
+for (const lateMatches of [true,false]) test(`a body-dependent shared wait pauses for a fresh unresolved article until ${lateMatches?'it is gated':'its non-match is established'}`,async t=>{
+  const cfg=config([rule('wait','entry',{seconds:60,autoStart:true,autoContinue:true})]);
+  Object.assign(cfg.sites[0],{keywords:['matchphrase'],keywordScope:'text'});
+  const original='https://wait.example/one', late='https://wait.example/two';
+  const f=clockFixture(time('09:30'),[original]), template={...f.tabs.get(1)};
+  f.browser.tabs.sendMessage=async(id,message)=>{
+    const raw=f.tabs.get(id);
+    if (message.type==='website-page-info' && raw.status==='complete') return {url:raw.url,documentId:String(id),title:'Article',text:id===2&&!lateMatches?'Unrelated topic':'matchphrase',referrer:''};
+  };
+  const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
+  f.step(10_000);await live.flush();
+  f.tabs.set(3,{...template,id:3,url:'https://unrelated.example/',active:false,status:'loading'});
+  await live.flush();
+  f.step(10_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,40,'an unrelated loading tab does not pause the timer');
+  f.tabs.set(2,{...template,id:2,url:late,active:false,status:'loading'});
+  await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitReady,false);
+  f.step(120_000);await live.flush();
+  const paused=await f.gateAction(1,'status');
+  assert.equal(paused.state,'waiting');
+  assert.equal(paused.waitSeconds,40);
+  assert.equal(f.tabs.get(2).url,late);
+  f.tabs.get(2).status='complete';await live.flush();
+  assert.equal(f.tabs.get(2).url.startsWith(gateURL+'#'),lateMatches);
+  assert.equal((await f.gateAction(1,'status')).waitReady,true);
+  f.step(39_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,1);
+  f.step(1000);await live.flush();
+  assert.equal(f.tabs.get(1).url,original);
+  assert.equal(f.tabs.get(2).url,late);
+});
+
+for (const automatic of [false,true]) test(`a ${automatic?'automatic':'manual'} shared wait cannot start before a fresh article's body is resolved`,async t=>{
+  const cfg=config([rule('wait','entry',{seconds:60,autoStart:automatic,autoContinue:true})]);
+  Object.assign(cfg.sites[0],{keywords:['matchphrase'],keywordScope:'text'});
+  const original='https://wait.example/one', late='https://wait.example/two';
+  const f=clockFixture(time('09:30'),[original,late]);
+  f.tabs.get(2).status='loading';
+  f.browser.tabs.sendMessage=async(id,message)=>{
+    const raw=f.tabs.get(id);
+    if (message.type==='website-page-info'&&raw.status==='complete') return {url:raw.url,documentId:String(id),title:'Article',text:'matchphrase',referrer:''};
+  };
+  const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const initial=await f.gateAction(1,'status');
+  assert.equal(initial.state,'click');
+  assert.equal(initial.waitReady,false);
+  assert.equal(initial.autoStart,automatic);
+  if (!automatic) {
+    const requested=await f.gateAction(1,'start');
+    assert.equal(requested.state,'click');
+    assert.equal(requested.startRequested,true,'a Start action concurrent with a loading observation is retained');
+  }
+  f.step(120_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,60);
+  f.tabs.get(2).status='complete';await live.flush();
+  assert.ok(f.tabs.get(2).url.startsWith(gateURL+'#'));
+  assert.equal((await f.gateAction(1,'status')).state,'waiting');
+  f.step(59_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,1);
+  f.step(1000);await live.flush();
+  assert.equal(f.tabs.get(1).url,original);
+  assert.equal(f.tabs.get(2).url,late);
+});
+
+test('a loading Reader title candidate pauses the shared wait until its title establishes the match',async t=>{
+  const cfg=config([rule('wait','entry',{seconds:60,autoStart:true,autoContinue:true})]);
+  Object.assign(cfg.sites[0],{keywords:['matchphrase'],keywordScope:'title'});
+  const original='https://wait.example/one', reader='about:reader?url='+encodeURIComponent('https://wait.example/two');
+  const f=clockFixture(time('09:30'),[original]), template={...f.tabs.get(1)};
+  f.browser.tabs.sendMessage=async(id,message)=>{
+    const raw=f.tabs.get(id);
+    if (message.type==='website-page-info'&&raw.status==='complete') return {url:raw.url,documentId:String(id),title:'matchphrase',referrer:''};
+  };
+  const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  f.step(10_000);await live.flush();
+  f.tabs.set(2,{...template,id:2,url:reader,title:reader,active:false,status:'loading'});
+  await live.flush();
+  f.step(60_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,50);
+  assert.equal(f.tabs.get(2).url,reader);
+  Object.assign(f.tabs.get(2),{title:'matchphrase in Reader',status:'complete'});
+  await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitReady,true);
+  assert.equal(JSON.parse(decodeURIComponent(f.tabs.get(2).url.slice(gateURL.length+1))).url,reader);
+  f.step(50_000);await live.flush();
+  assert.equal(f.tabs.get(1).url,original);
+});
+
+test('a different unreadable Reader article cannot freeze an already-running repeat wait',async t=>{
+  const cfg=config([rule('wait','repeat',{interval:1,waitSeconds:60,autoStart:true,autoContinue:true})]);
+  Object.assign(cfg.sites[0],{keywords:['matchphrase'],keywordScope:'text'});
+  const original='https://wait.example/one', second='https://wait.example/two', reader='about:reader?url='+encodeURIComponent('https://wait.example/another');
+  const f=clockFixture(time('09:30'),[original,second]);
+  f.browser.tabs.sendMessage=async(id,message)=>{
+    const raw=f.tabs.get(id);
+    if (message.type==='website-page-info'&&raw.status==='complete'&&!raw.url.startsWith('about:reader?')) return {url:raw.url,documentId:String(id),title:'Article',text:'matchphrase',referrer:''};
+  };
+  const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  f.step(60_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).repeat,true);
+  f.step(10_000);await live.flush();
+  Object.assign(f.tabs.get(2),{url:reader,title:'Different Reader article',status:'complete'});
+  await live.flush();
+  const info=await f.gateAction(1,'status');
+  assert.equal(info.waitReady,true,'missing body evidence cannot arrive inside Reader View');
+  assert.equal(info.waitSeconds,50);
+  f.step(50_000);await live.flush();
+  assert.equal(f.tabs.get(1).url,original);
+  assert.equal(f.tabs.get(2).url,reader);
+});
+
+test('a migrated host pattern filters scriptable file shares and falls back to a restorable gate when necessary',async t=>{
+  const {config:cfg}=migrateLegacy({numSets:'1',sites1:'share.example',times1:'0900-1000',days1:Array(7).fill(true),activeBlock1:true},{now:time('09:30')});
+  Object.assign(cfg.sites[0],{blockAction:'filter',filter:'grayscale'});
+  const url='file://share.example/archive/article.html', f=clockFixture(time('09:30'),[url,url]), attempts=[];
+  f.browser.tabs.sendMessage=async(id,message)=>{
+    if (message.type==='website-filter'&&message.filter) {
+      attempts.push(id);
+      return id===1 ? {accepted:true} : undefined;
+    }
+  };
+  let live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  assert.deepEqual([...new Set(attempts)].sort(),[1,2]);
+  assert.equal(f.tabs.get(1).url,url);
+  const blocked=await f.gateAction(2,'status');
+  assert.equal(blocked.target,url);
+  assert.equal(blocked.state,'blocked');
+  assert.equal(blocked.nextTime,time('10:00'));
+  assert.equal(blocked.bindings[0].filterFallback,'grayscale');
+  const gate=f.tabs.get(2).url, checkpoint=live.checkpoint();
+  await live.stop();
+  live=createEnforcement(f.browser,f.options);
+  await live.configure(cfg,{checkpoint});await live.start();
+  assert.equal(f.tabs.get(2).url,gate);
+  assert.equal((await f.gateAction(2,'status')).target,url);
+  f.step(30*minute);await live.flush();
+  assert.equal(f.tabs.get(1).url,url);
+  assert.equal(f.tabs.get(2).url,url);
+});
+
+test('file-target gate support does not decode unsafe or unsupported privileged destinations',async t=>{
+  const targets=['javascript:void(0)','data:text/plain,example','about:config','moz-extension://unrelated/settings.html',
+    'about:reader?url='+encodeURIComponent('javascript:void(0)')];
+  const addresses=targets.map(url=>gateURL+'#'+encodeURIComponent(JSON.stringify({url,media:[]})));
+  const f=clockFixture(time('09:30'),addresses),live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(config([]));await live.start();
+  for (const [index,address] of addresses.entries()) {
+    assert.equal(await f.gateAction(index+1,'status'),undefined);
+    assert.equal(f.tabs.get(index+1).url,address,'the unrecognized gate must not navigate to its target');
+  }
+});
+
+test('an untested active cosmetic filter is a separate reason and can make the hard-block reopening time a lower bound',async t=>{
+  const cfg=overlapConfig([
+    rule('hard','block',{schedule:[band('09:00','10:00')]}),
+    rule('cosmetic','block',{schedule:[band('09:00','11:00')]}),
+  ]);
+  Object.assign(cfg.sites[1],{blockAction:'filter',filter:'grayscale'});
+  const f=clockFixture(time('09:30'),[sharedURL]),live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const initial=await f.gateAction(1,'status');
+  assert.deepEqual(initial.bindings.map(binding=>[binding.id,binding.nextTime]),[['hard',time('10:00')]]);
+  assert.deepEqual(initial.filterBindings.map(binding=>[binding.filter,binding.nextTime]),[['grayscale',time('11:00')]]);
+  assert.equal(initial.nextTime,time('10:00'));
+  assert.equal(initial.filterCapabilityUnknown,true);
+  assert.equal(initial.filterMayDelayAccess,true);
+  assert.equal(initial.nextTimeIsLowerBound,true);
+  f.step(30*minute);await live.flush();
+  // The restored document's complete observation proves that its receiver is unavailable.
+  await live.flush();
+  const unavailable=await f.gateAction(1,'status');
+  assert.equal(unavailable.nextTime,time('11:00'));
+  assert.equal(unavailable.nextTimeIsLowerBound,false);
+  assert.deepEqual(unavailable.filterBindings,[]);
+  assert.deepEqual(unavailable.bindings.map(binding=>[binding.id,binding.filterFallback]),[['cosmetic','grayscale']]);
+  f.step(60*minute);await live.flush();
+  assert.equal(f.tabs.get(1).url,sharedURL);
+});
+
+test('an untested filter that clears before the hard block does not make the reopening time uncertain',async t=>{
+  const cfg=overlapConfig([
+    rule('hard','block',{schedule:[band('09:00','11:00')]}),
+    rule('cosmetic','block',{schedule:[band('09:00','10:00')]}),
+  ]);
+  Object.assign(cfg.sites[1],{blockAction:'filter',filter:'grayscale'});
+  const f=clockFixture(time('09:30'),[sharedURL]),live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const info=await f.gateAction(1,'status');
+  assert.equal(info.filterCapabilityUnknown,true);
+  assert.equal(info.filterMayDelayAccess,false);
+  assert.equal(info.nextTimeIsLowerBound,false);
+  assert.equal(info.nextTime,time('11:00'));
+  assert.deepEqual(info.filterBindings.map(binding=>binding.nextTime),[time('10:00')]);
+  f.step(90*minute);await live.flush();
+  assert.equal(f.tabs.get(1).url,sharedURL);
 });

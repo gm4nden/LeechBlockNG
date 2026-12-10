@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRepository,STATE,USAGE} from '../website/repository.mjs';
-import {migrateLegacy,validateConfig} from '../website/migration.mjs';
+import {migrateLegacy,validateConfig,parseImport,exportSettings} from '../website/migration.mjs';
 import {createEngine} from '../prototype/simulation.mjs';
 import {withCurrentAccess} from '../prototype/workspace.mjs';
 
@@ -164,6 +164,9 @@ test('managed Classic General policy determines reachability without changing th
   const lifted=await fixture({saved:oldProfile(archivedClosed),now:at(10,5),legacyPolicy,effectiveLegacyOptions,checkDraft,project});
   assert.equal(lifted.repo.status(7,true).protectionRecovery,undefined);
   const candidate=lifted.draft(); candidate.protection.windows[0].end='10:10';
+  const file=exportSettings(candidate);
+  assert.throws(()=>parseImport(file),/Classic.*General/);
+  assert.deepEqual(parseImport(file,{effectiveLegacyOptions}).config.protection,candidate.protection);
   await lifted.commit(candidate);
   assert.equal(lifted.repo.config().legacy.options.prevGenOpts2,true,'only effective policy informs reachability; the stored value remains intact');
 });

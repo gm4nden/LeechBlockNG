@@ -74,7 +74,7 @@ export function classicSyncBackup(items) {
     if (timeKey(key) || index && (+index[0]>Number(items.numSets) || DERIVED.includes(key.slice(0,index.index)))) continue;
     options[key]=items[key];
   }
-  return {keys,text:JSON.stringify(options)};
+  return {text:JSON.stringify(options)};
 }
 
 function optionValue(value, key, definition, source) {
@@ -577,9 +577,9 @@ export function migrateLegacy(input, {source='profile',now=Date.now(),previous}=
   return projectLegacy(input,{source,now,previous});
 }
 
-function projectLegacy(input, {source,now,previous}, previousProjection = false) {
+function projectLegacy(input, {source,now,previous}, savedNativeSets) {
   if (source === 'options' || source === 'import') source = 'options-only';
-  if (!['profile','options-only','normalized'].includes(source) || !Number.isFinite(now)) error('Invalid migration source or time.');
+  if (!['profile','options-only','classic-sync','normalized'].includes(source) || !Number.isFinite(now)) error('Invalid migration source or time.');
   const notices = [];
   const options = normalizeLegacy(input,source,previous,notices);
   const config = initialConfig();
@@ -597,11 +597,12 @@ function projectLegacy(input, {source,now,previous}, previousProjection = false)
   for (let set = 1; set <= count; set++) {
     const data = getTimedata(input,set,now,options,source);
     const oldPolicy = grandfathered.get(`legacy-rule-${options[`timerId${set}`].toLowerCase()}`);
-    const previousDelay = previousProjection || oldPolicy !== undefined && oldPolicy === earlierDelayPolicy(options,set);
+    const previousDelay = savedNativeSets?.has(set) || oldPolicy !== undefined && oldPolicy === earlierDelayPolicy(options,set);
     const candidate = projection(options,set,data,now,previousDelay);
     if (candidate.empty) continue;
     meaningful.push(set);
     if (candidate.reason) reasons[set] = candidate.reason;
+    else if (savedNativeSets && !savedNativeSets.has(set)) reasons[set] = 'This set remains in the original engine.';
     else candidates.push(candidate);
   }
   const identifySite = siteIdentity(previous);
@@ -691,7 +692,7 @@ function validateArchive(legacy, rules) {
 }
 
 /** Validate a complete settings candidate without reading or writing storage. */
-export function validateConfig(config, {allowUnreachable=false}={}) {
+export function validateConfig(config, {allowUnreachable=false,effectiveLegacyOptions=cfg=>cfg.legacy?.options}={}) {
   if (!validKeys(config,'sites rules protection legacy general') || !Array.isArray(config.sites) || !Array.isArray(config.rules) || !record(config.protection) ||
     config.sites.some(site => !record(site)) || config.rules.some(rule => !record(rule))) error('Invalid website settings structure.');
   const protection = config.protection;
@@ -733,12 +734,12 @@ export function validateConfig(config, {allowUnreachable=false}={}) {
   if (problems.length) error(problems.join('\n'));
   if (config.legacy !== undefined) {
     validateArchive(config.legacy,config.rules);
-    if (!allowUnreachable) {
-      const errors = protectionErrors(protection,{legacyOptions:config.legacy.options});
-      if (errors.length) error(errors.join('\n'));
-    }
   }
   else if (config.rules.some(rule => own(rule,'legacySet'))) error('Migrated rules require legacy identity metadata.');
+  if (!allowUnreachable && protection.enabled && protection.surfaces.includes('protection')) {
+    const errors=protectionErrors(protection,{legacyOptions:effectiveLegacyOptions(config)});
+    if(errors.length) error(errors.join('\n'));
+  }
   return config;
 }
 
@@ -753,7 +754,7 @@ function restoreAccess(config, previous) {
 }
 
 /** Versioned configuration imports are candidates, not commits or usage snapshots. */
-export function parseImport(text, {previous,now=Date.now(),classicOnly=false}={}) {
+export function parseImport(text, {previous,now=Date.now(),classicOnly=false,classicSync=false,effectiveLegacyOptions}={}) {
   if (typeof text !== 'string' || !text.trim()) error('Choose a nonempty settings file.');
   const trimmed = text.trim().replace(/^\uFEFF/,'');
   let payload;
@@ -761,7 +762,7 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false}={}
     try { payload = JSON.parse(trimmed); } catch { error('Settings JSON is corrupt.'); }
     if (!record(payload)) error('Settings JSON must contain an object.');
   } else return migrateLegacy(readTextOptions(text.replace(/^\uFEFF/,'')),{source:'options-only',previous,now});
-  if (!own(payload,'format') && !own(payload,'version')) return migrateLegacy(payload,{source:'options-only',previous,now});
+  if (!own(payload,'format') && !own(payload,'version')) return migrateLegacy(payload,{source:classicSync?'classic-sync':'options-only',previous,now});
   if (classicOnly) error('Open website settings to import a website settings file.');
   if (payload.format !== FORMAT || payload.version !== VERSION) error('Unsupported website settings format or version.');
   const config = clone(payload.config);
@@ -774,19 +775,20 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false}={}
     const original = migrateLegacy(config.legacy.options,{source:'normalized',previous,now});
     const eligible = new Set(original.config.legacy.converted);
     const converted = new Set(config.legacy.converted);
-    // Format v1 was also written by a build that converted navigation-only
-    // entry delays and scheduled entry delays with advance warnings. Validate
-    // those identities against its actual projection, not just the new one.
-    const earlier = [...converted].some(set => !eligible.has(set))
-      ? new Set(projectLegacy(config.legacy.options,{source:'normalized',previous,now},true).config.legacy.converted)
-      : new Set();
     const active = new Set(config.rules.filter(rule => own(rule,'legacySet')).map(rule => rule.legacySet));
+    // Format v1 was also written by a build that converted navigation-only
+    // and warned scheduled entry delays. Check the saved native owners
+    // together, without letting a Classic-owned overlapping set (or a
+    // deleted native rule) compete for their website scopes.
+    const retained = [...active].some(set => !eligible.has(set))
+      ? new Set(projectLegacy(config.legacy.options,{source:'normalized',previous,now},active).config.legacy.converted)
+      : eligible;
     const count = Number(original.config.legacy.options.numSets || 0);
     if (converted.size !== config.legacy.converted.length || [...converted].some(set =>
       !Number.isInteger(set) || set < 1 || set > count ||
-      !eligible.has(set) && !earlier.has(set) &&
-      (active.has(set) || !Array.isArray(config.legacy.sets) || !record(config.legacy.reasons) || !record(config.legacy.members) ||
-        config.legacy.sets.includes(set) || own(config.legacy.reasons,set) || own(config.legacy.members,set)))) error('Invalid legacy conversion identity.');
+      (active.has(set) ? !retained.has(set) :
+        !eligible.has(set) && (!Array.isArray(config.legacy.sets) || !record(config.legacy.reasons) || !record(config.legacy.members) ||
+          config.legacy.sets.includes(set) || own(config.legacy.reasons,set) || own(config.legacy.members,set))))) error('Invalid legacy conversion identity.');
     const seen = new Set();
     for (const rule of config.rules) if (own(rule,'legacySet')) {
       const set = rule.legacySet;
@@ -794,7 +796,7 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false}={}
       if (!converted.has(set) || seen.has(set) || rule.id !== `legacy-rule-${timer?.toLowerCase()}` || rule.timer?.id.toLowerCase() !== timer?.toLowerCase()) error('Invalid migrated rule identity.');
       seen.add(set);
     }
-    for (const set of active) if (!eligible.has(set) && earlier.has(set))
+    for (const set of active) if (!eligible.has(set) && earlierDelayPolicy(original.config.legacy.options,set) !== null)
       notices.push(`Block set ${set}: Existing website restriction retained with its original delay behavior.`);
     legacySets = [...new Set([...original.legacySets,...eligible].filter(set => !converted.has(set)))].sort((a,b) => a-b);
     const reasons = Object.fromEntries(legacySets.map(set => [set,original.config.legacy.reasons[set] ?? 'This set remains in the original engine.']));
@@ -802,7 +804,7 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false}={}
     config.legacy = {options:original.config.legacy.options,sets:legacySets,converted:[...converted],order:config.rules.filter(rule => own(rule,'legacySet')).map(rule => rule.id),reasons,members};
     for (const set of legacySets) notices.push(`Block set ${set}: ${reasons[set]}`);
   } else if (config.rules.some(rule => own(rule,'legacySet'))) error('Migrated rules require legacy identity metadata.');
-  validateConfig(config);
+  validateConfig(config,{effectiveLegacyOptions});
   return {config,seeds:{},notices,legacySets};
 }
 

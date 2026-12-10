@@ -1,8 +1,8 @@
 """GM4-57 installed-extension acceptance. Never uses an existing Firefox profile.
 
 Requires marionette_driver, Firefox, restored jquery-ui assets and the pre-redesign
-commit. The disposable build adds only a test clock. Real Firefox emits all tab,
-media, navigation and focus events. No test endpoint ships with the extension.
+commit. The disposable build adds a test clock and optionally supplies an
+administrator policy. Real Firefox emits tab, media, navigation and focus events.
 """
 import argparse
 import base64
@@ -33,7 +33,7 @@ def millis(dt):
     return round(dt.timestamp() * 1000)
 
 
-def package(destination, revision=None):
+def package(destination, revision=None, *, managed=None):
     sources = {}
     if revision:
         data = subprocess.check_output(['git', 'archive', '--format=zip', revision], cwd=ROOT)
@@ -61,6 +61,8 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
     disposableElapsed+=Math.max(0,msg.time-disposableNow);disposableNow=msg.time;return Promise.resolve(disposableNow);
   }
 });''' % millis(CLOCK)).encode()
+    if managed is not None:
+        sources['disposable-clock.js'] += ('\nbrowser.storage.managed.get=async()=>(' + json.dumps(managed) + ');\n').encode()
     with zipfile.ZipFile(destination,'w',zipfile.ZIP_DEFLATED) as xpi:
         for name,data in sources.items(): xpi.writestr(name,data)
 
@@ -240,6 +242,28 @@ def gates(w,port):
     w.edit();w.commit(lambda c:c['rules'][0].update(enabled=False));w.b.switch_to_window(reader)
     until(lambda:w.b.get_url()==reader_url,'clearing the restriction did not restore Reader View')
     print('PASS Reader View applied the article rule and returned to the reader after the restriction cleared',flush=True)
+
+    w.edit()
+    def layered(c):
+        site=dict(patterns=['127.0.0.1/review-forecast'],exceptions=[],basis='open')
+        c['sites']=[dict(site,id='hard',name='Reading'),dict(site,id='soft',name='Appearance',blockAction='filter',filter='grayscale')]
+        def block(key, title, end):
+            return dict(id=key+'-rule',name=title,members=[key],kind='block',enabled=True,
+                        schedule=[dict(days=list(range(7)),start='09:00',end=end)])
+        c['rules']=[block('hard','Reading hours','10:10'),block('soft','Monochrome','11:00')]
+    w.commit(layered)
+    url=f'http://127.0.0.1:{port}/review-forecast'
+    layered_tab=w.tab(url)
+    until(lambda:'Monochrome' in w.text('#bindings'), 'gate omitted continuing filter')
+    rows=[row.text for row in w.b.find_elements(By.CSS_SELECTOR,'#bindings li')]
+    assert any('Reading hours' in row and 'clears' in row for row in rows)
+    assert any('Monochrome' in row and 'filter effect' in row and 'clears' not in row for row in rows)
+    if 'not yet confirmed' in w.text('#bindings'):
+        assert 'cannot return before' in w.text('#reason') and 'may delay' in w.text('#hint')
+    w.edit();w.reach(CLOCK.replace(minute=10));w.b.switch_to_window(layered_tab)
+    until(lambda:w.b.get_url()==url and 'grayscale' in w.b.execute_script('return getComputedStyle(document.documentElement).filter'),
+          'clearing the hard block did not restore the filtered article')
+    print('PASS gate separates a hard block from a longer filter; Firefox returns to the filtered article at the earlier boundary.',flush=True)
 
 
 def upgrade(w,old,new):

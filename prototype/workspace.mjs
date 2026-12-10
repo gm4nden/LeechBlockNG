@@ -35,7 +35,7 @@ function ranges(windows) {
 		return out;
 	}, []);
 }
-function classicReachable(openings, options) {
+export function classicClosedPeriods(options) {
 	const {getMinPeriods} = globalThis.LeechBlockLegacy;
 	const closed = [], shift = (Number(options.clockOffset || 0) % 10080) * 60;
 	function add(periods, days) {
@@ -52,7 +52,9 @@ function classicReachable(openings, options) {
 		// Conjunctive allowance locks depend on future usage, not the schedule alone.
 		if (!options[`disable${n}`] && options[`prevGenOpts${n}`] && !options[`conjMode${n}`]) add(options[`times${n}`],options[`days${n}`]);
 	}
-	closed.sort((a,b) => a[0] - b[0]);
+	return closed.sort((a,b) => a[0] - b[0]);
+}
+function classicReachable(openings, closed) {
 	return openings.some(([start,end]) => {
 		let cursor = Math.max(0,start);
 		end = Math.min(end,WEEK);
@@ -66,13 +68,13 @@ function classicReachable(openings, options) {
 		return cursor < end;
 	});
 }
-export function protectionErrors(p, {legacyOptions} = {}) {
+export function protectionErrors(p, {legacyOptions,closedPeriods} = {}) {
 	if (!['none','code','password'].includes(p.accessMode ?? 'none')) return ['Choose a settings access method.'];
 	if (p.accessMode === 'password' && !isPasswordVerifier(p.accessPassword)) return ['Set a sample settings password before saving.'];
 	try {
 		const openings = ranges(p.windows);
 		if (!openings.length && p.enabled) return ['Add a reachable editing window before enabling protection.'];
-		if (p.enabled && p.surfaces.includes('protection') && legacyOptions && !classicReachable(openings,legacyOptions))
+		if (p.enabled && p.surfaces.includes('protection') && (closedPeriods || legacyOptions) && !classicReachable(openings,closedPeriods ?? classicClosedPeriods(legacyOptions)))
 			return ['Add an editing window outside Classic access prevention and scheduled Classic General locks before protecting Protection itself.'];
 	} catch (e) { return [e.message]; }
 	if (p.enabled && !p.surfaces.length) return ['Choose at least one surface to protect, or disable protection.'];

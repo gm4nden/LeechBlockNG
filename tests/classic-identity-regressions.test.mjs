@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {migrateLegacy,parseImport,validateConfig,exportSettings} from '../website/migration.mjs';
 import {classicDraft} from '../website/service.mjs';
+import {createSyncTransfer} from '../website/sync.mjs';
 import {createEngine} from '../prototype/simulation.mjs';
+import {legacyFixedStart} from '../prototype/simulation-time.mjs';
 import {NOW,timerId,asLegacyText} from './fixtures/website-legacy.mjs';
 
 const days=()=>Array(7).fill(true);
@@ -239,5 +242,147 @@ test('pre-ID copies before and after Original preserve its installed spent count
       assert.equal(balance(next,orig.members[0],orig.id),1);
       assert.equal(balance(next,dup.members[0],dup.id),10);
     }
+  }
+});
+
+test('file and Sync restore the actual native and Classic ownership of overlapping older delays',async()=>{
+  // Start with a real preceding-build export containing the grandfathered
+  // navigation-only delay, its Website edits and a deleted converted delay.
+  const {file}=JSON.parse(readFileSync(new URL('./fixtures/website-c85ed78.json',import.meta.url),'utf8'));
+  const current=parseImport(JSON.stringify(file),{now:NOW}).config;
+  const original=byId(current,ruleId(1));
+  const raw={};
+  for(const [key,value] of Object.entries(current.legacy.options)) {
+    const match=/^(.+?)(\d+)$/.exec(key);
+    if(match) {
+      raw[match[1]+(Number(match[2])+1)]=value;
+      if(match[2]==='1') raw[key]=value;
+    } else raw[key]=value;
+  }
+  Object.assign(raw,{numSets:'5',timerId1:timerId(8),setName1:'Video navigation delay',sites1:'navigate.example/video'});
+  compile(raw,1);
+  const draft=save(current,raw);
+  assert.deepEqual(byId(draft,original.id),{...original,legacySet:2});
+  assert.deepEqual(draft.legacy.sets,[1]);
+  assert.deepEqual(draft.legacy.converted,[2,3,4,5]);
+  assert.equal(byId(draft,ruleId(8)),undefined);
+  assert.equal(byId(draft,ruleId(4)),undefined);
+
+  const backup=exportSettings(draft), items={};
+  const storage={async get(){return structuredClone(items);},async set(values){Object.assign(items,structuredClone(values));}};
+  await createSyncTransfer(storage).write(1,backup,()=>{});
+  const check=source=>{
+    for(const previous of [undefined,draft]) {
+      const {config,seeds}=parseImport(source,{previous,now:NOW});
+      assert.deepEqual(seeds,{});
+      assert.deepEqual(config.rules,draft.rules);
+      assert.deepEqual(config.sites,draft.sites);
+      assert.deepEqual(config.legacy.sets,[1]);
+      assert.deepEqual(config.legacy.converted,[2,3,4,5]);
+      assert.equal(config.legacy.options.timerId1,timerId(8));
+      assert.equal(config.legacy.options.sites1,'navigate.example/video');
+      assert.equal(config.legacy.options.activeBlock1,false);
+      assert.equal(config.legacy.options.timerId2,timerId(1));
+      const engine=createEngine(config,{start:NOW,requireGate:true}), [site]=original.members;
+      const url='https://navigate.example/article';
+      engine.applyAll([{type:'open',site,tab:1,url,focused:true,gated:true,waitGate:true}],[{id:1,url,navigation:0,gated:true}]);
+      assert.equal(engine.snapshot()[site].tabs[0].state,'waiting');
+      assert.equal(engine.snapshot()[site].tabs[0].waitSeconds,45);
+    }
+  };
+  check(backup);
+  await createSyncTransfer(storage).read(2,(text,source)=>{
+    assert.equal(source,'website');
+    check(text);
+  });
+
+  // Claiming both overlapping native scopes is not an authentic mixture.
+  const overlap=structuredClone(draft);
+  overlap.legacy.converted.push(1);
+  overlap.legacy.sets=[];
+  overlap.legacy.reasons={};
+  overlap.legacy.members={};
+  overlap.rules.push({...original,id:ruleId(8),legacySet:1,timer:{...original.timer,id:timerId(8)}});
+  assert.throws(()=>parseImport(exportSettings(overlap),{now:NOW}),/conversion identity/);
+  // A saved owner still needs a policy that could convert under the older writer.
+  const unsupported=structuredClone(draft);
+  unsupported.legacy.options.closeTab2=true;
+  assert.throws(()=>parseImport(exportSettings(unsupported),{now:NOW}),/conversion identity/);
+  const wrongTimer=structuredClone(draft);
+  byId(wrongTimer,original.id).timer.id=timerId(9);
+  assert.throws(()=>parseImport(exportSettings(wrongTimer),{now:NOW}),/migrated rule identity/);
+
+  // A tombstone for an overlapping converted slot also must not win a scope
+  // and displace an active native owner during import validation.
+  overlap.rules.pop();
+  const {config:deleted}=parseImport(exportSettings(overlap),{now:NOW});
+  assert.deepEqual(deleted.rules,draft.rules);
+  assert.deepEqual(deleted.legacy.sets,[]);
+  assert.ok(deleted.legacy.converted.includes(1));
+});
+
+test('disjoint Website and Classic membership removals preview a removed group, never resurrect either member',()=>{
+  const beta=budget(1,'beta.example'), gamma=budget(2,'gamma.example');
+  const shared=budget(3,'beta.example gamma.example',{setName:'Shared allowance',limitMins:'20'});
+  const {config:current}=migrateLegacy(optionsFor([beta,gamma,shared]),{now:NOW});
+  const betaId=byId(current,ruleId(1)).members[0],gammaId=byId(current,ruleId(2)).members[0];
+  const group=byId(current,ruleId(3));
+  assert.deepEqual(group.members,[betaId,gammaId]);
+  group.members=[gammaId]; // Remove Beta through Website settings.
+  const engine=createEngine(current,{start:NOW,seeds:{[group.id]:{spent:9}}});
+
+  // Remove Gamma from the archived Beta/Gamma list and reorder the slot.
+  const raw=optionsFor([{...shared,sites:'beta.example'},beta,gamma]);
+  const {draft,losses,notices}=classicDraft(current,current.legacy.options,raw,compile,NOW);
+  validateConfig(draft);
+  assert.equal(losses.length,1);
+  assert.match(losses[0],/membership conflict.*shared allowance.*saving will remove/i);
+  assert.ok(notices.includes(losses[0]),'the Classic save preview must require confirmation');
+  assert.deepEqual(group.members,[gammaId],'a cancelled preview leaves the installed membership alone');
+  assert.equal(balance(engine,gammaId,group.id),11);
+  assert.equal(byId(draft,group.id),undefined);
+  assert.deepEqual(draft.legacy.converted,[1,2,3]);
+  assert.deepEqual(draft.legacy.sets,[]);
+  assert.deepEqual(draft.legacy.order,[ruleId(1),ruleId(2)]);
+
+  for(const config of [draft,parseImport(exportSettings(draft),{now:NOW}).config,save(draft,raw)]) {
+    assert.deepEqual(config.legacy.sets,[]);
+    const next=engine.reconfigure(config);
+    for(const [site,id] of [[betaId,ruleId(1)],[gammaId,ruleId(2)]]) {
+      assert.equal(balance(next,site,group.id),undefined);
+      assert.equal(balance(next,site,id),10,'both individual allowances are unaffected');
+    }
+  }
+  // Cancelling and correcting the Classic scope is another usable resolution.
+  const corrected=save(current,optionsFor([{...shared,sites:'gamma.example'},beta,gamma]));
+  assert.deepEqual(byId(corrected,group.id).members,[gammaId]);
+  assert.equal(balance(engine.reconfigure(corrected),gammaId,group.id),11);
+});
+
+test('a 90-minute Classic period carries exact modular reset offsets and only warns about genuinely unrepresentable ones',()=>{
+  for(const [offset,hours] of [[60,'1'],[120,'2'],[180,''],[15,null]]) {
+    const {config:current}=migrateLegacy(optionsFor([budget(1,'media.example',{limitPeriod:'86400'})]),{now:NOW});
+    const rule=byId(current,ruleId(1));
+    rule.offset=offset;
+    const raw={...current.legacy.options,limitPeriod1:'5400',closeTab1:true};
+    const {draft,losses}=classicDraft(current,current.legacy.options,raw,compile,NOW);
+    validateConfig(draft);
+    assert.deepEqual(draft.legacy.sets,[1]);
+    assert.equal(byId(draft,rule.id),undefined);
+    const options=draft.legacy.options;
+    assert.equal(options.limitPeriod1,'5400');
+    assert.equal(options.limitOffset1,hours??'');
+    const desired={...rule,period:90,offset:offset%90},start=legacyFixedStart(desired,NOW);
+    for(const time of [start-1000,start,start+5400000-1000,start+5400000]) {
+      const observed=globalThis.LeechBlockLegacy.getTimePeriodStart(time/1000,options.limitPeriod1,options.limitOffset1)*1000;
+      if(hours===null) assert.notEqual(observed,legacyFixedStart(desired,time));
+      else assert.equal(observed,legacyFixedStart(desired,time));
+    }
+    if(hours===null) assert.match(losses.join('\n'),/reset offset/i);
+    else assert.deepEqual(losses,[]);
+
+    const explicit=classicDraft(current,current.legacy.options,{...raw,limitOffset1:'-1'},compile,NOW);
+    assert.deepEqual(explicit.losses,[]);
+    assert.equal(explicit.draft.legacy.options.limitOffset1,'-1','explicit Classic offset edits take priority');
   }
 });

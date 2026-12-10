@@ -215,6 +215,7 @@ def import_draft_cases(w):
     nav(w, 'Beta')
     assert w.css(amount).get_property('value')=='37'
     assert w.op('load')['workspace']['revision']==2
+    w.b.navigate('about:blank')  # Forget the background plan, but keep this tab's edited draft.
     w.settings()
     until(lambda:'Recovered your unsaved draft' in w.text('#notice'), 'retained import did not survive reload')
     nav(w, 'Beta')
@@ -228,7 +229,7 @@ def import_draft_cases(w):
     assert w.css(amount).get_property('value')=='37'
     config = save(w, 3)
     assert config['legacy']['options']['sites1']=='beta.example' and config['rules'][0]['amount']==37
-    print('PASS explicit History re-review preserves edits to an unseen Classic archive after concurrent Save.', flush=True)
+    print('PASS History freshly inspects the recovered import after leaving Settings and preserves its edits across a concurrent save.', flush=True)
 
     w.b.switch_to_window(second)
     w.commit(lambda c:c.update(protection=dict(enabled=True, surfaces=['general'], windows=[
@@ -442,7 +443,28 @@ def transfer_cases(w):
 
     flat = dict(numSets='1', sites1='old-sync.example', setName1='Recovered Classic list', limitMins1='10', limitPeriod1='3600', sitesURL1='data:text/plain,fetched.example',
                 sites2='removed.example', timedata1=[0, 999], unrelated='keep')
-    w.api('await api.storage.sync.clear(); await api.storage.sync.set(JSON.parse(args[0]));', json.dumps(flat))
+    w.api('await api.storage.sync.set(JSON.parse(args[0]));', json.dumps(flat))
+    open_sync('#importOptionsSync', 'Review synced settings')
+    assert 'Source: website settings backup.' in w.text('#dialog-body')
+    w.click('#confirm [value=cancel]')
+    until(lambda:not w.css('#confirm').is_displayed(), 'website Sync comparison did not close')
+    w.button('Upload saved settings')
+    w.click('#dialog-accept')
+    until(lambda:'Review both website and Classic settings' in w.text('#notice'), 'unreviewed Classic backup was not protected')
+    w.button('Review Classic synced settings')
+    until(lambda:w.css('#confirm').is_displayed() and w.text('#dialog-title')=='Review Classic synced settings', 'Classic comparison did not open separately')
+    assert 'Source: Classic Sync backup.' in w.text('#dialog-body')
+    assert 'Recovered Classic list' in w.text('#dialog-body')
+    w.click('#confirm [value=cancel]')
+    until(lambda:not w.css('#confirm').is_displayed(), 'Classic Sync comparison did not close')
+    w.button('Upload saved settings')
+    w.click('#dialog-accept')
+    until(lambda:'uploaded' in w.text('#notice'), 'upload after both comparisons failed')
+    assert w.api('return api.storage.sync.get(Object.keys(JSON.parse(args[0])));',json.dumps(flat))==flat
+    print('PASS mixed Sync exposes both comparisons and keeps the Classic settings and counters after website upload.', flush=True)
+
+    w.api('const all=await api.storage.sync.get(); await api.storage.sync.remove(Object.keys(all).filter(k=>k==="websiteSyncV1" || k.startsWith("websiteSyncPart")));')
+    w.b.switch_to_window(classic)
     open_sync('#importOptionsSync', 'Review synced settings')
     assert 'Recovered Classic list' in w.text('#dialog-body')
     w.click('#dialog-accept')
@@ -470,6 +492,27 @@ def transfer_cases(w):
     open_hosted_options()
     until(lambda:w.css('#refreshHosted1').is_displayed() and not w.css('#refreshHosted1').get_property('checked'), 'refresh choice did not reset')
     print('PASS Classic refresh button fetched an unchanged source and reset without becoming automatic.', flush=True)
+
+    raw_password = r'literal\ncredential'
+    w.api('await api.storage.sync.set({oa:"1",password:args[0]});', raw_password)
+    w.settings()
+    nav(w, 'General settings')
+    w.button('Review Classic synced settings')
+    until(lambda:w.css('#confirm').is_displayed() and w.text('#dialog-title')=='Review Classic synced settings', 'password backup review did not open')
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'), 'password backup was not staged')
+    w.click('#save')
+    until(lambda:'Saved version' in w.text('#notice') or w.text('#view-title')=='Settings locked', 'password backup was not committed')
+    if w.text('#settings-access')=='Lock settings':
+        w.click('#settings-access')
+    until(lambda:w.text('#view-title')=='Settings locked', 'restored password did not lock the editor')
+    w.click('#settings-access')
+    until(lambda:w.css('#confirm').is_displayed(), 'restored password challenge did not open')
+    w.css('#dialog-body input').send_keys(raw_password)
+    w.click('#dialog-accept')
+    until(lambda:w.text('#settings-access')=='Lock settings' and w.text('#view-title')!='Settings locked', 'literal backslash-n did not unlock the restored settings')
+    assert w.op('load')['workspace']['config']['legacy']['options']['password']==raw_password
+    print('PASS installed Classic Sync restore preserves a literal backslash-n password in the single-line unlock input.', flush=True)
 
 
 def recovery_cases(w, xpi):
@@ -515,6 +558,7 @@ def recovery_cases(w, xpi):
 
     nav(w, 'Protection')
     assert 'Repair the editing windows' in w.text('#content')
+    until(lambda: 'Classic General' in w.text('#content .field-error'), 'Protection did not display the installed Classic schedule')
     assert not w.css('#protection-add-window').get_property('disabled')
     assert w.css('#protection-access fieldset').get_property('disabled')
     w.reach(CLOCK.replace(hour=12, minute=5))
@@ -536,6 +580,26 @@ def recovery_cases(w, xpi):
     w.reach(CLOCK.replace(hour=13, minute=0))
     until(lambda: w.css('#protection-add-window').get_property('disabled'), 'ordinary native lock did not resume after recovery')
     print('PASS previously accepted unreachable editing windows keep enforcement running and permit a reviewed repair only outside the Classic General lock.', flush=True)
+
+    # The administrator lifts the archived General lock. Leave only the
+    # window the archived policy considered unreachable.
+    managed_build = xpi.with_name('managed-reload.xpi')
+    package(managed_build, managed={'prevGenOpts1':False})
+    w.b.navigate('about:blank')
+    w.install(managed_build)
+    w.settings()
+    w.reach(CLOCK.replace(hour=12, minute=5))
+    nav(w, 'Protection')
+    until(lambda: not w.css('#protection-add-window').get_property('disabled'), 'effective policy did not unlock Protection')
+    w.click('[aria-label="Remove editing time 2"]')
+    assert not w.text('#content .field-error')
+    w.click('#save')
+    until(lambda: w.css('#confirm').is_displayed(), 'editor rejected a window the managed policy permits')
+    w.click('#dialog-accept')
+    until(lambda:'Saved version 3' in w.text('#notice'), 'window allowed by managed policy did not save')
+    final = w.op('load')['workspace']['config']
+    assert final['protection']==protected and final['legacy']['options']['prevGenOpts1']
+    print('PASS Protection displays and saves an editing window permitted by managed policy without modifying the archived lock.', flush=True)
 
 
 def main():

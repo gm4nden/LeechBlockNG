@@ -11,11 +11,11 @@ const backup=(name='Alpha')=>({numSets:'1',oa:'0',setName1:name+' allowance',sit
 const budget=config=>config.rules.find(rule=>rule.kind==='budget');
 function signal(){const handlers=new Set();return {addListener:fn=>handlers.add(fn),removeListener:fn=>handlers.delete(fn),emit:(...args)=>[...handlers].map(fn=>fn(...args))};}
 function storage(){const data={};return {async get(keys){return structuredClone(keys==null?data:Object.fromEntries(keys.filter(key=>Object.hasOwn(data,key)).map(key=>[key,data[key]])));},async set(patch){Object.assign(data,structuredClone(patch));}};}
-async function setup(t) {
+async function setup(t,local=storage()) {
   let now=initialTime;
   t.mock.method(Date,'now',()=>now);
   const browser={runtime:{id:'draft-test',getURL:path=>root+path,onMessage:signal()},
-    tabs:{onCreated:signal(),onActivated:signal(),onUpdated:signal(),onRemoved:signal(),async query(){return [];}},storage:{local:storage(),sync:storage()}};
+    tabs:{onCreated:signal(),onActivated:signal(),onUpdated:signal(),onRemoved:signal(),async query(){return [];}},storage:{local,sync:storage()}};
   const service=await connectWebsite(browser,{initial:async()=>backup(),managedSets:new Set()});
   t.after(()=>service.live.stop());
   const send=async(actor,op,fields={})=>structuredClone(await service.request(structuredClone({op,...fields}),{id:browser.runtime.id,url:root+'website/settings.html',frameId:0,tab:{id:actor}}));
@@ -39,7 +39,9 @@ test('an edited import can be explicitly re-reviewed after a concurrent save wit
   assert.equal(latest.revision,1);
   await assert.rejects(f.commit(1,0,first.config,importId),/newer version/i);
   await assert.rejects(f.commit(1,1,rebased,importId),/review the retained import/i);
-  await assert.rejects(f.review(2,importId,1,rebased),/no longer available/i);
+  const otherTab=await f.review(2,importId,1,rebased);
+  assert.notEqual(otherTab.candidate,importId);
+  await assert.rejects(f.commit(2,1,otherTab.config,importId),/review the retained import/i);
   const forged=structuredClone(rebased);forged.legacy.options.sites1='other.example';
   await assert.rejects(f.review(1,importId,1,forged),/review changed classic/i);
 
@@ -89,12 +91,50 @@ test('cancel only clears its preview; a replacement or discard severs the staged
   assert.deepEqual((await f.send(1,'status')).importApproval,approvedC,'late discard of A cannot revoke C');
   await f.send(1,'discard-import',{importId:approvedC.importId});
   assert.equal((await f.send(1,'status')).importApproval,undefined);
-  await assert.rejects(f.review(1,approvedC.importId,1,c.config),/no longer available/i);
+  const afterDiscard=await f.review(1,approvedC.importId,1,c.config);
+  await assert.rejects(f.commit(1,1,afterDiscard.config,afterDiscard.candidate),/review the retained import/i);
   await assert.rejects(f.commit(1,1,c.config,approvedC.importId),/review the retained import/i);
   f.advance(55); // General is closed again; an ordinary website edit is still allowed.
   const ordinary=structuredClone(current);budget(ordinary).amount=31;
   const saved=await f.commit(1,1,ordinary);
   assert.equal(budget(saved.workspace.config).amount,31);
+});
+
+test('after leaving settings a recovered draft is inspected from scratch and needs fresh General authorization',async t=>{
+  const f=await setup(t), initial=await f.read(1);
+  initial.config.protection=protection; await f.commit(1,0,initial.config);
+  const plan=await f.inspect(1,'Beta'), approval=await f.accept(1,plan);
+  budget(plan.config).amount=39;
+  f.browser.tabs.onUpdated.emit(1,{url:'about:blank'},{id:1,url:'about:blank',windowId:1,active:true});
+  assert.equal((await f.send(1,'status')).importApproval,undefined);
+  await assert.rejects(f.review(1,approval.importId,0,plan.config),/changed in another editor/i);
+  const corrupt=structuredClone(plan.config);corrupt.rules[0].id='not-its-timer';
+  await assert.rejects(f.review(1,approval.importId,1,corrupt),/identity/i);
+  const fresh=await f.review(1,approval.importId,1,plan.config);
+  assert.equal(budget(fresh.config).amount,39);
+  assert.notEqual(fresh.candidate,approval.importId);
+  await assert.rejects(f.commit(1,1,fresh.config,fresh.candidate),/review the retained import/i);
+  f.advance(1);
+  await assert.rejects(f.accept(1,fresh),/locked/i);
+  f.advance(5);
+  const renewed=await f.accept(1,fresh);
+  const result=await f.commit(1,1,fresh.config,renewed.importId);
+  assert.equal(budget(result.workspace.config).amount,39);
+  assert.equal(result.workspace.config.legacy.options.sites1,'beta.example');
+});
+
+test('a background restart restores saved settings but does not restore import approval from a tab draft',async t=>{
+  const local=storage(), first=await setup(t,local);
+  const plan=await first.inspect(1,'Beta'), approval=await first.accept(1,plan);
+  budget(plan.config).amount=44;
+  const reopened=await setup(t,local);
+  assert.equal((await reopened.send(1,'status')).importApproval,undefined);
+  await assert.rejects(reopened.commit(1,0,plan.config,approval.importId),/review the retained import/i);
+  const preview=await reopened.review(1,approval.importId,0,plan.config);
+  assert.equal((await reopened.read(1)).revision,0);
+  const fresh=await reopened.accept(1,preview);
+  const saved=await reopened.commit(1,0,preview.config,fresh.importId);
+  assert.equal(budget(saved.workspace.config).amount,44);
 });
 
 test('locking revokes approval and pending previews, requires a real challenge and re-review, and leaves the edited import intact',async t=>{

@@ -8,18 +8,21 @@ const first = (...times) => times.reduce((best, t) => t != null && (best == null
 // those edits must not discard consumption. Quantities in checkpoints are ms,
 // not rounded display minutes.
 export function accountingIdentity(rule) {
+  const classicClockShift = rule.method === 'fixed' && rule.legacyPeriod ? rule.classicClockShift : 0;
   return {
     method: rule.method,
     period: ['fixed', 'rolling', 'anchored'].includes(rule.method) ? toMs(rule.period) : null,
     offset: rule.method === 'fixed' ? Math.round((Number(rule.offset) || 0) * MINUTE) : null,
     rollover: rule.method === 'fixed' && Boolean(rule.rollover),
     legacyPeriod: rule.method === 'fixed' && Boolean(rule.legacyPeriod),
+    ...(classicClockShift ? {classicClockShift} : {}),
   };
 }
 
 export function sameAccounting(rule, checkpoint) {
   const identity = accountingIdentity(rule);
-  return Object.keys(identity).every(key => identity[key] === (key === 'legacyPeriod' ? Boolean(checkpoint[key]) : checkpoint[key]));
+  return (identity.classicClockShift ?? 0) === (checkpoint.classicClockShift ?? 0) &&
+    Object.keys(identity).every(key => identity[key] === (key === 'legacyPeriod' ? Boolean(checkpoint[key]) : checkpoint[key]));
 }
 
 export class Budget {

@@ -110,6 +110,7 @@ function updateTab(site, tab, action) {
   if (action.matchKey !== undefined) tab.matchKey = action.matchKey;
   if (action.metadataUnknown !== undefined) tab.metadataUnknown = Boolean(action.metadataUnknown);
   if (action.visitPending !== undefined) tab.visitPending = Boolean(action.visitPending);
+  if (action.waitPending !== undefined) tab.waitPending = Boolean(action.waitPending);
   for (const key of ['private', 'focused', 'audio']) if (action[key] !== undefined) tab[key] = Boolean(action[key]);
   if (action.gated !== undefined) tab.gated = Boolean(action.gated);
   if (action.waitGate !== undefined) tab.waitGate = Boolean(action.waitGate);
@@ -192,7 +193,7 @@ function makeWait(due, duration, previous) {
 function waitReady(site, tab) {
   if (!site.requireGate) return true;
   if (tab) return tab.waitGate;
-  for (const tab of site.tabs.values()) if ((tab.matched || tab.visitPending) && !tab.waitGate) return false;
+  for (const tab of site.tabs.values()) if ((tab.matched || tab.visitPending || tab.waitPending) && !tab.waitGate) return false;
   return true;
 }
 
@@ -200,6 +201,7 @@ function startWait(site, time, tab) {
   const wait = tab ? tab.legacyWait : site.wait;
   if (site.suspended || wait?.stage !== 'click' || !waitReady(site, tab) || wait.requireFocus && !(tab ? tab.focused : site.focused)) return false;
   wait.stage = 'waiting';
+  wait.startRequested = false;
   wait.end = time + wait.duration;
   return true;
 }
@@ -271,11 +273,12 @@ function displayedWait(site) {
   return null;
 }
 
-function waitDetails(wait, now) {
+function waitDetails(wait, now, ready) {
   return {
     waitSeconds: wait ? wait.stage === 'waiting' ? Math.max(0, (wait.end-now)/1000) : wait.stage === 'continue' ? 0 : wait.duration/1000 : null,
     gate: wait?.kind ?? null, gateName: wait?.due.map(r=>r.name).join(' + ') ?? null,
     waitRequireFocus: wait?.requireFocus ?? null, waitAutoContinue: wait?.autoContinue ?? null,
+    waitReady: wait ? ready : null, waitAutoStart: wait?.autoStart ?? null, waitStartRequested: wait?.startRequested ?? false,
   };
 }
 
@@ -348,9 +351,10 @@ function settle(site, now) {
   if (wait.requireFocus && !site.focused && wait.stage === 'waiting') {
     wait.stage = 'click';
     wait.end = null;
+    wait.startRequested = false;
   }
-  if (wait.stage === 'click' && wait.autoStart) startWait(site, now);
-  if (wait.stage === 'waiting' && now >= wait.end) {
+  if (wait.stage === 'click' && (wait.autoStart || wait.startRequested)) startWait(site, now);
+  if (wait.stage === 'waiting' && now >= wait.end && waitReady(site)) {
     if (wait.autoContinue) {
       completeWait(site, now);
       settleLegacy(site, now);
@@ -536,9 +540,14 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
   const legacyVisits = new Map();
   if (legacyRules.length && liveLegacyVisits) {
     const unchanged = new Set(legacyRules.filter(rule => sameEntry(liveRules.find(old => old.id === rule.id), rule)).map(rule => rule.id));
+    // A new countdown policy need not preserve the remaining time, but an
+    // outstanding navigation-only obligation survives while its rule is active.
+    const activeNavigation = new Set(legacyRules.filter(rule => !rule.legacyActiveBlock && rule.enabled &&
+      scheduleAt(rule.countSchedule, now, clock)).map(rule => rule.id));
     for (const [id, visit] of liveLegacyVisits) legacyVisits.set(id, {
-      host: visit.host, navigation: visit.navigation, done: new Set([...visit.done].filter(id => unchanged.has(id))),
-      navigationRules: new Set([...visit.navigationRules].filter(id => unchanged.has(id))),
+      host: visit.host, navigation: visit.navigation, observedAddress: visit.observedAddress,
+      done: new Set([...visit.done].filter(id => unchanged.has(id))),
+      navigationRules: new Set([...visit.navigationRules].filter(id => activeNavigation.has(id) && !visit.done.has(id))),
     });
   }
   // Classic Statistics tracks lifetime use independently of the allowance
@@ -686,15 +695,16 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       // Keep actual zero distinct from no budget and expose sustained rolling
       // availability even at zero (time returning matches time consumed).
       const remainingMinutes = active.length && (!site.tabs.size || site.matchedTabCount) ? Math.min(...active.map(b => b.balance)) : null;
+      const shownWait = displayedWait(site), ready = shownWait && waitReady(site);
       return [id, {
         id, state: site.state, countedMinutes: site.counted / MINUTE,
-        ...waitDetails(displayedWait(site),now),
+        ...waitDetails(shownWait,now,ready),
         remainingMinutes, bindings: displayBindings(bindings), nextTime: wallTime(clock, nextTime), budgets,
         protectionBindings: displayBindings(site.overrideUntil || site.passwordRules.size || !site.lastMatched ? hardBindings(site, now, availability, true).bindings : bindings),
         tabCount: site.tabs.size, matchedTabCount: site.matchedTabCount, focused: site.focused, suspended: site.suspended, qualifying: site.requested && site.state === 'allowed',
         tabs: [...site.tabs].map(([id, {legacyVisit,legacyVisitId,legacyWait,warning,...tab}]) => {
           const wait = tab.matched && site.state !== 'blocked' ? site.wait ?? legacyWait : null;
-          return {id,...tab,state:!tab.matched?'allowed':site.state==='blocked'?'blocked':wait?.stage??'allowed',...waitDetails(wait,now),
+          return {id,...tab,state:!tab.matched?'allowed':site.state==='blocked'?'blocked':wait?.stage??'allowed',...waitDetails(wait,now,site.wait ? ready : tab.waitGate || !site.requireGate),
             ...(site.legacyEntries.length ? {warning:displayWarning(warning)} : {})};
         }),
         lockdownUntil: wallTime(clock, site.lockdownUntil), overrideUntil: wallTime(clock, site.overrideUntil), overrideApplied: site.overrideApplied,
@@ -852,10 +862,11 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
   function createTab(tabId, openerTabId) {
     if (!legacyRules.length) return;
     const opener = legacyVisits.get(openerTabId);
-    legacyVisits.set(tabId, {host:opener?.host ?? '',done:new Set(opener?.done),navigation:0,navigationRules:new Set()});
+    legacyVisits.set(tabId, {host:opener?.host ?? '',done:new Set(opener?.done),navigation:0,navigationRules:new Set(),observedAddress:false});
   }
 
   function observeVisit(id, url, {navigation, navigate=false, gated=false} = {}) {
+    if (url?.startsWith('view-source:')) url = url.slice(12);
     const prior = legacyVisits.get(id);
     // Match Classic's quick exits, including its own blocking pages and
     // optional documentation exemption. Other blockable schemes are real
@@ -866,10 +877,14 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     const host = exempt ? prior?.host ?? '' : legacyEntryHost(url);
     let visit = prior;
     if (!visit || host !== visit.host) {
-      visit = {host,done:new Set(),navigation:prior?.navigation ?? 0,navigationRules:new Set()};
+      visit = {host,done:new Set(),navigation:prior?.navigation ?? 0,navigationRules:new Set(),observedAddress:prior?.observedAddress ?? false};
       legacyVisits.set(id,visit);
     }
-    const navigated = navigate || navigation != null && navigation !== visit.navigation || !prior && gated;
+    // Firefox may expose an empty or exempt placeholder before restoring a
+    // gate. Its first real address is evidence of the pending navigation
+    // even though the gate itself does not increment documentGeneration.
+    const navigated = navigate || navigation != null && navigation !== visit.navigation || !visit.observedAddress && gated;
+    if (!exempt) visit.observedAddress = true;
     if (navigation != null) visit.navigation = navigation;
     if (navigated && (!exempt || !url)) {
       visit.navigationRules.clear();
@@ -987,11 +1002,13 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       attachVisits();
     } else switch (action.type) {
       case 'click':
-        if (site.wait) startWait(site, now);
+        if (site.wait) {
+          if (site.wait.stage === 'click') site.wait.startRequested = true;
+        }
         else if (site.legacyEntries.length) startWait(site, now, tabForWait(site, action));
         break;
       case 'continue': {
-        if (site.wait?.stage === 'continue') completeWait(site, now);
+        if (site.wait?.stage === 'continue' && waitReady(site)) completeWait(site, now);
         else {
           const tab = tabForWait(site, action);
           if (tab?.legacyWait?.stage === 'continue') completeLegacyWait(tab);
@@ -1077,7 +1094,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       const sameMatch = sameSelector(previous,site);
       for (const [tabId, tab] of previous.tabs) {
         const {legacyVisit,legacyWait,warning,...copy} = tab;
-        if (!sameMatch) copy.visitPending = false;
+        if (!sameMatch) copy.visitPending = copy.waitPending = false;
         updateTab(site, copy, {});
         site.tabs.set(tabId, copy);
       }

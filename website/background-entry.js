@@ -17,7 +17,7 @@ async function bootWebsite() {
   }
   const initial={...raw};cleanOptions(initial);cleanTimeData(initial);
   const runtime=['orlps','orlc','oret','lockdownHours','lockdownMins'];
-  const ids=()=>new Map(Array.from({length:gNumSets || 0},(_,i)=>[gOptions['timerId'+(i+1)],gOptions['timedata'+(i+1)]]));
+  const ids=()=>new Map(Array.from({length:gNumSets || 0},(_,i)=>[gOptions['timerId'+(i+1)].toLowerCase(),gOptions['timedata'+(i+1)]]));
   const options=()=>{
     const result={...gOptions};for(let i=1;i<=gNumSets;i++) result['timedata'+i]=gOptions['timedata'+i].slice();
     return result;
@@ -63,7 +63,7 @@ async function bootWebsite() {
     // authority; remote settings are imported through review, never auto-run.
     data.sync=false;
     for(const key of runtime) data[key]=gGotOptions?gOptions[key]:initial[key];
-    const byId=ids();for(let i=1;i<=+data.numSets;i++) data['timedata'+i]=byId.get(data['timerId'+i]) ?? (!gGotOptions && data['timerId'+i]===initial['timerId'+i]?initial['timedata'+i]:undefined);
+    const byId=ids();for(let i=1;i<=+data.numSets;i++) data['timedata'+i]=byId.get(data['timerId'+i].toLowerCase()) ?? (!gGotOptions && data['timerId'+i].toLowerCase()===initial['timerId'+i]?.toLowerCase()?initial['timedata'+i]:undefined);
     cleanTimeData(data);
     for(let i=1;i<=+data.numSets;i++) {
       const re=getRegExpSites(data['sites'+i],data.matchSubdomains);
@@ -74,14 +74,15 @@ async function bootWebsite() {
       if(!stat && !b) continue;
       const td=data['timedata'+n].slice();
       if(stat) {td[0]=stat.start/1000;td[1]=stat.total/1000;}
-      if(b) {
-        const period=+data['limitPeriod'+n],amount=+data['limitMins'+n]*60;
-        const start=getTimePeriodStart(Math.floor(checkpoint.time/1000)+(+data.clockOffset || 0)*60,period,+data['limitOffset'+n]);
-        const aligned=b.legacyPeriod && b.period===period*1000 && b.legacyStart===start*1000;
+      const period=+data['limitPeriod'+n],amount=+data['limitMins'+n]*60;
+      if(b && period>0 && amount>0) {
+        const shift=(+data.clockOffset || 0)*60;
+        const start=getTimePeriodStart(Math.floor(checkpoint.time/1000)+shift,period,+data['limitOffset'+n]);
+        const aligned=b.legacyPeriod && b.period===period*1000 && b.legacyStart===(start-shift)*1000;
         td[2]=start;td[3]=b.spent/1000;
         td[5]=aligned && data['rollover'+n]?b.carry/1000:0;
         td[6]=aligned && b.legacyTrackedCarry!=null?b.legacyTrackedCarry/1000:Math.max(0,amount-td[3]);
-        td[7]=aligned && b.legacyRolloverEnd!=null?b.legacyRolloverEnd/1000:start+period;
+        td[7]=aligned && b.legacyRolloverEnd!=null?b.legacyRolloverEnd/1000+shift:start+period;
       }
       data['timedata'+n]=td;
     }
@@ -116,10 +117,14 @@ async function bootWebsite() {
     const amount=Number(gOptions['limitMins'+n]),seconds=Number(gOptions['limitPeriod'+n]);
     if(!(amount>0 && seconds>0)) return null;
     const period=seconds/60,offset=Number(gOptions['limitOffset'+n] || 0);
-    const start=getTimePeriodStart(Math.floor(time/1000)+gClockOffset*60,seconds,offset);
+    const shift=gClockOffset*60;
+    const start=getTimePeriodStart(Math.floor(time/1000)+shift,seconds,offset);
     const td=gOptions['timedata'+n].slice();updateRolloverTime(td,amount,seconds,start);
-    return {rule:{...rule,amount,period,method:'fixed',legacyPeriod:true,rollover:gOptions['rollover'+n],offset:period>60?((offset*60%period)+period)%period:0},
-      seed:{spent:td[2]===start?td[3]/60:0,carry:td[5]/60,trackedCarry:td[6]/60,rolloverEnd:td[7]*1000}};
+    // For short epoch-aligned periods, whole periods of clock shift are
+    // equivalent (the longer periods also use the shifted instant's timezone).
+    const realShift=seconds<=3600?((shift%seconds)+seconds)%seconds:shift;
+    return {rule:{...rule,kind:'budget',amount,period,method:'fixed',legacyPeriod:true,rollover:gOptions['rollover'+n],offset:period>60?((offset*60%period)+period)%period:0,classicClockShift:realShift*1000},
+      seed:{spent:td[2]===start?td[3]/60:0,carry:td[5]/60,trackedCarry:td[6]/60,rolloverEnd:(td[7]-shift)*1000}};
   }
   function policy(config,instant) {
     const o=gOptions, now=Math.floor(instant/1000)+(+o.clockOffset || 0)*60, date=new Date(now*1000), minute=date.getHours()*60+date.getMinutes();

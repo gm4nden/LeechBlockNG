@@ -182,16 +182,28 @@ test('history with an absent or empty archive preserves current Classic access w
 });
 
 function syncArea(records={}) {
-  return {get:async()=>structuredClone(records),set:async patch=>Object.assign(records,patch),remove:async keys=>{for(const key of keys) delete records[key];}};
+  const bytes=(key,value)=>Buffer.byteLength(key)+Buffer.byteLength(JSON.stringify(value));
+  return {
+    get:async()=>structuredClone(records),
+    set:async patch=>{
+      const next={...records,...patch}, entries=Object.entries(next);
+      if(entries.length>512 || entries.some(([key,value])=>bytes(key,value)>8192) ||
+         entries.reduce((sum,[key,value])=>sum+bytes(key,value),0)>102400) throw Error('Firefox Sync quota');
+      Object.assign(records,structuredClone(patch));
+    },
+    remove:async keys=>{for(const key of keys) delete records[key];}
+  };
 }
+const readText=(transfer,actor,source)=>transfer.read(actor,text=>text,source);
+const readSettings=(transfer,actor,source)=>transfer.read(actor,(text,kind)=>parseImport(text,{classicSync:kind==='classic'}),source);
 
 test('sync stages complete documents and refuses unreviewed replacements',async()=>{
   const records={},area=syncArea(records);
   const a=createSyncTransfer(area),b=createSyncTransfer(area),one='a'.repeat(9010),two='second document';
-  assert.equal(await a.write(1,one,()=>{}),true);await assert.rejects(b.write(7,two,()=>{}),/Review/);assert.equal(await b.read(7),one);
-  await b.write(7,two,()=>{});await assert.rejects(a.write(1,one,()=>{}),/Review/);assert.equal(await a.read(1),two);
+  assert.equal(await a.write(1,one,()=>{}),true);await assert.rejects(b.write(7,two,()=>{}),/Review/);assert.equal(await readText(b,7),one);
+  await b.write(7,two,()=>{});await assert.rejects(a.write(1,one,()=>{}),/Review/);assert.equal(await readText(a,1),two);
   assert.equal(Object.keys(records).length,2,'only the head and the one live chunk remain');
-  await assert.rejects(a.write(1,'blocked',()=>{throw Error('Locked');}),/Locked/);assert.equal(await b.read(7),two);
+  await assert.rejects(a.write(1,'blocked',()=>{throw Error('Locked');}),/Locked/);assert.equal(await readText(b,7),two);
 });
 
 test('flat Classic Sync backups are reviewable settings, not usage or stale numbered slots',async()=>{
@@ -199,35 +211,126 @@ test('flat Classic Sync backups are reviewable settings, not usage or stale numb
     sites2:'removed.example',passwordSetSpec2:'retired-password',blockRE1:'obsolete',timedata1:[0,999],unrelated:'keep'};
   const area=syncArea(records), transfer=createSyncTransfer(area);
   await assert.rejects(transfer.write(7,'replacement',()=>{}),/Review/);
-  const text=await transfer.read(7), staged=parseImport(text);
+  const text=await readText(transfer,7), staged=await readSettings(transfer,7);
   assert.ok(staged.config.sites.some(s=>s.patterns.includes('restored.example')));
   assert.doesNotMatch(text,/obsolete|timedata|retired-password|removed\.example|unrelated/);
   await assert.rejects(transfer.write(8,'replacement',()=>{}),/Review/);
   records.sites1='updated.example';
   await assert.rejects(transfer.write(7,'replacement',()=>{}),/Review/);
-  assert.match(await transfer.read(7),/updated\.example/);
+  assert.match(await readText(transfer,7),/updated\.example/);
   const original=structuredClone(records), set=area.set;
   area.set=async()=>{throw Error('quota');};
   await assert.rejects(transfer.write(7,'replacement',()=>{}),/quota/);
   assert.deepEqual(records,original);
   area.set=set;
   await transfer.write(7,'replacement',()=>{});
-  assert.equal(await transfer.read(3),'replacement');
-  assert.equal(records.unrelated,'keep');
-  assert.equal(Object.keys(records).length,3);
-  await assert.rejects(createSyncTransfer(syncArea({sites5:'not a backup'})).read(3),/No website settings/);
+  assert.equal(await readText(transfer,3),'replacement');
+  assert.match(await readText(transfer,3,'classic'),/updated\.example/);
+  assert.deepEqual(Object.fromEntries(Object.keys(original).map(k=>[k,records[k]])),original);
+  assert.equal(Object.keys(records).length,Object.keys(original).length+2);
+  await assert.rejects(readText(createSyncTransfer(syncArea({sites5:'not a backup'})),3),/No website settings/);
+});
+
+test('both Classic and website generations need review; later Classic edits and usage have distinct effects',async()=>{
+  const records={numSets:'1',sites1:'flat.example',times1:'0000-2400',timedata1:[0,999]};
+  const first=createSyncTransfer(syncArea(records));
+  await readSettings(first,1);
+  const one='first website settings',two='updated website settings';
+  await first.write(1,one,()=>{});
+  // Live usage changes do not change the reviewed settings digest.
+  records.timedata1=[0,1234];await first.write(1,two,()=>{});
+  // A still-Classic device with local storage now automatically saves edits.
+  records.sites1='newer-classic.example';
+  const next=createSyncTransfer(syncArea(records));
+  assert.equal(await readText(next,1),two);
+  await assert.rejects(first.write(1,'stale upload',()=>{}),/Review/);
+  await assert.rejects(next.write(1,'stale upload',()=>{}),/Review/);
+  const classic=await readSettings(next,1,'classic');
+  assert.ok(classic.config.sites.some(s=>s.patterns.includes('newer-classic.example')));
+  assert.equal(await readText(next,2),two);
+  await assert.rejects(next.write(2,'not reviewed in this tab',()=>{}),/Review/);
+  const flat={numSets:records.numSets,sites1:records.sites1,times1:records.times1,timedata1:records.timedata1};
+  await next.write(1,'reviewed both',()=>{});
+  assert.equal(await readText(next,2),'reviewed both');
+  assert.deepEqual(Object.fromEntries(Object.keys(flat).map(k=>[k,records[k]])),flat);
+});
+
+test('seven-set Classic backup leaves room for a real multi-item website export; publication failure preserves settings',async()=>{
+  const {PER_SET_OPTIONS,GENERAL_OPTIONS}=globalThis.LeechBlockLegacy;
+  const records=Object.fromEntries(Object.entries(GENERAL_OPTIONS).filter(([,def])=>def.id!==null).map(([key,def])=>[key,def.def]));
+  Object.assign(records,{simplified:true,numSets:'7',sync:false,autoExportSync:true});
+  for(let n=1;n<=7;n++) {
+    for(const [key,def] of Object.entries(PER_SET_OPTIONS)) records[key+n]=def.def;
+    for(const key of ['blockRE','allowRE','referRE','keywordRE']) records[key+n]='';
+    Object.assign(records,{['sites'+n]:`set${n}.example`,['times'+n]:'0000-2400'});
+  }
+  assert.equal(Object.keys(records).length,499);
+  const area=syncArea(records),transfer=createSyncTransfer(area),original=structuredClone(records);
+  // Include escapes and multi-byte characters so estimating by string length
+  // alone would either waste items or exceed the real per-item quota.
+  const plan=await readSettings(transfer,1);
+  plan.config.sites[0].name='Reading "雪" 😀';
+  const publication=exportSettings(plan.config);
+  assert.ok(publication.length>13000);
+  const set=area.set;
+  area.set=async()=>{throw Error('quota');};
+  await assert.rejects(transfer.write(1,publication,()=>{}),/quota/);
+  assert.deepEqual(records,original);
+  area.set=set;
+  await transfer.write(1,publication,()=>{});
+  assert.equal(await readText(transfer,1),publication);
+  assert.deepEqual(Object.fromEntries(Object.keys(original).map(k=>[k,records[k]])),original);
+  const update=exportSettings({...plan.config,sites:plan.config.sites.map(s=>({...s,name:s.name+' revised'}))});
+  await transfer.write(1,update,()=>{});
+  assert.equal(await readText(transfer,1),update);
+  assert.deepEqual(Object.fromEntries(Object.keys(original).map(k=>[k,records[k]])),original);
+});
+
+test('quota pressure frees only unreferenced website chunks, keeping the reviewed head intact on failed publication',async()=>{
+  const records={numSets:'1',sites1:'flat.example',times1:'0000-2400'},area=syncArea(records),transfer=createSyncTransfer(area);
+  await readSettings(transfer,7);
+  const original='a'.repeat(12000);
+  await transfer.write(7,original,()=>{});
+  const current=structuredClone(records);
+  for(let n=0;Object.keys(records).length<511;n++) records[`websiteSyncPart:retired:${n}`]=null;
+  const set=area.set; area.set=async()=>{throw Error('temporary quota');};
+  await assert.rejects(transfer.write(7,'b'.repeat(14000),()=>{}),/temporary quota/);
+  assert.deepEqual(records,current);
+  assert.equal(await readText(transfer,7),original);
+  area.set=set; await transfer.write(7,'b'.repeat(14000),()=>{});
+  assert.equal(await readText(transfer,7),'b'.repeat(14000));
+});
+
+test('near-byte-quota replacements never stage both website payloads and refuse oversized documents without loss',async()=>{
+  const records={},transfer=createSyncTransfer(syncArea(records));
+  const old='a'.repeat(90000),replacement=('\\"雪'.repeat(11000));
+  await transfer.write(7,old,()=>{});
+  await transfer.write(7,replacement,()=>{});
+  assert.equal(await readText(transfer,7),replacement);
+  const stored=structuredClone(records);
+  await assert.rejects(transfer.write(7,'z'.repeat(103000),()=>{}),/Not enough Firefox Sync storage/);
+  assert.deepEqual(records,stored);
+});
+
+test('a full Classic namespace cannot be sacrificed to make room for a website upload',async()=>{
+  const records={numSets:'1',sites1:'flat.example',times1:'0000-2400',timedata1:[0,999]};
+  for(let n=0;Object.keys(records).length<512;n++) records['classic-other'+n]=false;
+  const transfer=createSyncTransfer(syncArea(records)),original=structuredClone(records);
+  await readSettings(transfer,7);
+  await assert.rejects(transfer.write(7,'website settings',()=>{}),/Not enough Firefox Sync storage/);
+  assert.deepEqual(records,original);
 });
 
 test('shrinking an old sync document removes retired data only after the replacement succeeds',async()=>{
   const records={websiteSyncV1:{format:1,id:'old',parts:2},websiteSyncPart0:{id:'old',text:'old '},websiteSyncPart1:{id:'old',text:'domains'},websiteSyncPart9:{id:'older',text:'retired domains'},unrelated:'keep'};
   const area=syncArea(records),transfer=createSyncTransfer(area),set=area.set;
-  assert.equal(await transfer.read(1),'old domains');
+  assert.equal(await readText(transfer,1),'old domains');
   area.set=async()=>{throw Error('quota');};
   await assert.rejects(transfer.write(1,'short',()=>{}),/quota/);
-  assert.equal(await transfer.read(1),'old domains');
+  assert.equal(await readText(transfer,1),'old domains');
   area.set=set;
   await transfer.write(1,'short',()=>{});
-  assert.equal(await transfer.read(1),'short');
+  assert.equal(await readText(transfer,1),'short');
   assert.equal(records.unrelated,'keep');
   assert.doesNotMatch(JSON.stringify(records),/domains/);
   assert.equal(Object.keys(records).length,3);
@@ -235,15 +338,15 @@ test('shrinking an old sync document removes retired data only after the replace
 
 test('late sync cleanup cannot erase a later, longer publication',async()=>{
   const records={},first=syncArea(records),newer=createSyncTransfer(syncArea(records)),old=createSyncTransfer(first);
-  await old.write(1,'a'.repeat(2500),()=>{});
+  await old.write(1,'a'.repeat(23000),()=>{});
   const remove=first.remove;
   first.remove=async keys=>{
-    assert.equal(await newer.read(2),'short');
-    await newer.write(2,'b'.repeat(3500),()=>{});
+    assert.equal(await readText(newer,2),'short');
+    await newer.write(2,'b'.repeat(30000),()=>{});
     await remove(keys);
   };
   await old.write(1,'short',()=>{});
-  assert.equal(await old.read(1),'b'.repeat(3500));
+  assert.equal(await readText(old,1),'b'.repeat(30000));
   assert.equal(Object.keys(records).length,5);
 });
 
@@ -253,13 +356,13 @@ test('a later Sync upload retires both independently published branches after Fi
   const left=structuredClone(prior), right=structuredClone(prior);
   for(const [records,text] of [[left,'removed.example '.repeat(180)],[right,'winning.example']]) {
     const transfer=createSyncTransfer(syncArea(records));
-    await transfer.read(2);
+    await readText(transfer,2);
     await transfer.write(2,text,()=>{});
   }
   const merged={...left,...right,unrelated:'keep'}, transfer=createSyncTransfer(syncArea(merged));
-  assert.equal(await transfer.read(3),'winning.example');
+  assert.equal(await readText(transfer,3),'winning.example');
   await transfer.write(3,'clean.example',()=>{});
-  assert.equal(await transfer.read(3),'clean.example');
+  assert.equal(await readText(transfer,3),'clean.example');
   assert.equal(merged.unrelated,'keep');
   assert.doesNotMatch(JSON.stringify(merged),/removed\.example|winning\.example/);
   assert.equal(Object.keys(merged).length,3);

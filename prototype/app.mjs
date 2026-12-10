@@ -140,7 +140,8 @@ function render() {
 	else if (view==='Preview') {
 		const problems=validateRules(draft); if (problems.length) {root.append(el('h2','Fix the draft before previewing'),list(problems)); return;}
 		renderPreview(root,{draft,saved:saved(),siteId:id,snapshot:live ? liveSnapshot : undefined,live,refreshSnapshot:live ? reloadPreviewSnapshot : undefined});
-	} else if (type==='protection') updateViewClock=renderProtection(root,{draft,clock,savedWindow,savedProtection:saved().protection,locked:locked('protection'),changed,live,isCurrent,pendingCredential,recoveryReason:liveProtectionRecovery});
+	} else if (type==='protection') updateViewClock=renderProtection(root,{draft,clock,savedWindow,savedProtection:saved().protection,locked:locked('protection'),changed,live,isCurrent,pendingCredential,recoveryReason:liveProtectionRecovery,
+		loadClosedPeriods:live?options=>request('protection-closed-periods',{options}):undefined});
 	else {
 		updateViewClock=renderEditor(root,{draft,siteId:type==='site'?id:null,groupId:type==='group'?id:null,locked:locked(type==='site'?'sites':'groups'),lockedSite:type==='site' && siteLocked(id),lockedRuleIds,changed,isCurrent,pendingCredential,minuteOfDay:Math.floor(clock%86400/60),dayOfWeek:dayNumber(clock),openGroup:gid => navigate('group',gid),live,snapshot:liveSnapshot,savedConfig:live?saved():undefined,refreshSnapshot:live ? reloadPreviewSnapshot : undefined});
 	}
@@ -281,6 +282,7 @@ async function reviewImport(op,fields,title,retained=false) {
 		if(!unchanged()) throw Error('Settings or draft changed during import. Review the import again.');
 		const {config,notices}=preview, diff=changes(saved(),config), box=el('div');
 		box.append(el('p',retained ? 'Review your edited import against the saved settings. Your draft edits will be kept; nothing is saved yet.' : 'Review how this file differs from the saved settings. Applying it replaces your current draft; nothing is saved yet.'));
+		if(preview.syncSource) box.append(el('p',preview.syncSource==='classic'?'Source: Classic Sync backup.':'Source: website settings backup.'));
 		if(notices.length) box.append(list(notices));
 		box.append(diff.length ? list(diff.map(d=>d.text)) : el('p','No changes from the saved settings.'));
 		if(!await dialog(title,box,retained?'Keep edited draft':'Use as draft')) return;
@@ -333,18 +335,19 @@ function renderGeneral(root) {
 	});
 	files.append(fileLabel,textLabel,inspect,passwordLabel,exportButton); root.append(files);
 	const sync=el('section',undefined,'card stack');
-	sync.append(el('h2','Browser sync'),el('p','Review a synced configuration as a draft. Upload only the current saved settings; unsaved edits are not included.'));
+	sync.append(el('h2','Browser sync'),el('p','Review a synced configuration as a draft. Upload only the current saved settings; unsaved edits are not included. Classic backups remain available for older installations. If both backups exist, review each before uploading.'));
 	const syncRead=button('Review synced settings',()=>reviewImport('sync-read',{},'Review synced settings'));
+	const classicSyncRead=button('Review Classic synced settings',()=>reviewImport('sync-read',{source:'classic'},'Review Classic synced settings'));
 	const syncWrite=button('Upload saved settings',async()=>{
 		const revision=workspace?.revision;
 		try {
-			if(!await dialog('Upload saved settings to browser sync?',el('p','This replaces the synced configuration with this saved version. Unsaved edits are not included.'),'Upload saved settings')) return;
+			if(!await dialog('Upload saved settings to browser sync?',el('p','This replaces the website settings backup with this saved version. The Classic backup and its counters are kept. Unsaved edits are not included.'),'Upload saved settings')) return;
 			if(!workspace || workspace.revision!==revision || locked('general')) throw Error('Settings or editing permissions changed. Review sync again.');
 			await request('sync-write',{base:revision}); message('Saved settings uploaded to browser sync.');
 		} catch(e) {visibleError(e);}
 	});
-	syncRead.disabled=syncWrite.disabled=readOnly;
-	sync.append(syncRead,syncWrite); root.append(sync);
+	syncRead.disabled=classicSyncRead.disabled=syncWrite.disabled=readOnly;
+	sync.append(syncRead,classicSyncRead,syncWrite); root.append(sync);
 	if(syncAction) {
 		const control=syncAction==='#review-sync'?syncRead:syncWrite;
 		syncAction=null; history.replaceState(null,'',location.pathname+location.search);
@@ -586,7 +589,7 @@ async function save() {
 	const proposed=structuredClone(draft), expected=base;
 	preparingSave=true; updateStatus();
 	try {
-		const issues=[...protectionErrors(proposed.protection,{legacyOptions:proposed.legacy?.options}),...validateRules(proposed)]; if(issues.length) throw Error(issues.join('\n'));
+		const issues=[...protectionErrors(proposed.protection,live?undefined:{legacyOptions:proposed.legacy?.options}),...validateRules(proposed)]; if(issues.length) throw Error(issues.join('\n'));
 		refreshRuleLocks();
 		const reason=draftLockReason(diff); if(reason) throw Error(`${reason} Your draft is retained.`);
 		const others=diff.reduce((count,d)=>count+Number(!d.surfaces.includes('protection')),0);

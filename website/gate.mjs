@@ -47,27 +47,38 @@ function render(info) {
       primary('');
       text('title',`${info.name} is blocked`);
       text('reason',info.nextTime == null ? 'There is no known time when all current restrictions will clear.' : info.nextTimeIsLowerBound ? `Under current restrictions, access cannot return before ${date(info.nextTime)}. Overlapping restrictions may delay it further.` : `Next possible access: ${date(info.nextTime)}.`);
-      text('hint',info.bindings.length > 1 ? 'All listed restrictions must clear before you can return.' : '');
+      text('hint',[info.bindings.length > 1 ? 'All access-blocking restrictions must clear before you can return.' : '',
+        info.filterMayDelayAccess ? 'Firefox must still check whether the page supports filters. An unavailable filter may delay your return.' : ''].filter(Boolean).join(' '));
       break;
     case 'click':
       text('title',info.repeat ? `Time for a break from ${info.name}` : `Before entering ${info.name}`);
-      text('reason',`${info.gateNames.join(' + ') || 'Entry delay'}: waiting for your click.`);
-      text('hint','The countdown has not started. Waiting here does not use your allowances.');
-      primary('start',`Start ${duration(info.waitSeconds)} wait`);
+      if (!info.waitReady) {
+        text('reason',`${info.gateNames.join(' + ') || 'Entry delay'}: waiting for matching tabs to finish loading and be gated.`);
+        text('hint',info.autoStart || info.startRequested ? `The countdown will start automatically when the matching gates are ready${info.requireFocus ? ' and a matching gate tab is focused' : ''}.` : 'You can start the countdown once the matching gates are ready.');
+        primary('');
+      } else if (info.autoStart || info.startRequested) {
+        text('reason',`${info.gateNames.join(' + ') || 'Entry delay'}: the countdown will start when a matching gate tab is focused.`);
+        text('hint','Waiting here does not use your allowances.');
+        primary('');
+      } else {
+        text('reason',`${info.gateNames.join(' + ') || 'Entry delay'}: waiting for your click.`);
+        text('hint','The countdown has not started. Waiting here does not use your allowances.');
+        primary('start',`Start ${duration(info.waitSeconds)} wait`);
+      }
       break;
     case 'waiting':
       primary('');
       text('title',`Waiting for ${info.name}`);
-      text('reason',info.gateNames.join(' + ') || 'Access will be checked when the wait finishes.');
+      text('reason',info.waitReady ? info.gateNames.join(' + ') || 'Access will be checked when the wait finishes.' : 'Countdown paused until all matching tabs have been gated.');
       $('clock').hidden = false;
       text('clock',time(info.waitSeconds));
       text('hint',`${info.requireFocus ? 'Keep a matching gate tab focused; switching away cancels this wait.' : 'The timer continues even when you switch away.'} ${info.autoContinue ? 'Your page returns automatically when the wait finishes.' : 'You will be asked to Continue after the wait.'} Your usage allowances are unchanged.`);
       break;
     case 'continue':
       text('title','Wait complete');
-      text('reason',`Continue to ${info.name} when you are ready.`);
+      text('reason',info.waitReady ? `Continue to ${info.name} when you are ready.` : 'Waiting for matching tabs to finish loading and be gated.');
       text('hint','All other restrictions will be checked again before returning to your page.');
-      primary('continue','Continue');
+      primary(info.waitReady ? 'continue' : '', 'Continue');
       break;
     default:
       primary('');
@@ -75,13 +86,21 @@ function render(info) {
       text('reason','Returning to your original page…');
       text('hint','If Firefox cannot return automatically, enter the original address in the address bar.');
   }
-  $('blocks').hidden = !info.bindings.length;
+  $('blocks').hidden = !info.bindings.length && !info.filterBindings.length;
+  text('blocks-title',info.filterBindings.length ? 'Current restrictions' : 'Why access is blocked');
   $('bindings').replaceChildren(...info.bindings.map(binding => {
     const li = document.createElement('li');
     li.textContent = binding.name + (binding.nextTime == null ? binding.kind === 'block' ? ' — blocked all day, every day' : ' — no known reset while here' : ` — clears ${date(binding.nextTime)}`);
+    if (binding.filterFallback) li.append(` · ${binding.filterFallback} filter unavailable; access is blocked instead.`);
     if (binding.kind === 'budget' && info.budgets.some(b => b.id === binding.id && b.method === 'regen' && b.balance === 0 && b.nextTime == null)) {
       li.append(' · To earn time back, close this tab or go to a site outside this allowance.');
     }
+    return li;
+  }), ...info.filterBindings.map(binding => {
+    const li = document.createElement('li');
+    const effect = `${binding.filter}${binding.muted ? ' and mute' : ''}`;
+    const availability = info.filterCapabilityUnknown ? 'filter effect, availability not yet confirmed' : 'filter effect only';
+    li.textContent = `${binding.name} — ${effect} (${availability})${binding.nextTime == null ? ', no known end' : ` until ${date(binding.nextTime)}`}`;
     return li;
   }));
   $('balances').hidden = !info.budgets.length;

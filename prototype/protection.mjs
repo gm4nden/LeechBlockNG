@@ -19,7 +19,7 @@ function detail(id, label, locked) {
 	const body = element('fieldset',undefined,'ed-detail-body'); body.disabled=locked; body.setAttribute('aria-labelledby',name.id);
 	disclosure.append(summary,body); return {disclosure,body,value};
 }
-export function renderProtection(root, {draft,clock,savedWindow,locked,changed,live = false,savedProtection,isCurrent=()=>true,pendingCredential=()=>{},recoveryReason}) {
+export function renderProtection(root, {draft,clock,savedWindow,locked,changed,live = false,loadClosedPeriods,savedProtection,isCurrent=()=>true,pendingCredential=()=>{},recoveryReason}) {
 	const p = draft.protection;
 	const section = element('div',undefined,'ed-root');
 	const setting = element('div',undefined,'stack');
@@ -72,12 +72,15 @@ export function renderProtection(root, {draft,clock,savedWindow,locked,changed,l
 	});
 	access.body.append(modeLabel,element('p',live?'A challenge adds a step before viewing or editing settings. Passing it never opens a closed editing window.':'A challenge adds a step before editing. It never opens a closed editing window. Use a sample password, not a real one. Reloading or moving the editing clock locks settings again.','ed-hint'),passwordRow,feedback);
 
+	let closedPeriods, policyError='';
 	function summarize() {
 		access.value.textContent=select.selectedOptions[0].textContent;
 		const selected=Object.keys(SURFACES).filter(key=>p.surfaces.includes(key));
 		surfaces.value.textContent=selected.length===Object.keys(SURFACES).length ? 'All settings (including browser pages)' :
 			selected.map(key=>SURFACES[key]).join(', ') || 'None';
-		const problems = protectionErrors(p,{legacyOptions:draft.legacy?.options}); errors.textContent = problems.join(' ');
+		const problems=protectionErrors(p,live?{closedPeriods}:{legacyOptions:draft.legacy?.options});
+		if(policyError) problems.push(policyError);
+		errors.textContent=problems.join(' ');
 		const state=problems.length ? null : windowState(p,clock);
 		outcome.textContent=state && state.label!==savedWindow.label ? `After saving: ${state.label}.` : '';
 		if(state && !state.open && savedWindow.open) outcome.textContent+=' Saving will lock the selected settings now.';
@@ -89,5 +92,10 @@ export function renderProtection(root, {draft,clock,savedWindow,locked,changed,l
 	if (recoveryReason) section.append(element('p',`${recoveryReason} Repair the editing windows or their protected settings, then save Protection separately. The settings challenge and all website restrictions remain in force.`,'setting-help'));
 	if (locked) section.append(element('p','Read-only. Unlock settings or return during an editing window to make changes.','ed-locked'));
 	section.append(setting,windows,surfaces.disclosure,access.disclosure,errors); root.replaceChildren(section); summarize();
+	if(loadClosedPeriods) loadClosedPeriods(draft.legacy?.options).then(periods=>{
+		if(section.isConnected) {closedPeriods=periods; summarize();}
+	},error=>{
+		if(section.isConnected) {policyError=error.message; summarize();}
+	});
 	return nextClock=>{clock=nextClock; if(savedProtection) savedWindow=windowState(savedProtection,clock); summarize();};
 }

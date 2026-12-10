@@ -4,6 +4,8 @@ import {readFileSync} from 'node:fs';
 import {createContext,runInContext,constants} from 'node:vm';
 import {webcrypto} from 'node:crypto';
 import {createEngine} from '../prototype/simulation.mjs';
+import {legacyFixedStart} from '../prototype/simulation-time.mjs';
+import {withCurrentAccess} from '../prototype/workspace.mjs';
 
 const root='moz-extension://compat-test/';
 const target='https://limits.example/article';
@@ -31,13 +33,13 @@ const scripts=['common.js','background.js','website/background-entry.js'].map(na
 
 // Execute the actual classic background and installed bridge. Only Firefox
 // observations, storage, toolbar effects and hosted HTTP replies are faked.
-async function launch(t,saved,tabs=[tab()]) {
+async function launch(t,saved,tabs=[tab()],synced={}) {
   const records=new Map(tabs.map(raw=>[raw.id,structuredClone(raw)]));
   const badges=new Map(), titles=new Map(), messages=[], requests=[], warnings=[];
-  const storage={async get(keys){if(keys==null)return structuredClone(saved);const selected=typeof keys==='string'?[keys]:keys;return Object.fromEntries(selected.filter(k=>Object.hasOwn(saved,k)).map(k=>[k,structuredClone(saved[k])]));},async set(patch){Object.assign(saved,structuredClone(patch));},async remove(keys){for(const key of keys)delete saved[key];}};
+  const area=records=>({async get(keys){if(keys==null)return structuredClone(records);const selected=typeof keys==='string'?[keys]:keys;return Object.fromEntries(selected.filter(k=>Object.hasOwn(records,k)).map(k=>[k,structuredClone(records[k])]));},async set(patch){Object.assign(records,structuredClone(patch));},async remove(keys){for(const key of keys)delete records[key];}});
   const browser={
     runtime:{id:'compat-test',getURL:path=>path==='website/service.mjs'?new URL('../website/service.mjs',import.meta.url).href:root+path,onMessage:signal(),async getPlatformInfo(){return {os:'win'};}},
-    storage:{local:storage,sync:{async get(){return {};},async set(){},async remove(){}},managed:{async get(){return {};}}},
+    storage:{local:area(saved),sync:area(synced),managed:{async get(){return {};}}},
     i18n:{getMessage:()=>''}, action:{setPopup(){},setIcon(){},setBadgeBackgroundColor(){},setBadgeText({tabId,text}){badges.set(tabId,text);},setTitle({tabId,title}){titles.set(tabId,title);}},
     tabs:{onCreated:signal(),onUpdated:signal(),onActivated:signal(),onRemoved:signal(),onDetached:signal(),onAttached:signal(),onReplaced:signal(),
       async query(filter){return [...records.values()].filter(raw=>!filter?.active || raw.active).map(raw=>structuredClone(raw));},
@@ -69,6 +71,81 @@ async function launch(t,saved,tabs=[tab()]) {
     async flushHosted(){await new Promise(setImmediate);await runInContext('gSiteListUpdates',context);},
     async persist(){await api.repo.persist(api.live.checkpoint());}};
 }
+
+const editorOp=(profile,op,fields={})=>profile.send({type:'website-settings',op,...fields},'website/settings.html');
+
+test('a live Classic Sync store remains the startup source with counters when a second profile upgrades after a website upload',async t=>{
+  clock(t);
+  const synced=profile({sync:true}),initial=structuredClone(synced);
+  const first=await launch(t,{sync:true},[],synced);
+  assert.equal(first.api.live.checkpoint().budgets[ruleId(1)].spent,600_000);
+  assert.equal((await editorOp(first,'sync-read')).syncSource,'classic');
+  await editorOp(first,'sync-write',{base:first.api.repo.revision()});
+  assert.deepEqual(Object.fromEntries(Object.keys(initial).map(k=>[k,synced[k]])),initial);
+  // This profile was still on Classic with only sync:true stored locally. It
+  // continued tracking usage and editing options before installing the redesign.
+  synced.timedata1=usage(1450,750,300,1800);
+  synced.timedata2=usage(1000,590,10,20);
+  synced.setName2='Later Classic set';
+  const secondLocal={sync:true},second=await launch(t,secondLocal,[],synced);
+  const cp=second.api.live.checkpoint(),stats=await second.stats();
+  assert.equal(cp.budgets[ruleId(1)].spent,750_000);
+  assert.equal(stats.options.timedata1[1],1450);
+  assert.equal(stats.options.timedata2[1],1000);
+  assert.equal(stats.options.timedata2[3],590);
+  assert.equal(second.api.repo.config().legacy.options.setName2,'Later Classic set');
+  const website=await editorOp(second,'sync-read');
+  assert.equal(website.syncSource,'website');
+  assert.notEqual(website.config.legacy.options.setName2,'Later Classic set');
+  await assert.rejects(editorOp(second,'sync-write',{base:second.api.repo.revision()}),/Review/);
+  const classic=await editorOp(second,'sync-read',{source:'classic'});
+  assert.equal(classic.syncSource,'classic');
+  assert.equal(classic.config.legacy.options.setName2,'Later Classic set');
+  await editorOp(second,'sync-write',{base:second.api.repo.revision()});
+  assert.equal(synced.setName2,'Later Classic set');
+  assert.deepEqual(synced.timedata1,usage(1450,750,300,1800));
+  assert.deepEqual(synced.timedata2,usage(1000,590,10,20));
+});
+
+test('restoring a raw Classic Sync credential with literal backslash-n permits the same unlock after saving',async t=>{
+  clock(t);
+  const password='literal\\ncredential',synced={numSets:'1',sites1:'raw.example',times1:'0000-2400',oa:'1',password,ora:'9',orp:'override\\ncredential',passwordSetSpec1:'block\\ncredential'};
+  const dest=await launch(t,{},[],synced);
+  const plan=await editorOp(dest,'sync-read',{source:'classic'});
+  assert.equal(plan.config.legacy.options.password,password);
+  assert.equal(plan.config.legacy.options.orp,synced.orp);
+  assert.equal(plan.config.legacy.options.passwordSetSpec1,synced.passwordSetSpec1);
+  const {importId,base}=await editorOp(dest,'accept-import',{candidate:plan.candidate});
+  await editorOp(dest,'commit',{base,draft:plan.config,importId});
+  await editorOp(dest,'lock');
+  assert.equal((await editorOp(dest,'load')).workspace,null);
+  await assert.rejects(editorOp(dest,'unlock',{value:'literal\ncredential'}),/challenge did not match/);
+  const unlocked=await editorOp(dest,'unlock',{value:password});
+  assert.equal(unlocked.workspace.config.legacy.options.password,password);
+});
+
+test('failed inspection of a redacted website backup cannot authorize replacement or invalidate an already inspected Classic version',async t=>{
+  clock(t);
+  const synced={},source=await launch(t,profile({oa:'1',password:'source-password'}),[],synced);
+  await editorOp(source,'unlock',{value:'source-password'});
+  await editorOp(source,'sync-write',{base:source.api.repo.revision()});
+  Object.assign(synced,{numSets:'1',sites1:'valid-classic.example',times1:'0000-2400'});
+  const dest=await launch(t,{},[],synced);
+  assert.equal((await editorOp(dest,'sync-read',{source:'classic'})).syncSource,'classic');
+  const backup=structuredClone(synced);
+  await assert.rejects(editorOp(dest,'sync-read'),/access credential/);
+  await assert.rejects(editorOp(dest,'sync-write',{base:dest.api.repo.revision()}),/Review/);
+  assert.deepEqual(synced,backup);
+  // A source which can read the backup replaces it with a valid, unprotected
+  // configuration. The destination may now inspect it and upload; it need not
+  // discard or repeat its independent successful Classic comparison.
+  await editorOp(source,'sync-read',{source:'classic'});
+  await source.classicSave({oa:'0',password:''});
+  await editorOp(source,'sync-write',{base:source.api.repo.revision()});
+  assert.equal((await editorOp(dest,'sync-read')).syncSource,'website');
+  await editorOp(dest,'sync-write',{base:dest.api.repo.revision()});
+  assert.equal(synced.sites1,'valid-classic.example');
+});
 
 test('mixed toolbar and popup/shortcut allowance commands select the actual limiting owner',async t=>{
   const time=clock(t);
@@ -145,6 +222,136 @@ test('native lifetime and current balance survive reconfigure, background restar
   assert.equal(view.options.timedata1[0],trackingStart);
   assert.equal(view.options.timedata1[1],2,'reset Classic statistics supersede the retired native total');
   assert.equal(view.native[1].balance,2689,'resetting statistics is independent of allowance consumption');
+});
+
+const retirementProfile=extra=>profile({
+  sites1:'unrelated.example',disable1:true,countAllowed2:false,countFocus2:false,limitMins2:'40',rollover2:false,
+  timedata2:usage(900,0,0,2400),...extra
+});
+async function restoreVersion(p,revision) {
+  const historical=p.api.repo.status(99,true).workspace.versions.find(v=>v.revision===revision).config;
+  const draft=withCurrentAccess(historical,p.api.repo.config());
+  await p.send({type:'website-settings',op:'commit',base:p.api.repo.revision(),draft,allowLossy:true},'website/settings.html');
+}
+async function openArticle(p) {
+  p.records.set(1,tab());
+  p.browser.tabs.onCreated.emit(tab());
+  await p.tickClassic();
+  await p.tickClassic(); // The first Classic poll recognizes the URL; the next opens its usage clock.
+}
+
+test('restoring a removed Classic-owned version reinstates lifetime and rollover counters after restart',async t=>{
+  const time=clock(t),saved=retirementProfile({rollover2:true,timedata2:usage(900,600,120,1800)});
+  let p=await launch(t,saved);
+  assert.equal(p.context.gLegacySets.has(2),false);
+  await p.classicSave({closeTab2:true});const classicVersion=p.api.repo.revision();
+  assert.equal(p.context.gLegacySets.has(2),true);
+  time.advance(180);await p.tickClassic();
+  const tracked=(await p.stats()).options.timedata2;
+  assert.equal(tracked[1],1080);
+  assert.equal(tracked[3],780);
+  await p.classicSave({numSets:'1'});
+  assert.equal(p.context.gNumSets,1);
+  await p.api.live.stop();p=await launch(t,saved,[]);
+  await restoreVersion(p,classicVersion);
+  const restored=await p.stats();
+  assert.equal(restored.native[2],undefined);
+  assert.deepEqual(Array.from(restored.options.timedata2),Array.from(tracked));
+  // An ordinary save while Classic owns the row must not replay an older archive.
+  await openArticle(p);time.advance(60);await p.tickClassic();
+  await p.classicSave({setName2:'Restored Classic'});
+  assert.equal((await p.stats()).options.timedata2[3],840);
+});
+
+for(const restore of ['live conversion','History after deletion']) test(`the current Classic hourly period supersedes a retired daily debit: ${restore}`,async t=>{
+  const time=clock(t);
+  const dailyOffset=legacyFixedStart({period:1440},date)+86_400_000 <= (periodStart+3900)*1000?12:0;
+  const dayStart=legacyFixedStart({period:1440,offset:dailyOffset*60},date)/1000;
+  const saved=retirementProfile({limitPeriod2:'86400',limitOffset2:String(dailyOffset),timedata2:[dayStart-86400,1800,dayStart,1200,0,0,1200,dayStart+86400,0]});
+  const p=await launch(t,saved,[]);
+  assert.equal(p.api.live.checkpoint().budgets[ruleId(2)].spent,1200_000);
+  await p.classicSave({limitPeriod2:'3600',closeTab2:true});
+  assert.equal(p.context.gLegacySets.has(2),true);
+  const classicVersion=p.api.repo.revision();
+  time.advance(periodStart+3600-time.now()/1000);
+  await openArticle(p);time.advance(300);await p.tickClassic();
+  assert.equal((await p.stats()).options.timedata2[3],300);
+  if(restore==='History after deletion') {
+    await p.classicSave({numSets:'1'});
+    await restoreVersion(p,classicVersion);
+    assert.equal((await p.stats()).options.timedata2[3],300,'Classic history keeps the sampled hourly debit');
+  }
+  await p.classicSave({closeTab2:false});
+  const restored=await p.stats();
+  assert.equal(restored.native[2].balance,2100,'the daily debit is not part of the current hour');
+  assert.equal(restored.options.timedata2[1],2100);
+});
+
+test('a removed Classic block with no current allowance retains the known retired native debit conservatively',async t=>{
+  const time=clock(t),p=await launch(t,retirementProfile({timedata2:usage(900,600,0,1800)}),[]);
+  await p.classicSave({limitMins2:'',limitPeriod2:'',times2:'0000-0001',closeTab2:true});
+  assert.equal(p.context.gLegacySets.has(2),true);
+  await openArticle(p);time.advance(180);await p.tickClassic();
+  await p.classicSave({numSets:'1'});
+  await restoreVersion(p,0);
+  const restored=await p.stats();
+  assert.equal(restored.native[2].balance,1800,'no current allowance sample can establish a replacement debit');
+  assert.equal(restored.options.timedata2[1],1080);
+});
+
+test('History retains the sampled usage of a removed set that was always Classic-owned',async t=>{
+  const time=clock(t),p=await launch(t,retirementProfile({closeTab2:true}),[]);
+  assert.equal(p.context.gLegacySets.has(2),true);
+  await openArticle(p);time.advance(180);await p.tickClassic();
+  const tracked=(await p.stats()).options.timedata2;
+  assert.equal(tracked[3],180);
+  await p.classicSave({numSets:'1'});
+  await restoreVersion(p,0);
+  assert.deepEqual(Array.from((await p.stats()).options.timedata2),Array.from(tracked));
+});
+
+test('deleting a Classic allowance samples its current budget even after the native timer changed to a block',async t=>{
+  const time=clock(t),p=await launch(t,retirementProfile(),[]);
+  assert.equal(p.api.repo.config().rules.find(r=>r.id===ruleId(2)).kind,'budget');
+  await p.classicSave({limitMins2:'',limitPeriod2:'',times2:'0000-0001'});
+  assert.equal(p.api.repo.config().rules.find(r=>r.id===ruleId(2)).kind,'block');
+  await p.classicSave({limitMins2:'40',limitPeriod2:'3600',times2:'',closeTab2:true});
+  assert.equal(p.context.gLegacySets.has(2),true);
+  await openArticle(p);time.advance(180);await p.tickClassic();
+  assert.equal((await p.stats()).options.timedata2[3],180);
+  await p.classicSave({numSets:'1'});
+  await restoreVersion(p,0);
+  const restored=await p.stats();
+  assert.equal(restored.native[2].balance,2220);
+  assert.equal(restored.options.timedata2[1],1080);
+});
+
+for(const owner of ['Classic','native']) for(const expired of [false,true]) test(`a retired +30 minute Classic clock sample ${expired?'expires':'remains charged'} at the real half-hour when restored to ${owner}`,async t=>{
+  const time=clock(t),saved=retirementProfile({rollover2:true,timedata2:usage(900,0,120,2400)});
+  let p=await launch(t,saved,[]);
+  await p.classicSave({clockOffset:'30',closeTab2:true});
+  assert.equal(p.context.gLegacySets.has(2),true);
+  const classicVersion=p.api.repo.revision();
+  time.advance(600);await openArticle(p);time.advance(300);await p.tickClassic();
+  const sampled=(await p.stats()).options.timedata2;
+  assert.equal(sampled[2],periodStart);assert.equal(sampled[3],300);
+  assert.equal(sampled[7],periodStart+3600);
+  await p.classicSave({numSets:'1'});
+  await p.api.live.stop();
+  time.advance(expired?600:240); // 14:35 or 14:29 real time
+  p=await launch(t,saved,[]);
+  await restoreVersion(p,owner==='Classic'?classicVersion:0);
+  const restored=await p.stats();
+  assert.equal(restored.options.timedata2[1],1200);
+  if(owner==='Classic') {
+    assert.equal(restored.options.timedata2[2],expired?periodStart+3600:periodStart);
+    assert.equal(restored.options.timedata2[3],expired?0:300);
+    assert.equal(restored.options.timedata2[5],expired?2100:sampled[5]);
+    assert.equal(restored.options.timedata2[6],expired?2400:2100);
+    assert.equal(restored.options.timedata2[7],expired?periodStart+7200:periodStart+3600);
+  } else {
+    assert.equal(p.api.live.checkpoint().budgets[ruleId(2)].spent,expired?0:300_000);
+  }
 });
 
 test('lockdown uses the longest enabled overlapping expiry, ignoring a disabled converted set',async t=>{

@@ -1,4 +1,4 @@
-import {changes,withCurrentAccess} from '../prototype/workspace.mjs';
+import {changes,withCurrentAccess,classicClosedPeriods} from '../prototype/workspace.mjs';
 import {migrateLegacy,parseImport,exportSettings} from './migration.mjs';
 import {createRepository} from './repository.mjs';
 import {createSyncTransfer} from './sync.mjs';
@@ -9,7 +9,7 @@ const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 // A classic edit must not reset already edited website rules just because the
 // classic projection still contains their original defaults. Reconcile by ID
 // and only copy fields actually changed in that editor.
-function mergeClassic(before,after,current) {
+function mergeClassic(before,after,current,losses) {
   const mergeMembers=(a,b,c)=>{
     const previous=new Set(a), next=new Set(b);
     if(previous.size===next.size && a.every(id=>next.has(id))) return c;
@@ -65,6 +65,7 @@ function mergeClassic(before,after,current) {
     after={...after,legacy,rules:after.rules.filter(rule=>!ids.has(rule.id) && !deleted.has(rule.id))};
   }
   const config={...current,legacy:after.legacy};
+  const removed=new Set();
   for(const k of ['rules','sites']) {
     const old=new Map(before[k].map(item=>[item.id,item])),next=new Map(after[k].map(item=>[item.id,item])),existing=new Map(current[k].map(item=>[item.id,item]));
     const referenced=id=>config.rules.some(r=>r.members.includes(id));
@@ -72,6 +73,11 @@ function mergeClassic(before,after,current) {
       if(!next.has(item.id)) return item;
       if(k==='sites' && !after.rules.some(r=>r.members.includes(item.id)) && referenced(item.id)) return item;
       return merge(old.get(item.id),next.get(item.id),item);
+    }).filter(item=>{
+      if(k!=='rules' || item.members.length) return true;
+      removed.add(item.id);
+      losses.push(`Membership conflict: ${item.name} has no websites left after combining Website and Classic edits. Saving will remove this restriction. Cancel to choose its websites in Website settings or revise the Classic list.`);
+      return false;
     });
     const added=after[k].filter(item=>!existing.has(item.id) && (!old.has(item.id) || (k==='rules'?classic.has(item.id):referenced(item.id))));
     config[k]=[...remaining,...added];
@@ -81,6 +87,7 @@ function mergeClassic(before,after,current) {
       config.rules=config.rules.map(r=>next.has(r.id)?ordered.shift():r);
     }
   }
+  if(removed.size) config.legacy={...config.legacy,order:config.legacy.order.filter(id=>!removed.has(id))};
   return config;
 }
 
@@ -151,7 +158,17 @@ function carryClassicValues(before,after,current,options,compile) {
         // a period edit. Compare offsets modulo the resulting Classic period.
         const normalize=offset=>((offset%period)+period)%period;
         const offset=normalize(rule.offset??0), archived=normalize(Number(options['limitOffset'+n] || 0)*60);
-        carry('Reset offset',['limitOffset'],offset,archived,offset%60===0?{limitOffset:offset?String(offset/60):''}:null);
+        if(offset!==archived && unchanged(['limitOffset'])) {
+          // A whole-hour shift can reduce to a fractional hour, for example
+          // +2h is 30 minutes modulo a 90-minute period. At most 60 period
+          // shifts are needed to find an equivalent whole-hour encoding.
+          let fields=null;
+          for(let i=0;i<60;i++) {
+            const minutes=offset+i*period;
+            if(minutes%60===0) {fields={limitOffset:minutes?String(minutes/60):''};break;}
+          }
+          carry('Reset offset',['limitOffset'],offset,archived,fields);
+        }
       }
       field('Rollover','rollover',Boolean(rule.rollover),Boolean(old?.rollover));
       if(rule.method!=='fixed' || Boolean(rule.legacyPeriod)!==Boolean(old?.legacyPeriod) || rule.grants?.length) lost.add('Replenishment method and grants');
@@ -247,7 +264,7 @@ function classicDraft(current,previous,raw,compile,now) {
   let after=migrateLegacy(effective,{previous:current,source:'profile',now});
   const losses=carryClassicValues(before.config,after.config,current,effective,compile);
   if(losses.length || current.rules.some(r=>r.legacySet && !after.config.rules.some(a=>a.id===r.id))) after=migrateLegacy(effective,{previous:current,source:'profile',now});
-  const draft=mergeClassic(before.config,after.config,current);
+  const draft=mergeClassic(before.config,after.config,current,losses);
   const notices=after.notices.filter(notice=>{
     const set=/^Block set (\d+) \(/.exec(notice)?.[1];
     return !set || draft.legacy.sets.includes(Number(set));
@@ -288,16 +305,19 @@ export async function connectWebsite(browser,classic) {
     previews.set(actor,{candidate,base,config,notices,retainedId});
     return {candidate,config,notices};
   }
-  function inspectImport(actor,text){
+  function inspectImport(actor,text,source){
     repo.denyAccess(actor);
-    const base=repo.revision(), plan=parseImport(text,{previous:repo.config(),now:Date.now()});
+    const base=repo.revision(), plan=parseImport(text,{previous:repo.config(),now:Date.now(),classicSync:source==='classic',effectiveLegacyOptions:classic.effectiveOptions});
     return previewImport(actor,base,plan.config,plan.notices);
   }
   function reviewRetainedImport(actor,importId,base,draft) {
     repo.denyAccess(actor);
     const plan=imported.get(actor);
-    if(!plan || plan.candidate!==importId) throw Error('This retained import is no longer available for review. Import the original settings again.');
+    if(plan && plan.candidate!==importId) throw Error('A different import is staged. Review the current draft again.');
     if(base!==repo.revision()) throw Error('Settings changed in another editor. Review the retained import again.');
+    // Session storage survives leaving Settings or restarting the background.
+    // Reinspect the entire edited draft as a new file; the old ID grants nothing.
+    if(!plan) return inspectImport(actor,exportSettings(draft,{includePasswords:true}));
     // History rebases credentials onto current access, but may not introduce
     // any other changes to the archive that was originally inspected.
     const config=base===plan.base?plan.config:withCurrentAccess(plan.config,repo.config());
@@ -387,9 +407,14 @@ export async function connectWebsite(browser,classic) {
         if(imported.get(actor)?.candidate===msg.importId) imported.delete(actor);
         if(previews.get(actor)?.retainedId===msg.importId) previews.delete(actor);
         return;
+      case 'protection-closed-periods': {
+        repo.denyAccess(actor);
+        const options=classic.effectiveOptions ? classic.effectiveOptions({legacy:{options:msg.options}}) : msg.options;
+        return options ? classicClosedPeriods(options) : [];
+      }
       case 'inspect-conversion':return repo.inspect(actor,msg.draft);
       case 'export':repo.denyAccess(actor);return exportSettings(repo.config(),{includePasswords:msg.includePasswords===true});
-      case 'sync-read':return inspectImport(actor,await sync.read(actor));
+      case 'sync-read':return sync.read(actor,(text,source)=>({...inspectImport(actor,text,source),syncSource:source}),msg.source);
       case 'sync-write':{
         const authorize=()=>{if(msg.base!==repo.revision()) throw Error('Settings changed. Review them before syncing.');repo.authorize(actor,[{entity:'general',surfaces:['general']}]);};
         authorize();return sync.write(actor,await exportSettings(repo.config()),authorize);

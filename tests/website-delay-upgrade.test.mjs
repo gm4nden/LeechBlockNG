@@ -42,7 +42,7 @@ test('the preceding-build file restores Website edits and never revives a delete
 
 test('the preceding-build synced document restores the same rules and retains matching local balances',async()=>{
   const sync=createSyncTransfer({get:async()=>structuredClone(fixture.sync)});
-  const restored=parseImport(await sync.read(7),{previous:before,now});
+  const restored=await sync.read(7,text=>parseImport(text,{previous:before,now}));
   expectRestored(restored);
   const engine=createEngine(before,{start:now,checkpoint:fixture.checkpoint}).reconfigure(restored.config);
   assert.equal(engine.seeds()[rule(before,3).id].spent,12.5);

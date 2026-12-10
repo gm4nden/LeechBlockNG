@@ -103,9 +103,13 @@ export function nextScheduleChange(schedule, time) {
 export function legacyFixedStart(rule, time) {
   const period = Math.round(Number(rule.period) * MINUTE);
   if (!(period > 0 && Number.isFinite(period))) return null;
+  // Retired Classic allowances may use an additional user clock offset.
+  // Store their boundaries in real time, not the shifted Classic epoch.
+  const classicShift = rule.classicClockShift ?? 0;
+  time += classicShift;
   const shift = period <= 60 * MINUTE ? 0
     : Math.round((Number(rule.offset) || 0) * MINUTE) + offset(time) - (period > DAY ? 4 * DAY : 0);
-  return Math.floor((time - shift) / period) * period + shift;
+  return Math.floor((time - shift) / period) * period + shift - classicShift;
 }
 
 export function nextFixedReset(rule, time) {
@@ -117,7 +121,11 @@ export function nextFixedReset(rule, time) {
     if (period > 60 * MINUTE) {
       // The old period identity can change at a DST transition even before
       // the next aligned boundary (including a backward rebase).
-      for (const change of transitions(time, boundary)) if (legacyFixedStart(rule, change) !== current) return change;
+      const shift = rule.classicClockShift ?? 0;
+      for (const shifted of transitions(time + shift, boundary + shift)) {
+        const change = shifted - shift;
+        if (legacyFixedStart(rule, change) !== current) return change;
+      }
     }
     return boundary;
   }

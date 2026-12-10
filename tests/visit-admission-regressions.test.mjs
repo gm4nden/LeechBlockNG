@@ -193,6 +193,80 @@ function delayConfig(...targets) {
   return migrateLegacy(legacyOptions([...partition,{sites:targets.join(' '),...classicDelay}]),{source:'profile',now:start}).config;
 }
 
+// This is the previously converted native mode captured from an older
+// build, rather than a navigation-only set newly assigned to Classic.
+function navigationDelayConfig(schedule=band) {
+  const {file:{config:settings}}=JSON.parse(readFileSync(new URL('./fixtures/website-c85ed78.json',import.meta.url),'utf8'));
+  const delay=settings.rules.find(rule=>rule.legacySet===1);
+  Object.assign(delay,{schedule,seconds:30,requireFocus:false});
+  return {settings,delay};
+}
+
+test('Firefox restoring a navigation-only gate after an initial about:blank still requires the full wait',async t=>{
+  const {settings}=navigationDelayConfig();
+  const article='https://navigate.example/';
+  const p=await liveFixture(t,settings,[tab(1,'about:blank')]);
+  const restored=gateURL+'#'+encodeURIComponent(JSON.stringify({url:article,media:[]}));
+  p.browser.webNavigation.onBeforeNavigate.emit({tabId:1,frameId:0,url:restored});
+  await p.flush(); // The tab still reports the restore placeholder.
+  await p.browser.tabs.update(1,{url:restored,status:'loading'});
+  p.browser.webNavigation.onCommitted.emit({tabId:1,frameId:0,url:restored});
+  await p.browser.tabs.update(1,{status:'complete'});
+  await p.flush();
+  assertGateTarget(p.url(1),article);
+  const gate=await p.gateAction(1,'status');
+  assert.equal(gate.state,'waiting');
+  assert.equal(gate.waitSeconds,30);
+  await p.step(29);
+  assertGateTarget(p.url(1),article);
+  await p.step(1);
+  assert.equal(p.url(1),article);
+  await p.go(1,article+'other');await p.flush();
+  assert.equal(p.url(1),article+'other','the completed wait admits this host');
+  await p.go(1,outside);await p.flush();
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+});
+
+test('editing the duration of a pending navigation-only delay restarts the wait, not the article',async t=>{
+  const {settings,delay}=navigationDelayConfig([{days:[0,1,2,3,4,5,6],start:'14:00',end:'15:00'}]);
+  const article='https://navigate.example/';
+  const p=await liveFixture(t,settings,[tab(1,article),tab(2,article)]);
+  await p.step(60);
+  assert.equal(p.url(1),article);
+  assert.equal(p.url(2),article);
+
+  // The schedule starting doesn't gate either document, but a true reload
+  // establishes an obligation for just that tab.
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+  await p.step(10);
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,20);
+  const edited=structuredClone(settings);
+  edited.rules.find(rule=>rule.id===delay.id).seconds=60;
+  await p.commit(edited);
+  assertGateTarget(p.url(1),article);
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,60);
+  assert.equal(p.url(2),article,'the edit must not invent a navigation in another tab');
+  await p.step(59);
+  assertGateTarget(p.url(1),article);
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,1);
+  await p.step(1);
+  assert.equal(p.url(1),article);
+
+  await p.go(1,outside);await p.flush();
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+  const inactive=structuredClone(edited);
+  inactive.rules.find(rule=>rule.id===delay.id).schedule=[{days:[0,1,2,3,4,5,6],start:'15:00',end:'16:00'}];
+  await p.commit(inactive);
+  assert.equal(p.url(1),article,'ending the active period releases the gate');
+  await p.commit(edited);
+  assert.equal(p.url(1),article,'the old obligation cannot recur in a new active period');
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+});
+
 test('a shared converted delay admits the physical tab on same-host paths in different websites',async t=>{
   const migrated=migrateLegacy(legacyOptions([
     {sites:'media.example/one',disable:true},
@@ -225,12 +299,14 @@ test('Classic host admission survives exempt departure pages but expires on othe
   await p.step(5);
   assert.equal(p.url(1),watch);
 
-  for (const exempt of ['about:blank','data:text/html,temporary',root+'blocked.html','https://www.proginosko.com/leechblock/']) {
+  for (const exempt of ['about:blank','data:text/html,temporary',root+'blocked.html','https://www.proginosko.com/leechblock/',
+    `view-source:${excluded}`,'view-source:about:blank','view-source:https://www.proginosko.com/leechblock/']) {
     await p.go(1,exempt);await p.flush();
     await p.go(1,watch);await p.flush();
     assert.equal(p.url(1),watch,`Classic exempt page ${exempt} must not revoke the admitted host`);
   }
-  for (const departure of ['about:support','file:///tmp/local.html','moz-extension://other/blocked.html']) {
+  for (const departure of ['about:support','file:///tmp/local.html','moz-extension://other/blocked.html',
+    `view-source:${outside}`,'view-source:file:///tmp/local.html']) {
     await p.go(1,departure);await p.flush();
     await p.go(1,watch);await p.flush();
     assertGateTarget(p.url(1),watch);
@@ -256,6 +332,12 @@ test('preview uses the same Classic-significant non-HTTP host departures',()=>{
   assert.equal(engine.snapshot()[id].state,'waiting');
   engine.advanceTo(start+10000);
   assert.equal(engine.snapshot()[id].state,'allowed');
+  engine.apply({type:'activity',site:id,tab:1,url:`view-source:${excluded}`});
+  engine.apply({type:'activity',site:id,tab:1,url:watch});
+  assert.equal(engine.snapshot()[id].state,'allowed');
+  engine.apply({type:'activity',site:id,tab:1,url:`view-source:${outside}`});
+  engine.apply({type:'activity',site:id,tab:1,url:watch});
+  assert.equal(engine.snapshot()[id].state,'waiting');
 });
 
 // The fallback must preserve behavior, not just a migration flag. Run the

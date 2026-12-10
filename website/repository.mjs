@@ -2,7 +2,7 @@ import {changes,changeLockReason,settingsKey,windowState,withCurrentAccess,prote
 import {validateConfig as validate} from './migration.mjs';
 import {passwordProofs,randomAccessCode} from '../prototype/demo-credentials.mjs';
 import {createEngine,convertCheckpoint} from '../prototype/simulation.mjs';
-import {Budget} from '../prototype/simulation-budget.mjs';
+import {Budget,sameAccounting} from '../prototype/simulation-budget.mjs';
 
 export const STATE='websiteSettingsV1', USAGE='websiteUsageV1';
 export function localSecond(epoch) {
@@ -23,9 +23,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
   const policy=()=>legacyPolicy(config(),clock()) || {};
   const recoveryFor=cfg=>protectionErrors(cfg.protection,{legacyOptions:effectiveLegacyOptions(cfg)})[0] || '';
   function validateCandidate(cfg) {
-    validate(cfg,{allowUnreachable:true});
-    const reason=recoveryFor(cfg);
-    if(reason) fail(reason);
+    validate(cfg,{effectiveLegacyOptions});
   }
   function credential() {
     const p=config().protection, legacy=config().legacy?.options;
@@ -125,9 +123,23 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     const elapsed=cp.elapsedTime ?? cp.time;
     return {rule:old.rule,budget:new Budget(old.rule,elapsed,old.seed,undefined,{offset:cp.time-elapsed,highWater:cp.civilHighWater ?? cp.time}).checkpoint(elapsed)};
   }
+  function classicRules(cfg) {
+    return (cfg.legacy?.sets ?? []).map(n=>({id:'legacy-rule-'+cfg.legacy.options['timerId'+n].toLowerCase(),legacySet:n,members:[],kind:'block'}));
+  }
+  function preferClassic(carried,previous) {
+    // Two debits can be compared only when they describe the same current
+    // period. On an accounting change the actual Classic period is authoritative.
+    return !previous || !sameAccounting(carried.rule,previous) ||
+      previous.legacyStart!==carried.budget.legacyStart || previous.reset!==carried.budget.reset ||
+      previous.spent<=carried.budget.spent;
+  }
   function conversion(draft,cp) {
     let restored=cp;
-    for(const rule of draft.rules) {
+    const nativeIds=new Set(draft.rules.map(r=>r.id));
+    const ownedClassic=new Set(classicRules(config()).map(r=>r.id));
+    // A restored Classic timer has no native rule. Recover its archived data
+    // for the compatibility projection, without replacing an extant owner's row.
+    for(const rule of [...draft.rules,...classicRules(draft).filter(r=>!ownedClassic.has(r.id) && !nativeIds.has(r.id))]) {
       const old=Object.hasOwn(record.retired,rule.id) && record.retired[rule.id]; if(!old) continue;
       const aged=ageRetired(old,cp);
       if(restored===cp) restored=structuredClone(cp);
@@ -136,7 +148,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
         restored.statistics ??= {};
         restored.statistics[rule.id]=aged.statistics[rule.id];
       }
-      for(const [id,s] of Object.entries(aged.sites)) if(s.repeats?.[rule.id]) {
+      for(const [id,s] of Object.entries(aged.sites)) if(nativeIds.has(rule.id) && s.repeats?.[rule.id]) {
         restored.sites[id] ??= {repeats:{}}; restored.sites[id].repeats[rule.id]=s.repeats[rule.id];
       }
     }
@@ -155,26 +167,27 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       }
       if(rule.kind!=='budget' || cp.budgets[rule.id]) continue;
       const carried=classicCheckpoint(rule,cp);if(!carried) continue;
-      if((restored.budgets[rule.id]?.spent ?? -1)>carried.budget.spent) continue;
+      if(!preferClassic(carried,restored.budgets[rule.id])) continue;
       if(restored===cp) restored=structuredClone(cp);
       restored.budgets[rule.id]=carried.budget;
     }
     return convertCheckpoint(restored,draft);
   }
   function sampleLeavingClassic(draft,cp,retired,active) {
-    const classicIds=new Set((draft.legacy?.sets ?? []).map(n=>'legacy-rule-'+draft.legacy.options['timerId'+n].toLowerCase()));
-    for(const [id,old] of Object.entries(record.retired)) {
+    const classicIds=new Set(classicRules(draft).map(r=>r.id));
+    for(const rule of classicRules(config())) {
+      const {id}=rule;
       if(active.has(id) || classicIds.has(id)) continue;
-      const rule=old.config.rules[0];
-      if(!rule.legacySet) continue;
-      const stat=classicStatistics(rule), carried=rule.kind==='budget'?classicCheckpoint(rule,cp):null;
+      const old=Object.hasOwn(record.retired,id)?record.retired[id]:null;
+      const source=old?.config.rules[0] ?? rule;
+      const stat=classicStatistics(source), carried=classicCheckpoint(source,cp);
       if(!stat && !carried) continue;
-      const checkpoint=ageRetired(old,cp);
-      let archivedConfig=old.config;
+      const checkpoint=old?ageRetired(old,cp):{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:{},statistics:{},sites:{}};
+      let archivedConfig=old?.config ?? {sites:[],rules:[rule]};
       if(stat) checkpoint.statistics[id]=stat;
-      if(carried && (checkpoint.budgets[id]?.spent ?? -1)<=carried.budget.spent) {
+      if(carried && preferClassic(carried,checkpoint.budgets[id])) {
         checkpoint.budgets[id]=carried.budget;
-        archivedConfig={...old.config,rules:[carried.rule]};
+        archivedConfig={...archivedConfig,rules:[carried.rule]};
       }
       retired[id]={config:archivedConfig,checkpoint};
     }

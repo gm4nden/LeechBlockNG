@@ -5,6 +5,7 @@ import {passwordProofs} from '../prototype/demo-credentials.mjs';
 
 const MANAGEMENT = /^about:(addons|support|profiles|debugging)(?:[?#]|$)/i;
 const webPage = url => typeof url === 'string' && /^https?:\/\//i.test(url);
+const scriptablePage = url => webPage(url) || typeof url === 'string' && /^file:\/\//i.test(url);
 // Reader View is matched against the article, but the gate must restore the
 // actual Firefox tab address rather than silently exit Reader View.
 function matchingURL(url) {
@@ -12,10 +13,10 @@ function matchingURL(url) {
   const article = new URL(url).searchParams.get('url');
   return webPage(article) ? article : url;
 }
-const targetPage = url => webPage(matchingURL(url)) || typeof url === 'string' && MANAGEMENT.test(url);
+const targetPage = url => scriptablePage(matchingURL(url)) || typeof url === 'string' && MANAGEMENT.test(url);
 const gateSessionKey = 'website-gate-match-v1', muteSessionKey = 'website-filter-mute-v1';
 const gates = new Set(['click', 'waiting', 'continue']);
-const fields = ['url', 'title', 'referrer', 'text', 'matchKey', 'metadataUnknown', 'visitPending', 'private', 'focused', 'audio', 'gated', 'waitGate'];
+const fields = ['url', 'title', 'referrer', 'text', 'matchKey', 'metadataUnknown', 'visitPending', 'waitPending', 'private', 'focused', 'audio', 'gated', 'waitGate'];
 const timeText = seconds => {
   const n = Math.max(0, Math.ceil(seconds));
   const m = Math.floor(n / 60), s = String(n % 60).padStart(2, '0');
@@ -96,32 +97,43 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     tab.documentId = tab.replacedDocumentId = tab.readerDocumentId = tab.readerKey = null;
     tab.gateProof = tab.pendingGateProof = null;
     tab.returnedFromGate = tab.handoff = false;
-    tab.readerArticle = tab.readerSwitch = tab.resume = tab.filterFailedTarget = null;
+    tab.readerArticle = tab.readerSwitch = tab.resume = tab.filterFailedTarget = tab.filterSupportedTarget = null;
     tab.ownCommit = null;
+    tab.readerPreviousTitle = null;
     if (tab.filter) tab.filter.documentUrl = null;
   }
-  function observeUrl(tab, url) {
+  function observeUrl(tab, url, sameDocument = false) {
     if (url == null || tab.url === url) return;
     const previousGate = tab.gate;
     const nextGate = decodeGate(gateURL, url);
     const sameTarget = matchingURL(previousGate?.url ?? tab.url) === matchingURL(nextGate?.url ?? url);
     const wasReader = !previousGate && matchingURL(tab.url) !== tab.url;
     const isReader = !nextGate && matchingURL(url) !== url;
-    if (!sameTarget || wasReader && !isReader && !nextGate) {
-      // Several history updates can precede a response for the final URL.
-      // Keep the original document token until a receiver confirms or
-      // disproves it; a Reader document cannot pass this proof to a web page.
+    const readerContinuity = wasReader && isReader && sameTarget;
+    const webContinuity = sameDocument && !previousGate && !nextGate && !wasReader && !isReader;
+    const previousTitle = sameTarget && !previousGate && tab.titleKnown ? null : tab.browserTitle;
+    if (webContinuity) {
+      // History changes can alter the selectors but not the document's
+      // referrer. In particular, the restored document may not yet have
+      // answered its first metadata request with a content token.
+      tab.titleKnown = tab.textKnown = false;
+    } else if (!sameTarget || wasReader && !isReader && !nextGate) {
+      // A tabs URL update alone cannot establish document continuity. Hold
+      // the proof until a receiver confirms its token, or the browser
+      // confirms same-document history for a tokenless gate handoff.
       const pending = !previousGate && !nextGate && !wasReader && !isReader
-        ? tab.pendingGateProof?.documentId ? tab.pendingGateProof
-          : tab.gateProof && tab.documentId ? {...tab.gateProof,documentId:tab.documentId} : null
+        ? tab.pendingGateProof
+          ?? (tab.gateProof && (tab.documentId || tab.returnedFromGate)
+            ? {...tab.gateProof,documentId:tab.documentId,awaitingHistory:!tab.documentId} : null)
         : null;
       resetDocument(tab);
       tab.pendingGateProof = pending;
     }
-    if (isReader) {
+    if (isReader && !readerContinuity) {
       // A toggle enters a different browser document for the same article.
       // Its proof must never be saved under the intermediate HTTP token.
       tab.documentId = tab.replacedDocumentId = tab.readerDocumentId = tab.readerKey = null;
+      tab.readerPreviousTitle = previousTitle;
       if (tab.readerSwitch && matchingURL(tab.readerSwitch) === matchingURL(url)) {
         tab.ownCommit = url;
         tab.readerSwitch = null;
@@ -161,13 +173,9 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     // navigation on such a sample; the next commit or scan confirms it.
     if (!switchingPlayer && !(pending && raw.url === pending.from && monotonicClock() < pending.until)) {
       const urlChanged = url != null && tab.url !== url;
-      const ownNavigation = pending?.to === url || tab.ownCommit === url ||
-        tab.readerSwitch && matchingURL(tab.readerSwitch) === matchingURL(url) && matchingURL(url) !== url;
+      if (urlChanged && tab.url) tab.urlChangeObserved = {url,from:tab.url,
+        id:tab.documentId ?? tab.pendingGateProof?.documentId ?? null};
       observeUrl(tab, url);
-      if (change && urlChanged) {
-        tab.urlChangeObserved = url;
-        if (!ownNavigation && !tab.gate) tab.documentGeneration = order;
-      }
       if (pending && (url === pending.to ? raw.status !== 'loading' : url !== pending.from)) tab.navigation = null;
       // Reader View supplies an article title but has no content script.
       // On ordinary pages an updated Tab can still carry the old document's
@@ -178,18 +186,24 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
           // article URL) instead of a title, even on a completed Reader page.
           const article = matchingURL(url), title = raw.title.trim();
           if (raw.status === 'complete' && title && title !== 'about:reader' &&
-              title !== url && title !== article && title !== article.replace(/^https?:\/\//i,'')) {
+              title !== url && title !== article && title !== article.replace(/^https?:\/\//i,'') &&
+              title !== tab.readerPreviousTitle?.trim()) {
             tab.title = raw.title;
             tab.titleKnown = true;
+            tab.readerPreviousTitle = null;
           } else if (urlChanged || !tab.titleKnown || 'title' in (change ?? {})) {
             tab.title = '';
             tab.titleKnown = false;
+          }
+          if (raw.status === 'loading' && tab.readerPreviousTitle === undefined && !change?.title && !tab.titleKnown) {
+            tab.readerPreviousTitle = raw.title;
           }
         } else if (raw.title !== tab.title || change?.title !== undefined) {
           tab.title = raw.title;
           tab.titleKnown = false;
         }
       }
+      if (raw.title !== undefined) tab.browserTitle = raw.title;
       if (raw.isArticle !== undefined) tab.isArticle = raw.isArticle;
       if (raw.audible !== undefined) tab.audible = raw.audible;
       if (urlChanged && change && change.status === undefined) tab.status = 'loading';
@@ -302,7 +316,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
           tab.gateProof = {...proof,matches:validatedMatches(proof,tab,true),target:matchingURL(tab.gate.url)};
           tab.savedGateProof = proof;
         } else if (Array.isArray(proof?.matches) && !tab.gate &&
-            (matchingURL(tab.url) !== tab.url ? proof.readerKey : webPage(tab.url) && proof.documentId)) {
+            (matchingURL(tab.url) !== tab.url ? proof.readerKey : scriptablePage(tab.url) && proof.documentId)) {
           // The content token (web) or top-frame identity (Reader) must
           // confirm the document before a restored decision can apply.
           tab.pendingGateProof = {...proof,matches:validatedMatches(proof,tab)};
@@ -371,7 +385,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       return;
     }
     const payload = readerKey ? {readerKey,...(tab.readerDocumentId ? {readerDocumentId:tab.readerDocumentId} : {}),matches}
-      : {...(tab.documentId ? {documentId:tab.documentId} : {}),...(tab.readerSwitch ? {readerKey:await fingerprint(tab.readerSwitch)} : {}),matches};
+      : {...(tab.documentId ? {documentId:tab.documentId} : {}),...(tab.readerSwitch ? {readerKey:await fingerprint(matchingURL(tab.readerSwitch))} : {}),matches};
     if (previous && !previous.gateKey && previous.documentId === payload.documentId &&
         previous.readerKey === payload.readerKey && previous.readerDocumentId === payload.readerDocumentId &&
         sameDecisions(matches,previous.matches)) return;
@@ -386,9 +400,11 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     let frame;
     try { frame = await browser.webNavigation.getFrame({tabId:tab.id,frameId:0}); }
     catch { return; } // Still loading, discarded, or gone.
-    if (frame?.url !== url || tab.url !== url || frame.tabId != null && frame.tabId !== tab.id) return;
+    const article = matchingURL(url);
+    if (!frame?.url || matchingURL(frame.url) === frame.url || matchingURL(frame.url) !== article ||
+        tab.url !== url || frame.tabId != null && frame.tabId !== tab.id) return;
     const identity = frame.documentId ?? null;
-    const key = tab.readerKey ??= await fingerprint(url);
+    const key = tab.readerKey ??= await fingerprint(article);
     if (tab.readerDocumentId && identity !== tab.readerDocumentId) {
       resetDocument(tab);
       await discardPendingProof(tab);
@@ -397,7 +413,12 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     tab.readerDocumentId = identity;
     const pending = tab.pendingGateProof;
     if (pending) {
-      if (pending.readerKey === key && (!pending.readerDocumentId || !identity || pending.readerDocumentId === identity)) {
+      // Older sessions hashed the outer Reader URL. Accept those exact or
+      // fragmentless keys too, but write the article key going forward.
+      const sameArticle = pending.readerKey === key || pending.readerKey === await fingerprint(url) ||
+        pending.readerKey === await fingerprint(url.split('#')[0]) ||
+        frame.url !== url && pending.readerKey === await fingerprint(frame.url);
+      if (sameArticle && (!pending.readerDocumentId || !identity || pending.readerDocumentId === identity)) {
         // Firefox versions without documentId (and a restart during a
         // pending Reader toggle) cannot prove same-document continuity.
         // Retain restrictive evidence only: never inherit an exemption.
@@ -416,12 +437,15 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   async function metadata() {
     const advanced = nativeSites.filter(site => site.matchKey);
     await Promise.all([...records.values()].map(async tab => {
-      if (tab.gate || !webPage(matchingURL(tab.url))) return;
+      if (tab.gate || !scriptablePage(matchingURL(tab.url))) return;
       const url = tab.url, p = page(tab);
       if (matchingURL(url) !== url) {
         await readerMetadata(tab,url);
         return;
       }
+      // A tokenless handoff whose URL changed cannot borrow a referrer
+      // from the new receiver until history or a new commit settles it.
+      if (tab.pendingGateProof?.awaitingHistory) return;
       const candidate = site => targetDecision(site,tab,p) !== false;
       const referrerNeeded = !tab.referrerKnown && advanced.some(hasReferrers);
       const textNeeded = advanced.some(site => hasKeywords(site) && site.keywordScope !== 'title' && candidate(site));
@@ -470,15 +494,26 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     for (const site of nativeSites) {
       const prior = observed.get(site.id) ?? new Map(), next = new Map();
       const matched = new Map();
+      const sharedWait = config.rules.some(rule => rule.enabled && rule.members.includes(site.id) &&
+        (rule.kind === 'repeat' || rule.kind === 'entry' && !isLegacyEntry(rule,config)));
       for (const tab of records.values()) {
         const p = page(tab);
         const before = prior.get(tab.id);
         const decision = matchDecision(site,tab,p);
         p.matchKey = decision === true ? site.matchKey : null;
         p.metadataUnknown = decision === null;
-        p.visitPending = eligible(site,p) && p.metadataUnknown && Boolean(before && (before.visitPending || before.matchKey === site.matchKey));
-        if (eligible(site,p) && decision === true) matched.set(tab.id,p);
-        else if (!p.visitPending) continue;
+        const inScope = eligible(site,p);
+        // A fresh candidate need not yet belong to the visit, but its
+        // document must not remain visible during a shared wait. Reader
+        // cannot supply missing body text or a referrer; only a loading
+        // title or pending same-document proof can resolve there.
+        const pending = inScope && p.metadataUnknown && (scriptablePage(tab.url) ||
+          !tab.gate && matchingURL(tab.url) !== tab.url && tab.status === 'loading' &&
+          (tab.pendingGateProof || site.keywordScope === 'title' && targetDecision(site,tab,p) === true));
+        p.visitPending = Boolean(pending && before && (before.visitPending || before.matchKey === site.matchKey));
+        p.waitPending = Boolean(sharedWait && pending);
+        if (inScope && decision === true) matched.set(tab.id,p);
+        else if (!p.visitPending && !p.waitPending) continue;
         next.set(tab.id,p);
         if (!before) actions.push({type:'open',site:site.id,tab:tab.id,...p});
         else if (changed(before,p)) actions.push({type:'activity',site:site.id,tab:tab.id,...p});
@@ -518,7 +553,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       const current = snapshot.tabs.find(t => t.id === tab.id);
       // Classic entry waits are tab/host-specific; native waits are shared.
       if (!current) return snapshot; // Close responses have already removed the tab in the kernel.
-      return {...snapshot,state:current.state,gate:current.gate,gateName:current.gateName,waitSeconds:current.waitSeconds,waitRequireFocus:current.waitRequireFocus,waitAutoContinue:current.waitAutoContinue,warning:current.warning};
+      return {...snapshot,state:current.state,gate:current.gate,gateName:current.gateName,waitSeconds:current.waitSeconds,waitRequireFocus:current.waitRequireFocus,waitAutoContinue:current.waitAutoContinue,
+        waitReady:current.waitReady,waitAutoStart:current.waitAutoStart,waitStartRequested:current.waitStartRequested,warning:current.warning};
     });
   }
   function stateFor(tab, at, desired, lock = protection(at)) {
@@ -529,10 +565,15 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     const close = blocked.find(site => site.response?.action === 'close');
     const gate = blocked.find(site => ['block','password'].includes(site.response?.action));
     const redirect = blocked.find(site => ['blank','redirect'].includes(site.response?.action));
-    const blocking = close ?? gate ?? redirect;
+    const filterFallback = filterNeedsGate(tab,target) && blocked.find(site => site.response?.action === 'filter');
+    const blocking = close ?? gate ?? redirect ?? (filterFallback || null);
     // A filter-only response must not hide an entry or repeat wait on an
     // overlapping site. A hard navigation/close response still wins.
-    const blockedState = response => ({state:'blocked',response,target,name:blocked.map(site => config.sites.find(s => s.id === site.id).name).join(' / '),sites,blocked});
+    const blockedState = response => ({
+      state:'blocked',response,target,
+      name:blocked.filter(site => site.response?.action !== 'filter' || !blocking || filterNeedsGate(tab,target)).map(site => config.sites.find(s => s.id === site.id).name).join(' / '),
+      sites,blocked,
+    });
     if (blocking) return blockedState(blocking.response);
     const pending = sites.filter(site => gates.has(site.state));
     if (pending.length) {
@@ -588,24 +629,27 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     // document's content script is available. Keep the original document
     // long enough to observe overlapping selectors, including exemptions.
     const p = page(tab);
-    if (webPage(tab.url) && tab.status === 'loading' && nativeSites.some(site =>
+    if (scriptablePage(tab.url) && tab.status === 'loading' && nativeSites.some(site =>
       site.matchKey && targetDecision(site,tab,p) !== false &&
       (matchDecision(site,tab,p) == null || hasReferrers(site) && referrerDecision(site,tab,p) == null))) return;
-    const captured = webPage(tab.url) ? cleanMedia(await send(tab.id, {type:'website-pause-media', url:tab.url})) : [];
+    const captured = scriptablePage(tab.url) ? cleanMedia(await send(tab.id, {type:'website-pause-media', url:tab.url})) : [];
     const media = !captured.some(m => m.playing || m.seconds > 0) && tab.resume?.url === state.target ? tab.resume.media : captured;
     const readerBack = matchingURL(tab.url) !== tab.url;
-    const url = gateURL + '#' + encodeURIComponent(JSON.stringify({url:state.target, media,
-      ...(tab.filterFailedTarget === state.target ? {filterFallback:true} : {}),
-      ...(readerBack || nativeSites.some(site => site.matchKey) ? {visit:crypto.randomUUID()} : {})}));
-    await rememberGateMatches(tab,state,url,readerBack);
-    if (await navigate(tab,url)) {
-      tab.gateSessionRead = true;
-    } else {
-      // Firefox may refuse navigation of a privileged page. Closing a selected
-      // protected management tab is a separate supported browser operation.
-      try { await browser.tabs.remove(tab.id); records.delete(tab.id); effectsChanged = true; }
-      catch (error) { onError(new Error(`Firefox could not restrict tab ${tab.id}: ${error.message}`)); }
+    // Never emit a gate whose target its own decoder would reject.
+    if (targetPage(state.target)) {
+      const url = gateURL + '#' + encodeURIComponent(JSON.stringify({url:state.target, media,
+        ...(tab.filterFailedTarget === state.target ? {filterFallback:true} : {}),
+        ...(readerBack || nativeSites.some(site => site.matchKey) ? {visit:crypto.randomUUID()} : {})}));
+      await rememberGateMatches(tab,state,url,readerBack);
+      if (await navigate(tab,url)) {
+        tab.gateSessionRead = true;
+        return;
+      }
     }
+    // For a target that cannot be restored or a refused navigation, use
+    // Firefox's separate tab-close operation instead of an unusable gate.
+    try { await browser.tabs.remove(tab.id); records.delete(tab.id); effectsChanged = true; }
+    catch (error) { onError(new Error(`Firefox could not restrict tab ${tab.id}: ${error.message}`)); }
   }
   async function restore(tab) {
     const gate = tab.gate;
@@ -652,7 +696,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     tab.filter = null;
   }
   const filterNeedsGate = (tab,target) => tab.filterFailedTarget === target ||
-    (tab.gate?.url === target && tab.gate.filterFallback) || !webPage(target);
+    (tab.gate?.url === target && tab.gate.filterFallback) || !scriptablePage(target);
   async function filterTab(tab, response, state) {
     if (tab.gate) {
       if (filterNeedsGate(tab,state.target)) return;
@@ -669,8 +713,10 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     tab.filter ??= {name:null,documentUrl:null,mutedByUs:false};
     if (tab.filter.name !== name || tab.filter.documentUrl !== tab.url) {
       const result = await send(tab.id, {type:'website-filter', filter:name});
-      if (result?.accepted) Object.assign(tab.filter,{name,documentUrl:tab.url});
-      else if (tab.status === 'complete') {
+      if (result?.accepted) {
+        Object.assign(tab.filter,{name,documentUrl:tab.url});
+        tab.filterSupportedTarget = state.target;
+      } else if (tab.status === 'complete') {
         // Some webpages do not allow content scripts. Falling back to the
         // ordinary gate is safer than claiming a filter has been installed.
         tab.filterFailedTarget = state.target;
@@ -828,40 +874,83 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         return; // Destination has not committed yet.
       }
       if (newDocument) {
-        const ownReader = tab.readerSwitch && matchingURL(tab.readerSwitch) === matchingURL(detail.url) && matchingURL(detail.url) !== detail.url;
+        const target = matchingURL(detail.url), reader = target !== detail.url;
+        const ownReader = reader && tab.readerSwitch && matchingURL(tab.readerSwitch) === target;
         const ownHandoff = ownReader || tab.ownCommit === detail.url && tab.nextNavigation !== detail.url;
-        if (!tab.gate && tab.url === detail.url && !ownHandoff && tab.urlChangeObserved !== detail.url) {
+        const urlObservation = tab.urlChangeObserved?.url === detail.url ? tab.urlChangeObserved : null;
+        const from = urlObservation?.from ?? tab.url;
+        const entersReader = reader && from === target;
+        const sameReaderArticle = reader && tab.url !== target && matchingURL(tab.url) === target;
+        if (!tab.gate && (tab.url === detail.url || sameReaderArticle) && !ownHandoff && !entersReader) {
           const replaced = tab.nextNavigation === detail.url ? tab.nextNavigationDocumentId
-            : tab.loadingDocument?.url === detail.url ? tab.loadingDocument.id : tab.documentId;
-          // A loading event may have received the new token before commit.
-          // Retain that sample; reject the outgoing token even after a new
-          // receiver has answered, since late messages can still arrive.
-          if (!tab.documentId || tab.documentId === replaced) resetDocument(tab);
+            : tab.loadingDocument?.url === detail.url ? tab.loadingDocument.id
+              : urlObservation ? urlObservation.id : tab.documentId;
+          // Retain an early replacement sample only when the outgoing
+          // token was known and the receiver has proved a different one.
+          // A null outgoing token cannot authenticate anything.
+          if (!replaced || !tab.documentId || tab.documentId === replaced || tab.pendingGateProof) {
+            const readerPreviousTitle = sameReaderArticle ? tab.readerPreviousTitle : null;
+            resetDocument(tab);
+            // A tabs snapshot may have observed the Reader shell before
+            // commit, but the retained previous label is still not a title.
+            tab.readerPreviousTitle = readerPreviousTitle;
+          }
           tab.replacedDocumentId = replaced;
         }
-        if (!ownHandoff && tab.urlChangeObserved !== detail.url && !decodeGate(gateURL,detail.url)) tab.documentGeneration = order;
+        if (!ownHandoff && !decodeGate(gateURL,detail.url)) tab.documentGeneration = order;
         tab.ownCommit = null;
         tab.nextNavigation = tab.nextNavigationDocumentId = null;
         tab.loadingDocument = null;
         tab.navigation = null;
         tab.status = 'loading';
+        observeUrl(tab, detail.url);
+        // A real commit to a different route cannot inherit unverified
+        // proof from the old document, even if its first token was absent.
+        if (!ownHandoff && !entersReader) tab.pendingGateProof = null;
+        if (!tab.gate) tab.audible = false;
+      } else {
+        observeUrl(tab, detail.url, true);
+        if (tab.pendingGateProof?.awaitingHistory) {
+          const {awaitingHistory,documentId,...proof} = tab.pendingGateProof;
+          tab.gateProof = proof;
+          tab.pendingGateProof = null;
+          tab.returnedFromGate = true;
+        }
+        tab.ownCommit = null;
       }
-      else if (tab.urlChangeObserved !== detail.url && tab.url !== detail.url && !decodeGate(gateURL,detail.url)) tab.documentGeneration = order;
       tab.urlChangeObserved = null;
-      observeUrl(tab, detail.url);
-      if (newDocument && !tab.gate) tab.audible = false;
     },{metadata:!before});
   }
   function gateInfo(tab, desired, at, notice = '') {
     const state = stateFor(tab,at,desired);
-    const bindings = state.blocked?.flatMap(site => site.bindings.map(reason => ({...reason,siteId:site.id}))) ?? [];
+    const includeFilters = filterNeedsGate(tab,state.target);
+    const bindings = [], filterBindings = [];
+    for (const site of state.blocked ?? []) {
+      const filter = site.response?.action === 'filter' ? site.response.filter : null;
+      for (const reason of site.bindings) {
+        const binding = {...reason,siteId:site.id};
+        if (!filter) bindings.push(binding);
+        else if (includeFilters) bindings.push({...binding,filterFallback:filter});
+        else filterBindings.push({...binding,filter,muted:site.response.muted});
+      }
+    }
     const siteIds = state.sites.map(site => site.id);
     const nextTime = state.state === 'management' ? state.lock.nextTime : state.state === 'blocked'
-      ? engine.nextAccessTime(siteIds,{includeFilters:filterNeedsGate(tab,state.target)}) : null;
-    const nextTimeIsLowerBound = state.state === 'blocked' && nextTime != null && engine.waitMayDelayAccess(siteIds,tab.id,nextTime);
+      ? engine.nextAccessTime(siteIds,{includeFilters}) : null;
+    const filterCapabilityUnknown = !includeFilters && tab.filterSupportedTarget !== state.target &&
+      state.sites.some(site => site.blockAction === 'filter');
+    const filterMayDelayAccess = state.state === 'blocked' && nextTime != null && filterCapabilityUnknown &&
+      engine.nextAccessTime(siteIds,{includeFilters:true}) !== nextTime;
+    const nextTimeIsLowerBound = state.state === 'blocked' && nextTime != null &&
+      (filterMayDelayAccess || engine.waitMayDelayAccess(siteIds,tab.id,nextTime));
+    const clicks = state.pending?.filter(site => site.state === 'click') ?? [];
     const budgets = [...new Map(state.sites.flatMap(site => site.budgets.filter(b => b.enabled).map(b => [b.id,b]))).values()];
     return {state:state.state, name:state.name ?? config.sites.find(site => site.id === state.sites[0]?.id)?.name ?? 'Website', target:state.target,
-      time:accountedAt, nextTime, nextTimeIsLowerBound, bindings, budgets, gateNames:state.pending?.map(site => site.gateName).filter(Boolean) ?? [],
+      time:accountedAt, nextTime, nextTimeIsLowerBound, bindings, filterBindings, filterCapabilityUnknown, filterMayDelayAccess, budgets,
+      gateNames:state.pending?.map(site => site.gateName).filter(Boolean) ?? [],
+      waitReady:state.pending?.every(site => site.waitReady) ?? true,
+      autoStart:clicks.length > 0 && clicks.every(site => site.waitAutoStart),
+      startRequested:clicks.some(site => site.waitStartRequested) && clicks.every(site => site.waitAutoStart || site.waitStartRequested),
       waitSeconds:state.pending?.length ? Math.max(...state.pending.map(site => site.waitSeconds ?? 0)) : null,
       repeat:state.pending?.some(site => site.gate === 'repeat') ?? false,
       requireFocus:state.pending?.some(site => site.waitRequireFocus) ?? false,
