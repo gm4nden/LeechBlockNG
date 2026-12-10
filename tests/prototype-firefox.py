@@ -1,0 +1,663 @@
+"""Isolated GM4-57 prototype walkthrough. Requires Firefox and marionette_driver.
+Usage: python tests/prototype-firefox.py --firefox <binary> [--screenshots <dir>]
+The driver creates a disposable profile; the server serves only the prototype.
+"""
+import argparse
+import hashlib
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+
+from marionette_driver import By
+from marionette_driver.keys import Keys
+from marionette_driver.marionette import Marionette
+from marionette_driver.wait import Wait
+
+
+class QuietHandler(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/test-blocklist.txt':
+            body=b'example.test\n+example.test/work/*\n'
+            self.send_response(200);self.send_header('Content-Type','text/plain');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+        else:
+            super().do_GET()
+
+    def log_message(self, *args):
+        pass
+
+
+def walkthrough(browser, url, screenshots):
+    css = lambda selector: browser.find_element(By.CSS_SELECTOR, selector)
+    many = lambda selector: browser.find_elements(By.CSS_SELECTOR, selector)
+    click = lambda selector: css(selector).click()
+    edit = lambda key: css('[data-editor-key="' + key + '"]')
+    preview = lambda key: click('[data-preview-control="' + key + '"]')
+    scenario = lambda key: choice(css('[data-preview-control=scenario]'), key)
+    text = lambda selector: css(selector).text
+    wait = lambda condition: Wait(browser, timeout=10, interval=.05).until(lambda _: condition())
+
+    def nav(name):
+        if css('#browse').is_displayed() and css('#browse').get_attribute('aria-expanded') == 'false':
+            click('#browse')
+        browser.find_element(By.XPATH, f"//button[.//span[@class='name' and text()='{name}']]").click()
+
+    def section(label):
+        browser.find_element(By.XPATH, f"//nav[@id='sections']/button[text()='{label}']").click()
+
+    def shot(name, selector=None):
+        if screenshots:
+            screenshots.mkdir(parents=True, exist_ok=True)
+            (screenshots / (name + '.png')).write_bytes(browser.screenshot(element=css(selector) if selector else None, format='binary', full=False))
+
+    def enter(field, value):
+        field.clear()
+        field.send_keys(value)
+        assert field.get_property('value') == value, (field.get_property('value'),value)
+
+    def choice(field, value):
+        control = 'input[type=radio]' if field.tag_name == 'fieldset' else 'option'
+        field.find_element(By.CSS_SELECTOR, f'{control}[value="{value}"]').click()
+
+    def selected(key):
+        return edit(key).find_element(By.CSS_SELECTOR, 'input:checked').get_property('value')
+
+    def explanations(key):
+        radios = edit(key).find_elements(By.CSS_SELECTOR, 'input[type=radio]')
+        help_text = {}
+        for radio in radios:
+            help_node = css('#' + radio.get_attribute('aria-describedby'))
+            assert radio.is_displayed() and help_node.is_displayed() and help_node.text.strip()
+            help_text[radio.get_property('value')] = help_node.text
+        return help_text
+
+    def fact(key):
+        return css(f'[data-editor-detail="{key}"] > summary')
+
+    def clock(field, value):
+        # Firefox's segmented native time control varies by OS locale. Exercise the
+        # input event with its standard 24-hour value on this disposable profile.
+        assert field.is_displayed() and field.is_enabled() and field.get_attribute('type') == 'time'
+        browser.execute_script("let [field, value] = arguments; field.value = value; field.dispatchEvent(new Event('input', {bubbles:true}));", script_args=[field, value])
+        assert field.get_property('value') == value
+
+    def save(revision):
+        click('#save')
+        wait(lambda: f'Saved version {revision}.' in text('#notice'))
+
+    def discard():
+        click('#discard'); click('#dialog-accept'); wait(lambda: not css('#draft-bar').is_displayed())
+
+    def no_overflow():
+        width, scroll = browser.execute_script('return [window.innerWidth, document.documentElement.scrollWidth]')
+        assert scroll <= width, (width, scroll)
+        return width
+
+    browser.navigate(url)
+    wait(lambda: text('#window-status') == 'Editing open until 10:20')
+    assert text('#view-title') == 'YouTube' and edit('yt-short-amount').get_property('value') == '40'
+    no_overflow(); shot('desktop-editor')
+    shot('site-restrictions', '.ed-site-rules')
+    # Opening a shared rule from the list must not dirty the draft.
+    click('[data-rule-id="entertainment"] .ed-open-shared')
+    assert text('#view-title') == 'Entertainment' and 'YouTube, Reddit, Discord' in fact('entertainment-scope').text
+    nav('YouTube')
+    assert not css('#draft-bar').is_displayed() and text('#domains') == 'Edit domains (3)'
+    section('History'); click('#domains')
+    patterns, exceptions = many('#dialog-body [data-domain-field]')
+    initial = patterns.get_property('value')
+    assert 'youtube.com' in initial
+    enter(patterns, 'not a domain'); assert not css('#dialog-accept').is_enabled()
+    patterns.send_keys(Keys.ESCAPE); assert not css('#draft-bar').is_displayed()
+    section('Preview'); click('#domains'); patterns, exceptions = many('#dialog-body [data-domain-field]')
+    assert patterns.get_property('value') == initial
+    enter(patterns, 'example.org'); enter(exceptions, 'example.org/private/*')
+    enter(css('#dialog-body input'), 'Example'); click('#dialog-accept')
+    assert text('#domains') == 'Edit domains (1)' and text('#view-title') == 'Example' and css('#save').is_displayed()
+    nav('Reddit'); nav('Example'); click('#domains')
+    patterns, exceptions = many('#dialog-body [data-domain-field]')
+    assert patterns.get_property('value') == 'example.org' and exceptions.get_property('value') == 'example.org/private/*'
+    css('#confirm button[value=cancel]').click(); discard(); assert text('#domains') == 'Edit domains (3)'
+    print('PASS domain editor across tabs: cancel, validation, staged changes, navigation and discard.')
+    amount = edit('yt-short-amount')
+    click('[data-rule-id=yt-short] .ed-value .ed-unit')
+    assert css(':focus') == amount and edit('yt-short-options').get_attribute('aria-expanded') == 'false'
+    enter(amount, '0.01'); assert not edit('yt-short-amount-less').is_enabled()
+    enter(amount, '129600'); assert not edit('yt-short-amount-more').is_enabled()
+    enter(edit('yt-short-amount'), '50')
+    click('#discard'); assert css('#confirm').is_displayed()
+    shot('confirm-discard', '#confirm')
+    css('#confirm button[value=cancel]').send_keys(Keys.ESCAPE)
+    wait(lambda: not css('#confirm').is_displayed())
+    assert amount.get_property('value') == '50' and css(':focus').get_attribute('id') == 'discard'
+    nav('Reddit'); nav('YouTube')
+    assert edit('yt-short-amount').get_property('value') == '50'
+    section('Preview')
+    assert 'Short-term limit: 5 min → 15 min left' in text('.preview-impact')
+    assert 'Available allowance: 5 min → 15 min' in text('.preview-impact')
+    scenario('three')
+    assert '60-second entry wait' in text('.preview-gate-title') and 'After entry: up to 3 min of playback' in text('.preview-balance')
+    assert 'Short-term limit: 5 min → 15 min left' in text('.preview-impact')
+    assert 'stays at 3 min. Daily limit sets that limit' in text('.preview-impact')
+    assert not css('.preview-comparison').is_displayed()
+    shot('compare-allowances','.preview-gate')
+    click('[data-preview-detail=rule-details] > summary')
+    assert [e.text for e in many('.preview-amount')] == ['3 min', '3 min']
+    save(1); section('History')
+    first = css('#content article'); assert '40 → 50' in first.text
+    assert len(first.find_elements(By.CSS_SELECTOR, ':scope > ul > li')) == 1
+    print('PASS YouTube 40 → 50 only; comparison 5 → 15, both capped at 3 by daily limit.')
+
+    nav('Discord'); edit('dc-daily-options').send_keys(Keys.ENTER)
+    assert edit('dc-daily-amount').get_property('value') == '80' and not edit('dc-daily-enabled').is_selected()
+    assert 'per day' in text('[data-rule-id=dc-daily] .ed-primary-fact')
+    assert 'Midnight local time' in fact('dc-daily-refill').text and 'All day, every day' in fact('dc-daily-schedule').text
+    assert not edit('dc-daily-reset-time').is_displayed() and not css('#draft-bar').is_displayed()
+    shot('daily-limit', '[data-rule-id=dc-daily]')
+    fact('dc-daily-refill').send_keys(Keys.ENTER)
+    assert not edit('dc-daily-method').is_displayed()
+    clock(edit('dc-daily-reset-time'), '04:00')
+    assert '4:00 AM' in fact('dc-daily-refill').text and not edit('dc-daily-enabled').is_selected()
+    section('History'); click('#content article details > summary'); assert '4:00 AM' in css('#content article details').text
+    section('Rules'); edit('dc-daily-options').click(); fact('dc-daily-refill').click()
+    fact('dc-daily-pattern').click(); choice(edit('dc-daily-period-preset'), 'week')
+    choice(edit('dc-daily-reset-day'), '5'); assert 'Friday at 4:00 AM' in fact('dc-daily-refill').text
+    assert 'per week' in text('[data-rule-id=dc-daily] .ed-primary-fact')
+    choice(edit('dc-daily-period-preset'), 'day')
+    assert edit('dc-daily-reset-time').get_property('value') == '04:00'
+    choice(edit('dc-daily-period-preset'), 'week'); assert 'Friday at 4:00 AM' in fact('dc-daily-refill').text
+    choice(edit('dc-daily-period-preset'), 'day')
+    clock(edit('dc-daily-reset-time'), ''); click('#save'); wait(lambda: 'valid reset time' in text('#notice'))
+    clock(edit('dc-daily-reset-time'), '00:00')
+    assert not css('#draft-bar').is_displayed()
+    daily = edit('dc-daily-enabled')
+    print('PASS daily and weekly clock edits, invalid reset recovery, readable history; disabled state retained.')
+    daily.send_keys(Keys.SPACE); assert daily.is_selected()
+    assert edit('dc-daily-amount').get_property('value') == '80' and not edit('dc-hourly-enabled').is_selected() and not edit('dc-entry-enabled').is_selected()
+    click('#clock-tools summary');click('#next-boundary');assert text('#window-status') == 'Locked until 12:00'
+    assert not edit('dc-daily-enabled').is_enabled() and not css('#save').is_enabled();shot('locked-editor')
+    fact('discord-tracking').click()
+    assert len(explanations('discord-basis')) == 4 and not edit('discord-basis-audio').is_enabled()
+    assert text('#domains').startswith('View domains'); click('#domains')
+    assert all(f.get_property('readOnly') or not f.is_enabled() for f in many('#dialog-body :is(input,textarea)'))
+    assert not css('#dialog-accept').is_displayed(); css('#confirm button[value=cancel]').click()
+    browser.find_element(By.TAG_NAME, 'body').send_keys(Keys.CONTROL,'s',Keys.NULL)
+    wait(lambda: 'draft is retained' in text('#notice'))
+    click('#next-boundary'); assert text('#window-status').startswith('Editing open until 12:20')
+    assert edit('dc-daily-enabled').is_selected() and css('#save').is_enabled()
+    save(2);click('#clock-tools summary');section('History');assert len(css('#content article').find_elements(By.CSS_SELECTOR, ':scope > ul > li')) == 1
+    print('PASS Discord daily-only change; closing rejected Ctrl+S; reopening retained unsaved draft.')
+
+    baseline = many('#content article')[-1]; baseline.find_element(By.TAG_NAME, 'button').click(); click('#dialog-accept')
+    assert 'Unsaved' in text('#draft-status');shot('restore-draft');save(3)
+    nav('YouTube'); assert edit('yt-short-amount').get_property('value') == '40';section('Preview');scenario('canonical-fresh')
+    assert 'entry wait' in text('.preview-gate-title');preview('start-wait');preview('finish-wait');preview('background-audio');preview('advance-15m')
+    assert 'interruption wait' in text('.preview-gate-title') and 'Short-term limit has the least time left: 25 min' in text('.preview-balance')
+    preview('advance-5m');assert '60-second interruption wait' in text('.preview-gate-title');shot('interruption','.preview-gate')
+    preview('canonical-run');assert 'blocked by Short-term limit' in text('.preview-gate-title') and 'Daily limit has 140 min' in text('.preview-balance')
+    preview('reset-steps'); assert 'entry wait' in text('.preview-gate-title') and css('[data-preview-control=scenario]').get_property('value') == 'canonical-fresh'
+    print('PASS restore through new version; canonical repeat wait and hard block at 0/140.')
+
+    section('Rules'); fact('youtube-add-picker').click()
+    assert 'even if you have time left' in explanations('youtube-new-kind')['block']
+    choice(edit('youtube-new-kind'), 'entry'); choice(edit('youtube-new-kind'), 'budget')
+    assert not css('#draft-bar').is_displayed()
+    edit('youtube-add').click(); added = css(':focus').get_attribute('data-editor-key'); assert added.endswith('-amount') and not added.startswith('yt-short')
+    shot('add-restriction', '[data-rule-id="' + added[:-7] + '"]')
+    discard(); edit('yt-short-options').click(); fact('yt-short-refill').click(); fact('yt-short-pattern').click()
+    examples = explanations('yt-short-method')
+    assert all(fragment in examples[method] for method, fragment in {
+        'fixed':'noon', 'rolling':'3:10–3:20', 'anchored':'first use at 1:10', 'regen':'3 minutes away', 'scheduled':'30 at 4 PM',
+    }.items())
+    assert selected('yt-short-method') == 'fixed' and not css('#draft-bar').is_displayed()
+    shot('reset-choices', '#rule-editor-yt-short-method')
+    edit('yt-short-method-fixed').send_keys(Keys.ARROW_DOWN)
+    assert selected('yt-short-method') == 'rolling' and css(':focus').get_attribute('data-editor-key') == 'yt-short-method-rolling'
+    assert 'Each minute returns' in fact('yt-short-refill').text and not many('[data-editor-key=yt-short-offset]')
+    choice(edit('yt-short-method'), 'anchored'); assert 'after first use' in fact('yt-short-refill').text
+    choice(edit('yt-short-method'), 'regen')
+    assert not many('[data-editor-key=yt-short-period-preset]') and 'pausing playback' in explanations('yt-short-awayBasis')['inactive']
+    choice(edit('yt-short-awayBasis'), 'inactive'); assert 'without counted use' in fact('yt-short-refill').text
+    choice(edit('yt-short-method'), 'scheduled')
+    assert edit('yt-short-add-grant').is_displayed() and not many('[data-editor-key=yt-short-away]')
+    choice(edit('yt-short-method'), 'regen'); assert selected('yt-short-awayBasis') == 'inactive'
+    choice(edit('yt-short-method'), 'rolling')
+    fact('youtube-tracking').click(); assert 'silent tabs' in explanations('youtube-basis')['focused-audio']
+    choice(edit('youtube-basis'), 'focused-audio'); assert 'playing audio' in fact('youtube-tracking').text
+    fact('yt-short-schedule').click(); choice(edit('yt-short-schedule-mode'), 'custom')
+    choice(edit('yt-short-schedule-0-days'), 'weekdays')
+    clock(edit('yt-short-schedule-0-start'), '22:00'); clock(edit('yt-short-schedule-0-end'), '02:00')
+    assert 'Weekdays, 10:00 PM–2:00 AM (next day)' in fact('yt-short-schedule').text
+    choice(edit('yt-short-schedule-mode'), 'all'); assert 'All day, every day' in fact('yt-short-schedule').text
+    choice(edit('yt-short-schedule-mode'), 'custom'); assert 'Weekdays, 10:00 PM' in fact('yt-short-schedule').text
+    choice(edit('yt-short-schedule-0-days'), 'custom'); edit('yt-short-schedule-0-day-5').click()
+    edit('yt-short-add-schedule').click(); assert '2:00 AM (next day)' in fact('yt-short-schedule').text
+    nav('Entertainment'); assert 'YouTube, Reddit, Discord' in fact('entertainment-scope').text
+    fact('entertainment-scope').click(); assert [e.text.splitlines()[0] for e in many('.ed-members label') if e.find_element(By.TAG_NAME,'input').is_selected()] == ['YouTube','Reddit','Discord']
+    edit('entertainment-options').click(); assert 'Midnight local time' in fact('entertainment-refill').text
+    nav('YouTube'); edit('yt-short-options').click()
+    assert selected('yt-short-method')=='rolling' and selected('youtube-basis')=='focused-audio'
+    fact('yt-short-schedule').click(); assert edit('yt-short-schedule-0-start').get_property('value')=='22:00'
+    discard(); edit('yt-short-options').click(); assert selected('yt-short-method')=='fixed'
+    edit('yt-repeat-options').click(); assert 'Same as entry delay (60 seconds)' in fact('yt-repeat-duration').text
+    fact('yt-repeat-duration').click(); assert 'future changes' in explanations('yt-repeat-inherit')['entry']
+    choice(edit('yt-repeat-inherit'), 'independent'); enter(edit('yt-repeat-waitSeconds'), '75')
+    fact('yt-repeat-wait').click(); edit('yt-repeat-focus').click()
+    fact('yt-repeat-finish').click(); choice(edit('yt-repeat-continue'), 'false')
+    assert '75 seconds' in fact('yt-repeat-duration').text and 'stay on this tab' in fact('yt-repeat-wait').text and 'Click to continue' in fact('yt-repeat-finish').text
+    discard()
+    print('PASS all five reset examples before editing, keyboard selection, preserved method settings, explained tracking, restrictions and waits.')
+
+    # Keep two tabs with genuine independent drafts. A save from the stale tab must not overwrite the first.
+    tab1=browser.current_window_handle
+    tab2=browser.open(type='tab')['handle'];browser.switch_to_window(tab2);browser.navigate(url)
+    wait(lambda: text('#view-title')=='YouTube');enter(edit('yt-short-amount'),'55');browser.switch_to_window(tab1)
+    enter(edit('yt-short-amount'),'45');save(4);browser.switch_to_window(tab2)
+    wait(lambda: 'Another version was saved' in text('#draft-caption'));click('#save')
+    wait(lambda: 'newer version' in text('#notice').lower());assert '55' in text('#content') and '45' in text('#content')
+    discard();nav('YouTube');assert edit('yt-short-amount').get_property('value')=='45'
+    print('PASS two-tab conflict: protected 45-minute save, retained 55-minute draft for comparison.')
+
+    # Firefox's desktop window has a minimum outer width. Real page zoom gives
+    # a narrow CSS viewport without changing DOM, app CSS or simulated state.
+    browser.set_window_rect(width=780,height=1500)
+    old=browser.execute_script('return window.devicePixelRatio')
+    with browser.using_context('chrome'):
+        browser.execute_script('window.ZoomManager.setZoomForBrowser(window.gBrowser.selectedBrowser, 2)')
+    wait(lambda: browser.execute_script('return window.devicePixelRatio') / old >= 1.99)
+    width=no_overflow();assert width<=400,width
+    click('#domains'); no_overflow(); assert text('#dialog-title')=='Domains for YouTube'; css('#confirm button[value=cancel]').click()
+    edit('yt-short-amount').click()
+    edit('yt-short-amount-more').click();assert edit('yt-short-amount').get_property('value')=='50'
+    css('body').send_keys(Keys.CONTROL,Keys.HOME,Keys.NULL)
+    shot('narrow-editor')
+    edit('yt-daily-options').click(); no_overflow(); shot('narrow-daily-limit', '[data-rule-id=yt-daily]')
+    fact('yt-daily-refill').send_keys(Keys.ENTER); no_overflow()
+    fact('yt-daily-pattern').click(); assert len(explanations('yt-daily-method')) == 5
+    no_overflow(); shot('narrow-reset-choices', '#rule-editor-yt-daily-method')
+    section('Preview');no_overflow();section('Rules');discard()
+    nav('Protection'); assert not css('#domains').is_displayed() and css('#schedule-track').is_displayed()
+    no_overflow(); click('#protection-surfaces > summary'); assert 'about:debugging' in text('#content')
+    css('input[role=switch]').click(); assert 'After saving' in text('.protection-outcome')
+    selected_surfaces = [e.get_attribute('data-surface') for e in many('#protection-surfaces input[data-surface]') if e.is_selected() and e.get_attribute('data-surface').startswith('about:')]
+    click('#save'); no_overflow()
+    assert text('#dialog-accept') == 'Save and turn off'
+    assert all(target in text('#dialog-body') for target in selected_surfaces) and 'would be locked if protection were enabled' in text('#dialog-body')
+    shot('narrow-turn-off', '#confirm'); css('#confirm button[value=cancel]').click()
+    nav('Review guide'); assert css('#draft-bar').is_displayed() and 'Review decisions' in text('#content'); discard()
+    assert not css('.toolbar').is_displayed()
+    print(f'PASS narrow Firefox at {width} CSS px and 200% page zoom; amount controls and preview fit.')
+
+    # A real HTTP list is fetched explicitly; visiting a test URL below never navigates Firefox.
+    nav('LinkedIn'); click('#domains');click('#matching-advanced > summary');click('#matching-hosted > summary')
+    enter(css('#matching-remote-url'),url+'test-blocklist.txt');click('#matching-remote-load')
+    wait(lambda:css('#dialog-accept').is_enabled() and 'Refresh' in text('#matching-remote-load'))
+    click('#dialog-accept'); fact('linkedin-blocking-options').click(); fact('linkedin-response').click();choice(edit('linkedin-blockAction'),'filter')
+    choice(edit('linkedin-filter'),'grayscale');edit('linkedin-mute').click()
+    edit('li-block-options').click();fact('li-block-advanced').click();edit('li-block-allowOverride').click()
+    section('Preview')
+    def show_preview_detail(name):
+        panel=css(f'details[data-preview-detail="{name}"]')
+        if not panel.get_property('open'): panel.find_element(By.TAG_NAME,'summary').click()
+    def test_address(address):
+        show_preview_detail('page-test');enter(css('[data-preview-control=page-url]'),address);preview('page-test-submit')
+    def draft_state(state):
+        return css(f'.preview-gate-{state}').is_displayed()
+    test_address('https://example.test/work/report');assert draft_state('allowed')
+    test_address('https://example.test/watch');assert draft_state('blocked') and 'grayscale' in text('.preview-gate').lower()
+    assert '→ Blocked' in text('.preview-impact')
+    show_preview_detail('rule-details'); assert css('.preview-result:first-child .preview-state-allowed').is_displayed()
+    show_preview_detail('timed-access');enter(css('[data-preview-control=timer-minutes]'),'1');preview('timer-override')
+    assert draft_state('allowed');preview('advance-1m');assert draft_state('blocked')
+    show_preview_detail('timed-access');enter(css('[data-preview-control=timer-minutes]'),'1');preview('timer-lockdown')
+    show_preview_detail('timed-access');preview('timer-override');assert draft_state('blocked')
+    assert browser.get_url()==url;no_overflow();shot('compatibility-preview')
+    discard()
+    print('PASS hosted-list match and exception, filtered block, saved/draft comparison, override expiry and lockdown precedence.')
+
+    section('Rules');edit('li-block-options').click();fact('li-block-advanced').click();edit('li-block-lockWhileBlocked').click()
+    click('#save');wait(lambda:'Saved version' in text('#notice'))
+    assert text('#domains').startswith('View domains') and not edit('li-block-enabled').is_enabled()
+    section('Preview');scenario('clean');show_preview_detail('starting-conditions')
+    start=css('[data-preview-control=start-time]');clock(start,'09:00')
+    browser.execute_script("arguments[0].dispatchEvent(new Event('change', {bubbles:true}))",script_args=[start])
+    wait(lambda: css('[data-preview-control=scenario]').get_property('value') == 'custom')
+    test_address('https://unrelated.example/');assert draft_state('allowed')
+    section('Rules');assert text('#domains').startswith('View domains') and not edit('li-block-enabled').is_enabled()
+    nav('YouTube');assert edit('yt-short-amount').is_enabled()
+    print('PASS an exempt page in Preview cannot unlock the saved rule; unrelated websites remain editable.')
+
+    nav('Protection'); click('#protection-access > summary'); choice(css('#settings-access-mode'),'code')
+    click('#save'); click('#dialog-accept'); wait(lambda: text('#settings-access')=='Unlock settings')
+    assert text('#view-title')=='Settings locked' and not css('#sidebar').is_displayed()
+    click('#settings-access'); enter(css('#dialog-body input'),'WRONG');click('#dialog-accept')
+    wait(lambda:'did not match' in text('#notice')); assert text('#view-title')=='Settings locked'
+    click('#settings-access'); code=text('#dialog-body p').split()[-1];enter(css('#dialog-body input'),code);click('#dialog-accept')
+    wait(lambda:text('#view-title')=='Protection');nav('YouTube')
+    assert edit('yt-short-amount').is_enabled(); click('#clock-tools summary');click('#next-boundary')
+    assert text('#settings-access')=='Unlock settings' and text('#view-title')=='Settings locked'
+    click('#settings-access'); code=text('#dialog-body p').split()[-1];enter(css('#dialog-body input'),code);click('#dialog-accept')
+    assert not edit('yt-short-amount').is_enabled() and text('#window-status').startswith('Locked until')
+    print('PASS settings challenge: wrong code rejected, correct code admitted, window closure still wins.')
+
+
+def planner_walkthrough(browser, url, screenshots):
+    """Exercise the ruler and exact-time rows in an independent saved workspace."""
+    css = lambda selector: browser.find_element(By.CSS_SELECTOR, selector)
+    many = lambda selector: browser.find_elements(By.CSS_SELECTOR, selector)
+    click = lambda selector: css(selector).click()
+    text = lambda selector: css(selector).text
+    wait = lambda condition: Wait(browser, timeout=10, interval=.05).until(lambda _: condition())
+    pointer = lambda: browser.actions.sequence('pointer', 'planner-mouse', pointer_params={'pointerType':'mouse'})
+    keyboard = lambda: browser.actions.sequence('key', 'planner-keyboard')
+    track = '#schedule-track'
+    placement = '#schedule-placement-time'
+    initial = [('10:00','10:20'), ('12:00','12:20')]
+
+    def open_protection():
+        if css('#browse').is_displayed() and css('#browse').get_attribute('aria-expanded') == 'false':
+            click('#browse')
+        browser.find_element(By.XPATH, "//button[.//span[@class='name' and text()='Protection']]").click()
+        assert css('#protection-windows').is_displayed() and css(track).is_displayed()
+
+    def rows():
+        return many('#intervals > li')
+
+    def field(row, edge):
+        return row.find_element(By.CSS_SELECTOR, f'[data-time={edge}]')
+
+    def pair(row):
+        return tuple(field(row, edge).get_property('value') for edge in ('start','end'))
+
+    def assert_times(expected):
+        assert [pair(row) for row in rows()] == expected, ([pair(row) for row in rows()], expected)
+
+    def row_for(times):
+        for row in rows():
+            if pair(row) == times: return row
+        raise AssertionError((times, [pair(row) for row in rows()]))
+
+    def type_time(times, edge, value):
+        control = field(row_for(times), edge)
+        assert control.get_attribute('type') == 'text'
+        control.clear()
+        control.send_keys(value)
+        assert control.get_property('value') == value, (value, control.get_property('value'))
+        control.send_keys(Keys.TAB)
+        result = (value,times[1]) if edge == 'start' else (times[0],value)
+        assert row_for(result)
+        return result
+
+    def days(times, preset):
+        row = row_for(times)
+        select = row.find_element(By.CSS_SELECTOR, '.window-days select')
+        if not select.is_displayed():
+            row.find_element(By.CSS_SELECTOR, '.window-days summary').click()
+        select.find_element(By.CSS_SELECTOR, f'option[value={preset}]').click()
+        return row_for(times)
+
+    def top():
+        css('body').send_keys(Keys.CONTROL, Keys.HOME, Keys.NULL)
+
+    def rect(node):
+        return browser.execute_script("""
+          const r=arguments[0].getBoundingClientRect();
+          return [r.left,r.top,r.width,r.height];
+        """, script_args=[node])
+
+    def axis(time):
+        h, m, *seconds = map(int, time.split(':'))
+        return ((h * 60 + m + (seconds[0] / 60 if seconds else 0) - 360) % 1440) / 1440
+
+    def ruler_point(time):
+        left, y, width, height = rect(css(track))
+        return round(left + width * axis(time)), round(y + height / 2)
+
+    def segment_at(time):
+        left, _, width, _ = rect(css(track))
+        target = left + width * axis(time)
+        matches = [s for s in many('.interval-segment') if s.is_displayed() and abs(rect(s)[0] - target) < 2]
+        assert len(matches) == 1, (time, target, len(matches))
+        return matches[0]
+
+    def place(time, start, end):
+        top()
+        pointer().pointer_move(*ruler_point(time)).perform()
+        wait(lambda: css(placement).is_displayed() and start in text(placement) and end in text(placement))
+        pointer().click().perform()
+
+    def drag(start, mode, minutes, cancel=False):
+        top()
+        segment = segment_at(start)
+        handle = segment.find_element(By.CSS_SELECTOR, f'[data-drag={mode}]')
+        before = rect(segment)
+        delta = round(rect(css(track))[2] * minutes / 1440)
+        pointer().pointer_move(0, 0, origin=handle).pointer_down().pointer_move(delta, 0, duration=180, origin='pointer').perform()
+        if cancel:
+            # The resize must visibly preview, then Escape must undo it while the mouse is held.
+            assert abs(rect(segment)[2] - before[2]) > 3
+            keyboard().key_down(Keys.ESCAPE).key_up(Keys.ESCAPE).perform()
+        pointer().pointer_up().perform()
+        if cancel:
+            assert all(abs(a-b) < 1 for a,b in zip(rect(segment_at(start)), before))
+
+    def split_at(start):
+        segment = segment_at(start)
+        block = segment.find_element(By.XPATH, "./ancestor::*[contains(concat(' ',normalize-space(@class),' '),' interval-block ')][1]")
+        parts = [rect(s) for s in block.find_elements(By.CSS_SELECTOR, '.interval-segment') if s.is_displayed()]
+        left, _, width, _ = rect(css(track))
+        assert len(parts) == 2 and abs(parts[0][1] - parts[1][1]) < 1
+        assert abs(min(p[0] for p in parts) - left) < 2
+        assert abs(max(p[0]+p[2] for p in parts) - left-width) < 2
+
+    def add_at_clock():
+        css('#protection-add-window').send_keys(Keys.SPACE)
+        return ('10:00','10:30')
+
+    def save(revision):
+        click('#save'); click('#dialog-accept')
+        wait(lambda: f'Saved version {revision}.' in text('#notice'))
+
+    def discard():
+        click('#discard'); click('#dialog-accept')
+        wait(lambda: not css('#draft-bar').is_displayed())
+
+    def no_overflow():
+        width, scroll = browser.execute_script('return [window.innerWidth, document.documentElement.scrollWidth]')
+        assert scroll <= width, (width, scroll)
+        return width
+
+    def shot(name, selector=None):
+        if screenshots:
+            screenshots.mkdir(parents=True, exist_ok=True)
+            (screenshots / (name + '.png')).write_bytes(browser.screenshot(element=css(selector) if selector else None, format='binary', full=False))
+
+    browser.navigate(url)
+    wait(lambda: text('#window-status') == 'Editing open until 10:20')
+    open_protection(); assert_times(initial)
+    assert not css('#draft-bar').is_displayed()
+    type_time(initial[0], 'end', '10:04')
+    click('#save')
+    assert text('#dialog-accept') == 'Save and lock now' and 'will lock' in text('#dialog-body')
+    assert all(target in text('#dialog-body') for target in ('about:addons','about:support','about:profiles','about:debugging'))
+    css('#confirm button[value=cancel]').click()
+    assert text('#window-status') == 'Editing open until 10:20'
+    assert_times([('10:00','10:04'), initial[1]])
+    discard(); assert_times(initial)
+    place('16:00', '16:00', '16:30')
+    click('#protection-enabled'); click('#save')
+    assert text('#dialog-accept') == 'Save and turn off'
+    assert [e.text for e in many('#dialog-body dd')] == ['Every day, 4:00 PM–4:30 PM']
+    assert 'Window added' in text('#dialog-body') and 'website blocking' in text('#dialog-body')
+    shot('turn-off-with-window', '#confirm')
+    css('#confirm button[value=cancel]').click(); discard(); assert_times(initial)
+    # Deliberately off-quarter pointer positions must snap, while text fields retain exact seconds.
+    place('08:47', '08:45', '09:15')
+    assert_times([('08:45','09:15'), *initial])
+    drag('08:45', 'move', 65)
+    assert_times([('09:45','10:15'), *initial])
+    drag('09:45', 'start', -17)
+    assert_times([('09:30','10:15'), *initial])
+    drag('09:30', 'end', 32)
+    overlap = ('09:30','10:45')
+    assert_times([overlap, *initial])
+    assert abs(rect(segment_at('09:30'))[1] - rect(segment_at('10:00'))[1]) > 1
+    drag('09:30', 'end', 60, cancel=True)
+    assert_times([overlap, *initial])
+
+    place('05:46', '05:45', '06:15')
+    assert_times([overlap, *initial, ('05:45','06:15')])
+    split_at('05:45')
+    split = type_time(('05:45','06:15'), 'start', '04:15:17')
+    split = type_time(split, 'end', '07:45:33')
+    split_at(split[0])
+    evening = add_at_clock()
+    evening = type_time(evening, 'start', '22:17:05')
+    evening = type_time(evening, 'end', '02:04:33')
+    row = days(evening, 'custom')
+    checks = row.find_elements(By.CSS_SELECTOR, '.window-days input[type=checkbox]')
+    assert len(checks) == 7 and all(c.is_displayed() and c.is_selected() for c in checks)
+    checks[0].send_keys(Keys.SPACE)
+    assert not row_for(evening).find_elements(By.CSS_SELECTOR, '.window-days input[type=checkbox]')[0].is_selected()
+    row = days(evening, 'weekdays')
+    assert 'Weekdays' in row.find_element(By.CSS_SELECTOR, '.window-days summary').text
+    row = days(evening, 'weekends')
+    summary = row.find_element(By.CSS_SELECTOR, '.window-days summary')
+    assert 'Weekends' in summary.text
+    if row.find_element(By.CSS_SELECTOR, '.window-days select').is_displayed(): summary.click()
+    saved = [overlap, *initial, evening, split]
+    assert_times(saved)
+    top(); no_overflow(); shot('desktop-protection-planner')
+    save(1)
+    assert text('#window-status') == 'Editing open until 10:45'
+    browser.navigate(url); wait(lambda: text('#window-status') == 'Editing open until 10:45')
+    open_protection(); assert_times(saved)
+    assert 'Weekends' in row_for(evening).find_element(By.CSS_SELECTOR, '.window-days summary').text
+    print('PASS planner pointer placement, hover, snapping, move, both resize handles, Escape cancellation, overlap lanes, split ruler and exact second/day edits.')
+
+    staged = add_at_clock()
+    assert staged in [pair(row) for row in rows()]
+    click('#clock-tools summary'); click('#next-boundary')
+    assert text('#window-status') == 'Locked until 12:00'
+    assert not css('#save').is_enabled() and not css('#protection-add-window').is_enabled()
+    assert all(not f.is_enabled() or f.get_property('readOnly') for f in many('#intervals :is([data-time],select,[data-remove])'))
+    locked_times = [pair(row) for row in rows()]
+    assert staged in locked_times
+    top()
+    pointer().pointer_move(*ruler_point('15:00')).perform()
+    assert not css(placement).is_displayed()
+    pointer().click().perform()
+    segment = segment_at(overlap[0])
+    delta = round(rect(css(track))[2] * 60 / 1440)
+    pointer().pointer_move(0, 0, origin=segment).pointer_down().pointer_move(delta, 0, duration=180, origin='pointer').pointer_up().perform()
+    assert_times(locked_times)
+    css('body').send_keys(Keys.CONTROL, 's', Keys.NULL)
+    wait(lambda: 'draft is retained' in text('#notice'))
+    click('#next-boundary'); assert text('#window-status') == 'Editing open until 12:20'
+    assert_times(locked_times); assert css('#save').is_enabled()
+    discard(); assert_times(saved)
+
+    # Sunday's late opening extends into Monday, despite Monday not being a selected day.
+    css('#clock-day option[value="0"]').click(); click('#apply-clock')
+    assert text('#clock-now') == 'Sunday · 12:00'
+    click('#next-boundary'); assert text('#window-status') == 'Locked until 22:17'
+    click('#next-boundary')
+    assert text('#clock-now') == 'Sunday · 22:17:05' and text('#window-status') == 'Editing open until Monday 02:04'
+    click('#next-boundary')
+    assert text('#clock-now') == 'Monday · 02:04:33' and text('#window-status') == 'Locked until 04:15'
+    print('PASS planner save/reload, saved-window read-only pointer and controls, retained draft, discard and Sunday-to-Monday weekend spill.')
+
+    browser.navigate(url); wait(lambda: text('#window-status') == 'Editing open until 10:45')
+    browser.set_window_rect(width=780,height=1500)
+    old = browser.execute_script('return window.devicePixelRatio')
+    with browser.using_context('chrome'):
+        browser.execute_script('window.ZoomManager.setZoomForBrowser(window.gBrowser.selectedBrowser, 2)')
+    wait(lambda: browser.execute_script('return window.devicePixelRatio') / old >= 1.99)
+    open_protection(); assert_times(saved)
+    width = no_overflow(); assert width <= 400, width
+    browser.execute_script("document.getElementById('schedule-times-heading').scrollIntoView({block:'start'})")
+    shot('narrow-protection-planner')
+    summary = row_for(evening).find_element(By.CSS_SELECTOR, '.window-days summary')
+    summary.click(); no_overflow(); summary.click()
+    full_day = type_time(add_at_clock(), 'start', '00:00')
+    full_day = type_time(full_day, 'end', '24:00')
+    with_full_day = [overlap, *initial, evening, full_day, split]
+    assert_times(with_full_day); no_overflow()
+    save(2)
+    browser.navigate(url); wait(lambda: text('#window-status') == 'Editing open')
+    open_protection(); assert_times(with_full_day)
+    row_for(full_day).find_element(By.CSS_SELECTOR, '[data-remove]').send_keys(Keys.ENTER)
+    assert_times(saved); discard(); assert_times(with_full_day)
+    print(f'PASS planner at {width} CSS px: no overflow, keyboard add/remove, exact all-day interval saved and restored.')
+    browser.actions.release()
+    with browser.using_context('chrome'):
+        browser.execute_script('window.ZoomManager.setZoomForBrowser(window.gBrowser.selectedBrowser, 1)')
+    wait(lambda: browser.execute_script('return window.devicePixelRatio') / old <= 1.01)
+    browser.set_window_rect(width=1280,height=960)
+
+
+def upgraded_history(browser, url):
+    # Use a separate localhost origin for a genuine v1 IndexedDB upgrade.
+    browser.navigate(url+'test-blocklist.txt')
+    def verifier(password):
+        salt=b'prototype-sample'
+        digest=hashlib.pbkdf2_hmac('sha256',password.encode(),salt,600000)
+        return f'pbkdf2-sha256:600000:{salt.hex()}:{digest.hex()}'
+    old, active = verifier('former sample'), verifier('current sample')
+    def version(rev, amount, password):
+        config={'sites':[{'id':'youtube','name':'YouTube','basis':'open','patterns':['youtube.com'],'exceptions':[],'blockPassword':password}],
+                'rules':[{'id':'short','name':'Short limit','kind':'budget','enabled':True,'members':['youtube'],'amount':amount,
+                          'period':1440,'method':'fixed','offset':0,'rollover':False,'schedule':[{'days':list(range(7)),'start':'00:00','end':'24:00'}]}],
+                'protection':{'enabled':False,'windows':[],'surfaces':[],'accessMode':'password','accessPassword':password}}
+        return {'revision':rev,'date':None,'summary':[f'Fixture version {rev}'],'config':config}
+    legacy={'format':1,'revision':1,'versions':[version(0,40,old),version(1,50,active)]}
+    assert browser.execute_async_script("""
+      const [record,done]=arguments, req=indexedDB.open('leechblock-isolated-design-preview-v1',1);
+      req.onupgradeneeded=()=>req.result.createObjectStore('demo').put(record,'workspace');
+      req.onsuccess=()=>{req.result.close();done(true)}; req.onerror=()=>done(req.error.message);
+    """,script_args=[legacy]) is True
+    browser.navigate(url)
+    css=lambda selector: browser.find_element(By.CSS_SELECTOR,selector)
+    wait=lambda pred: Wait(browser,timeout=10,interval=.05).until(lambda _:pred())
+    def unlock(password):
+        css('#settings-access').click();css('#dialog-body input').send_keys(password);css('#dialog-accept').click()
+    wait(lambda:css('#view-title').text=='Settings locked');unlock('current sample')
+    wait(lambda:css('#view-title').text=='YouTube')
+    browser.find_element(By.XPATH,"//nav[@id='sections']/button[text()='History']").click()
+    css('#content article:last-child button').click();css('#dialog-accept').click();css('#save').click()
+    wait(lambda:'Saved version 2' in css('#notice').text)
+    browser.navigate(url);wait(lambda:css('#view-title').text=='Settings locked')
+    unlock('former sample');wait(lambda:'did not match' in css('#notice').text)
+    unlock('current sample');wait(lambda:css('#view-title').text=='YouTube')
+    assert css('[data-editor-key=short-amount]').get_property('value')=='40'
+    record=browser.execute_async_script("""
+      const done=arguments[0], req=indexedDB.open('leechblock-isolated-design-preview-v1');
+      req.onsuccess=()=>{const db=req.result, read=db.transaction('demo').objectStore('demo').get('workspace');
+        read.onsuccess=()=>{db.close();done(read.result)};};
+    """)
+    assert old not in str(record) and active not in str(record['versions'])
+    assert record['config']['sites'][0]['blockPassword']==active
+    print('PASS existing history upgraded in place: restored allowance, current passwords retained, retired password rejected after reload.')
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--firefox',required=True);parser.add_argument('--screenshots',type=Path);args=parser.parse_args()
+    root=Path(__file__).resolve().parents[1]/'prototype'
+    # Separate HTTP origins keep the planner's saved versions out of the existing revision walkthrough.
+    handler=partial(QuietHandler,directory=str(root))
+    with ThreadingHTTPServer(('127.0.0.1',0),handler) as server, ThreadingHTTPServer(('127.0.0.1',0),handler) as planner_server:
+        for s in (server,planner_server):
+            Thread(target=s.serve_forever,daemon=True).start()
+        browser=Marionette(bin=args.firefox,port=0,headless=True,gecko_log='-')
+        try:
+            cap=browser.start_session();print('Firefox',cap['browserVersion']);browser.set_window_rect(width=1280,height=960)
+            planner_walkthrough(browser,f'http://127.0.0.1:{planner_server.server_port}/',args.screenshots)
+            walkthrough(browser,f'http://127.0.0.1:{server.server_port}/',args.screenshots)
+            upgraded_history(browser,f'http://localhost:{server.server_port}/')
+        finally:
+            browser.cleanup();server.shutdown();planner_server.shutdown()
+
+
+if __name__=='__main__':
+    main()

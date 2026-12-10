@@ -92,20 +92,10 @@ function initializePage() {
 			}
 		}
 
-		// Get list of sets to override
-		let numSets = +options["numSets"];
-		for (let set = 1; set <= numSets; set++) {
-			if (options[`allowOverride${set}`]) {
-				let setName = options[`setName${set}`];
-				if (setName) {
-					gOverrideSetNames.push(`Block Set ${set} (${setName})`);
-				} else {
-					gOverrideSetNames.push(`Block Set ${set}`);
-				}
-			}
-		}
-
-		confirmAccess(options);
+		browser.runtime.sendMessage({ type: "website-settings", op: "override-targets" }).then(names => {
+			gOverrideSetNames = names;
+			confirmAccess(options);
+		}, onError);
 	}
 
 	function onError(error) {
@@ -291,7 +281,7 @@ function activateOverride() {
 		if (gOverrideSetNames.length > 0) {
 			$("#alertOverrideNoSets").hide();
 			$("#alertOverrideSets").show();
-			$("#alertOverrideSetList").html("<ul><li>" + gOverrideSetNames.join("</li><li>") + "</li></ul>");
+			$("#alertOverrideSetList").empty().append($("<ul>").append(gOverrideSetNames.map(name => $("<li>").text(name)[0])));
 		}
 		if (gOverrideLimit) {
 			$("#alertOverrideLimit").show();

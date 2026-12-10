@@ -1,0 +1,683 @@
+import '../common.js';
+import {registerLegacyMatcher, targetErrors} from '../prototype/matching.mjs';
+import {validateRules} from '../prototype/editor.mjs';
+import {protectionErrors, SURFACES} from '../prototype/workspace.mjs';
+import {isPasswordVerifier} from '../prototype/demo-credentials.mjs';
+
+const {PER_SET_OPTIONS, GENERAL_OPTIONS, MAX_SETS, PARSE_URL, LEECHBLOCK_URL,
+  getRegExpSites, getTimePeriodStart, getMinPeriods, cleanTimePeriods,
+  decodeDays, updateRolloverTime, cleanOptions} = globalThis.LeechBlockLegacy;
+const FORMAT = 'leechblock-website-settings';
+const VERSION = 1;
+const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
+const DERIVED = ['blockRE', 'allowRE', 'referRE', 'keywordRE'];
+const RUNTIME_GENERAL = new Set(['oret', 'orlps', 'orlc']);
+const PAGE_FLAGS = ['prevOpts', 'prevGenOpts', 'prevAddons', 'prevSupport', 'prevProfiles', 'prevDebugging', 'prevOverride'];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ALL_DAY = '0000-2400';
+const own = (value, key) => Object.hasOwn(value, key);
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const clone = value => structuredClone(value);
+const previousConfig = previous => previous?.config ?? previous;
+const secretKey = key => ['password', 'orp', 'orcode'].includes(key) || /^passwordSetSpec\d+$/.test(key);
+const timeKey = key => /^timedata\d+$/.test(key) || RUNTIME_GENERAL.has(key);
+const error = reason => { throw new Error(reason); };
+
+// Match the original raw URL, including its deliberate prefix matching and
+// optional www prefix. Native website patterns use the stricter new matcher.
+// Cache only compiled patterns, not URLs or any browsing data.
+const matchCache = new Map();
+registerLegacyMatcher({
+  url(site, url) {
+    if (typeof url !== 'string' || site.legacyAllowLBWebsite !== false && url.startsWith(LEECHBLOCK_URL)) return null;
+    const parts = PARSE_URL.exec(url);
+    if (!parts) return null;
+    return parts[1] + (parts[8] || '') + (parts[9] && (!site.ignoreHash || parts[9].startsWith('#!')) ? parts[9] : '');
+  },
+  pattern(site, pattern, url) {
+    const key = `${!!site.matchSubdomains}:${pattern}`;
+    let regexp = matchCache.get(key);
+    if (!regexp) {
+      const source = getRegExpSites(pattern, !!site.matchSubdomains).block;
+      if (!source) return false;
+      regexp = new RegExp(source, 'i');
+      if (matchCache.size >= 2048) matchCache.clear();
+      matchCache.set(key, regexp);
+    }
+    return regexp.test(url);
+  }
+});
+
+function optionDefinition(key) {
+  if (own(GENERAL_OPTIONS, key)) return GENERAL_OPTIONS[key];
+  if (key === 'timerVisible') return {type:'boolean'};
+  if (key === 'timerSize' || key === 'timerLocation') return {type:'string'};
+  const match = /^([a-zA-Z]+)(\d+)$/.exec(key);
+  if (!match) return null;
+  const [, prefix, number] = match;
+  if (Number(number) < 1 || Number(number) > MAX_SETS || String(Number(number)) !== number) return null;
+  if (own(PER_SET_OPTIONS, prefix)) return PER_SET_OPTIONS[prefix];
+  if (DERIVED.includes(prefix)) return {type:'string'};
+  if (prefix === 'prevExts') return {type:'boolean'};
+  if (prefix === 'timedata') return {type:'runtime'};
+  return null;
+}
+
+function optionValue(value, key, definition, source) {
+  const type = definition.type;
+  if (type === 'array') {
+    if (Array.isArray(value) && value.length === 7 && value.every(v => typeof v === 'boolean')) return [...value];
+    if (source === 'options-only' && /^(?:0|[1-9]\d*)$/.test(String(value)) && Number(value) <= 127) return decodeDays(Number(value));
+    return error(`Invalid day selection in ${key}.`);
+  }
+  if (typeof value !== type || type === 'number' && !Number.isFinite(value)) return error(`Invalid value for ${key}.`);
+  return type === 'string' && source === 'options-only' && !/^(sites|times)\d+$/.test(key) ? unescape(value) : value;
+}
+
+function safeTimes(value, field) {
+  if (!value) return '';
+  if (!/^\d{4}-\d{4}(?:[, ]+\d{4}-\d{4})*$/.test(value) || getMinPeriods(value).some(({start,end}) =>
+    start >= end || end > 1440) || value.split(/[, -]+/).some(clock => Number(clock.slice(2)) >= 60)) error(`Invalid time periods in ${field}.`);
+  return cleanTimePeriods(value);
+}
+
+function validateLegacyOptions(options) {
+  safeTimes(options.apt, 'apt');
+  if (options.oa !== undefined && !/^[0-4]$/.test(options.oa)) error('Invalid legacy settings access method.');
+  if (options.ora !== undefined && !/^[0-489]$/.test(options.ora)) error('Invalid legacy override access method.');
+  for (const key of ['clockOffset','ignoreJumpSecs','timerMaxHours','warnSecs','saveSecs','processTabsSecs','orm','orln','orlp']) {
+    const value = options[key];
+    if (value && (!/^-?\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || key !== 'clockOffset' && Number(value) < 0)) error(`Invalid value for ${key}.`);
+  }
+  for (let set = 1; set <= Number(options.numSets); set++) {
+    safeTimes(options[`times${set}`], `times${set}`);
+    for (const key of ['limitMins','limitPeriod','delaySecs','delayAllowMins','reloadSecs','minBlock','waitSecs','limitOffset']) {
+      const value = options[`${key}${set}`];
+      if (value && (!/^-?\d+(?:\.\d+)?$/.test(value) || !Number.isFinite(Number(value)) || key !== 'limitOffset' && Number(value) <= 0)) error(`Invalid value for ${key}${set}.`);
+    }
+    for (const [key, flags] of [['regexpBlock','i'],['regexpAllow','i'],['regexpKeyword','iu'],['blockRE','i'],['allowRE','i'],['referRE','i'],['keywordRE','iu']]) {
+      const expression = options[`${key}${set}`];
+      if (expression) try { new RegExp(expression, flags); } catch { error(`Invalid regular expression in ${key}${set}.`); }
+    }
+  }
+}
+
+// Deterministic identifiers for genuinely old sets lacking the fork's stable
+// timer UUID. Use set identity, not password, label, timer position or usage.
+function hash(text, seed = 2166136261) {
+  let result = seed;
+  for (let i = 0; i < text.length; i++) result = Math.imul(result ^ text.charCodeAt(i), 16777619);
+  return (result >>> 0).toString(16).padStart(8, '0');
+}
+function stableUUID(text) {
+  const value = [2166136261, 73856093, 19349663, 83492791].map(seed => hash(text, seed)).join('');
+  return `${value.slice(0,8)}-${value.slice(8,12)}-5${value.slice(13,16)}-8${value.slice(17,20)}-${value.slice(20)}`;
+}
+function targetList(text) {
+  return [...new Set((text || '').trim().split(/\s+/).filter(Boolean).filter(token => !token.startsWith('#')).map(token => token.replace(/^www\./, '').toLowerCase()))].sort();
+}
+function fingerprint(options, set, exact = false) {
+  const get = key => options[`${key}${set}`] ?? PER_SET_OPTIONS[key].def;
+  return JSON.stringify([targetList(get('sites')), get('regexpBlock'), get('regexpAllow'), get('regexpKeyword'), get('sitesURL'),
+    get('blockURL'), !!(get('limitMins') && get('limitPeriod')), !!get('times'), get('conjMode'),
+    ...(exact ? [get('limitMins'), get('limitPeriod'), get('times'), get('days'), get('delaySecs')] : [])]);
+}
+function priorSet(options, set, previous, used, exact) {
+  const key = fingerprint(options, set, exact);
+  const matches = [];
+  for (let old = 1; old <= Number(previous?.numSets || 0); old++) {
+    const id = previous[`timerId${old}`];
+    if (UUID.test(id ?? '') && !used.has(id.toLowerCase()) && fingerprint(previous, old, exact) === key) matches.push(old);
+  }
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) {
+    const named = matches.filter(old => previous[`setName${old}`] === (options[`setName${set}`] ?? ''));
+    if (named.length === 1) return named[0];
+    // An unchanged duplicate occupying the same original slot is safe to
+    // retain; otherwise the file lacks enough information to identify it.
+    if (exact && matches.includes(set)) return set;
+    if (!exact) error(`Ambiguous older block set ${set}: include stable timer IDs or edit the current configuration instead.`);
+  }
+  return null;
+}
+function normalizeLegacy(input, source, previous, notices) {
+  if (!record(input)) error('Legacy settings must be an object.');
+  const prior = previousConfig(previous)?.legacy?.options;
+  const options = {};
+  let highest = 0, recognized = 0;
+  for (const [key,value] of Object.entries(input)) {
+    const definition = optionDefinition(key);
+    if (!definition) {
+      if (source !== 'profile') error(`Unsupported legacy setting: ${key}.`);
+      continue;
+    }
+    if (definition.type === 'runtime' || timeKey(key)) continue;
+    if (source === 'options-only' && DERIVED.some(prefix => new RegExp(`^${prefix}\\d+$`).test(key))) continue;
+    recognized++;
+    if (/\d+$/.test(key)) highest = Math.max(highest, Number(/\d+$/.exec(key)[0]));
+    options[key] = optionValue(value, key, definition, source);
+  }
+  if (!recognized && source !== 'profile' && source !== 'normalized') error('No recognized LeechBlock settings were found.');
+  if (!recognized) return {};
+  const count = options.numSets === undefined ? Math.max(6, highest) : Number(options.numSets);
+  if (!Number.isInteger(count) || count < 1 || count > MAX_SETS || source !== 'profile' && highest > count) error('Invalid number of legacy block sets.');
+  options.numSets = String(count);
+  for (const key of ['password', 'orp', 'orcode']) if (source !== 'profile' && !own(options, key) && own(prior ?? {}, key)) options[key] = prior[key];
+  // A settings-only export deliberately omits credentials. Do not interpret
+  // that omission as consent to replace an active challenge with a blank one.
+  if (source !== 'profile') {
+    const missing = field => !own(options,field);
+    if ((options.oa === '1' || options.ora === '1') && missing('password') ||
+      options.ora === '9' && missing('orp') || options.ora === '8' && missing('orcode')) {
+      error('This import requires a legacy access credential. Import over the current configuration or use an export that explicitly includes passwords.');
+    }
+  }
+
+  // Identify explicit UUIDs first, then match missing identifiers against the
+  // previous configuration. Never reuse a UUID for the second copied set.
+  const ids = new Set();
+  for (let set = 1; set <= count; set++) {
+    const key = `timerId${set}`, id = options[key];
+    if (!id) continue;
+    if (!UUID.test(id) || ids.has(id.toLowerCase())) {
+      if (source !== 'profile') error(`Invalid or duplicate timer identity in set ${set}.`);
+      delete options[key];
+      notices.push(`Block set ${set}: repaired a missing or duplicate timer identity.`);
+      continue;
+    }
+    ids.add(id.toLowerCase());
+  }
+  for (let set = 1; set <= count; set++) {
+    const key = `timerId${set}`;
+    if (!options[key]) {
+      const match = priorSet(options, set, prior, ids, true) ?? priorSet(options, set, prior, ids, false);
+      let id = match === null ? stableUUID(`set:${set}:${fingerprint(options,set)}`) : prior[`timerId${match}`];
+      for (let n = 1; ids.has(id.toLowerCase()); n++) id = stableUUID(`set:${set}:${n}:${fingerprint(options,set)}`);
+      options[key] = id;
+      ids.add(id.toLowerCase());
+    }
+    if (source !== 'profile' && !own(options, `passwordSetSpec${set}`)) {
+      for (let old = 1; old <= Number(prior?.numSets || 0); old++) {
+        if (prior[`timerId${old}`]?.toLowerCase() === options[key].toLowerCase() && own(prior, `passwordSetSpec${old}`)) {
+          options[`passwordSetSpec${set}`] = prior[`passwordSetSpec${old}`];
+          break;
+        }
+      }
+    }
+    if (source !== 'profile' && /^(?:\w+\/)?password\.html\?\$S&\$U$/.test(options[`blockURL${set}`] ?? '')) {
+      const mode = options[`passwordRequire${set}`] ?? '0';
+      const key = mode === '1' ? 'orp' : mode === '2' ? 'password' : `passwordSetSpec${set}`;
+      if (!own(options,key)) error(`Block set ${set} requires a credential omitted from the settings export. Import over its current identity or include passwords explicitly.`);
+    }
+    if (own(options, `prevExts${set}`)) {
+      options[`prevAddons${set}`] = options[`prevExts${set}`];
+      delete options[`prevExts${set}`];
+    }
+    // The profile cleaner intentionally repairs older display settings.
+    // Reject malformed imported values before that repair could hide an error.
+    if (source !== 'profile') {
+      for (const [name,format] of [['timerSize',/^[0-3]$/],['timerAnchor',/^[0-8]$/]]) {
+        const key = `${name}${set}`;
+        if (own(options,key) && !format.test(options[key])) error(`Invalid value for ${key}.`);
+      }
+      for (const name of ['timerOffsetX','timerOffsetY']) {
+        const key = `${name}${set}`;
+        if (own(options,key) && (!options[key].trim() || !Number.isFinite(Number(options[key])) || Math.abs(Number(options[key])) > 1000000)) error(`Invalid value for ${key}.`);
+      }
+    }
+  }
+  cleanOptions(options);
+  for (const key of RUNTIME_GENERAL) delete options[key];
+  // Local storage can retain removed numbered keys after a resize. They are
+  // not members of the current configuration and must not resurrect on export.
+  for (const key of Object.keys(options)) {
+    const number = /\d+$/.exec(key);
+    if (number && Number(number[0]) > count) delete options[key];
+  }
+  validateLegacyOptions(options);
+  for (let set = 1; set <= count; set++) {
+    const compiled = getRegExpSites(options[`sites${set}`], options.matchSubdomains);
+    for (const [index, name] of DERIVED.entries()) {
+      const key = `${name}${set}`;
+      if (!own(options, key)) options[key] = compiled[['block','allow','refer','keyword'][index]];
+    }
+  }
+  return options;
+}
+
+function daySelection(value) { return ALL_DAYS.filter(day => value[day]); }
+function clock(minutes) { return `${String(Math.floor(minutes / 60)).padStart(2,'0')}:${String(minutes % 60).padStart(2,'0')}`; }
+function schedule(times, days) {
+  return getMinPeriods(times || ALL_DAY).map(({start,end}) => ({days:[...days],start:clock(start),end:clock(end)}));
+}
+function basis(options, set) {
+  return options[`countAudio${set}`] ? (options[`countFocus${set}`] ? 'focused-audio' : 'audio') : options[`countFocus${set}`] ? 'focused' : 'open';
+}
+function getTimedata(input, set, now, options, source) {
+  if (source !== 'profile' || !own(input, `timedata${set}`)) return null;
+  const data = input[`timedata${set}`];
+  if (!Array.isArray(data) || data.length < 4 || data.length > 9 || data.some((v,i) => typeof v !== 'number' || !Number.isFinite(v) || v < 0 && i !== 2)) {
+    error(`Invalid in-profile usage data for block set ${set}.`);
+  }
+  const result = [...data];
+  while (result.length < 9) result.push(0);
+  const current = Math.floor(now / 1000) + Number(options.clockOffset || 0) * 60;
+  if (result[4] < current) result[4] = 0;
+  if (result[8] < current) result[8] = 0;
+  return result;
+}
+function projection(options, set, timedata, now) {
+  const get = key => options[`${key}${set}`];
+  const tokens = get('sites').trim().split(/\s+/).filter(token => token && !token.startsWith('#'));
+  const patterns = [...new Set(tokens.filter(token => !/^[+>~]/.test(token)))];
+  const exceptions = [...new Set(tokens.filter(token => token.startsWith('+')).map(token => token.slice(1)))];
+  const days = daySelection(get('days'));
+  const times = cleanTimePeriods(get('times'));
+  const name = get('setName') || `Block Set ${set}`;
+  const reason = text => ({name,reason:text});
+  const hasLimit = !!(get('limitMins') && get('limitPeriod'));
+  const delay = /^(?:\w+\/)?delayed\.html\?\$S&\$U$/.test(get('blockURL'));
+  const block = /^(?:\w+\/)?blocked\.html\?\$S&\$U$/.test(get('blockURL'));
+  if (PAGE_FLAGS.some(get)) return reason('Explicit legacy settings or Firefox-page protection is retained in the original engine.');
+  if (timedata?.[2] < 0) return reason('The original usage counter is explicitly suspended.');
+  if (timedata?.[4] > now / 1000 + Number(options.clockOffset) * 60 || timedata?.[8] > now / 1000 + Number(options.clockOffset) * 60) return reason('An active lockdown or minimum block is retained with its original counter.');
+  if (!tokens.length && !get('regexpBlock') && !get('sitesURL') && !get('blockRE') && !get('referRE')) {
+    if (get('setName') || times || hasLimit) return reason('No website targets: retained as an incomplete legacy set; its name or schedule does not enable protection.');
+    return {name,empty:true};
+  }
+  if (Number(options.clockOffset) || options.allFocused || !options.useDocFocus || options.processActiveTabs || options.ignoreJumpSecs) return reason('Custom legacy clock, focus or tab processing requires the original evaluator.');
+  if (tokens.some(token => /^[>~]/.test(token)) || get('sitesURL') || get('regexpBlock') || get('regexpAllow') || get('regexpKeyword')) return reason('Custom expressions, keywords, referrers or hosted lists require original matching semantics.');
+  const compiled = getRegExpSites(get('sites'), options.matchSubdomains);
+  if (DERIVED.some((key,index) => get(key) !== compiled[['block','allow','refer','keyword'][index]])) return reason('Saved matching expressions differ from the website list; original expressions are retained.');
+  if (options.allowLBWebsite && compiled.block && new RegExp(compiled.block,'i').test(LEECHBLOCK_URL) && !(compiled.allow && new RegExp(compiled.allow,'i').test(LEECHBLOCK_URL))) return reason('The legacy documentation exemption affects this target and its accounting.');
+  if (get('countAllowed') || get('incogMode') !== '0' || get('activeTabMode') !== '0' || get('waitSecs')) return reason('Exception accounting or special tab scope requires the original evaluator.');
+  if (get('applyFilter') || get('closeTab') || get('minBlock') || get('reloadSecs') || get('addHistory') || get('customMsg') || get('allowOverride') || get('passwordRequire') !== '0' || get('passwordSetSpec') || (!block && !delay)) return reason('Custom block actions, password admission or override behavior are retained in the original engine.');
+  if (!days.length || get('conjMode') && (!times || !hasLimit) || !times && !hasLimit || !!get('limitMins') !== !!get('limitPeriod')) return reason('Incomplete or inactive blocking conditions are retained without enabling a restriction.');
+  if (delay && (hasLimit || !get('delayFirst') || get('delayFirstMode') !== '0' || get('delayAllowMins'))) return reason('Per-page, per-set, limited-time or budget-triggered delay requires the original delay evaluator.');
+  if (!delay && !get('activeBlock')) return reason('Navigation-only (non-immediate) blocking is retained in the original engine.');
+  const siteBasis = basis(options,set);
+  const site = {patterns,exceptions,basis:siteBasis,legacyMatch:true,matchSubdomains:options.matchSubdomains,ignoreHash:get('ignoreHash'),legacyAllowLBWebsite:options.allowLBWebsite};
+  if (targetErrors(site).length || tokens.some(token => token === 'FILE' || token === '+FILE' || token.includes('://'))) return reason('Targets require legacy URL syntax not supported by the website editor.');
+  const rule = {id:`legacy-rule-${get('timerId').toLowerCase()}`,name,legacySet:set,enabled:!get('disable'),members:[],schedule:schedule(times,days),
+    timer:{id:get('timerId'),visible:get('timerVisible'),label:get('timerLabel'),size:get('timerSize'),anchor:get('timerAnchor'),offsetX:get('timerOffsetX'),offsetY:get('timerOffsetY'),badge:get('showTimer')}};
+  if (delay) {
+    const seconds = Number(get('delaySecs'));
+    if (!Number.isInteger(seconds) || seconds < 1 || seconds > 86400) return reason('Delay value is outside the website editor range.');
+    Object.assign(rule,{kind:'entry',seconds,autoStart:true,requireFocus:get('delayCancel'),autoContinue:get('delayAutoLoad')});
+  } else if (hasLimit) {
+    const period = Number(get('limitPeriod')) / 60, amount = Number(get('limitMins'));
+    // The legacy multi-day anchor differs for non-week periods; retain those
+    // (and values outside the editor's representable range) verbatim.
+    if (!Number.isInteger(period) || period < 1 || period > 10080 || period > 1440 && period !== 10080 || 1440 % period !== 0 && period !== 10080 || amount > period || amount < 0.01 || Math.abs(amount*100 - Math.round(amount*100)) > 1e-7) return reason('Legacy budget period or precision requires the original period evaluator.');
+    const rawOffset = period > 60 ? Number(get('limitOffset') || 0) * 60 : 0;
+    if (!Number.isInteger(rawOffset)) return reason('Fractional legacy reset offset requires the original period evaluator.');
+    const offset = ((rawOffset % period) + period) % period;
+    Object.assign(rule,{kind:'budget',amount,period,method:'fixed',offset,rollover:get('rollover'),legacyPeriod:true});
+    if (times && !get('conjMode')) rule.combine = 'or';
+    else if (times && get('conjMode')) rule.combine = 'and';
+  } else rule.kind = 'block';
+  return {name,site,rule,timedata};
+}
+
+function matchKey(site) {
+  return JSON.stringify([targetList(site.patterns.join(' ')),targetList(site.exceptions.join(' ')),site.matchSubdomains,site.ignoreHash,site.legacyAllowLBWebsite]);
+}
+function exceptionKey(site) { return JSON.stringify([targetList(site.exceptions.join(' ')),site.matchSubdomains,site.ignoreHash,site.legacyAllowLBWebsite]); }
+function patternOverlap(a, b, subdomains) {
+  if (a === b || a.startsWith(b) || b.startsWith(a)) return true;
+  const root = token => token.split(/[/?#]/,1)[0].replace(/^\*+\./,'').replace(/^www\./,'').split(':',1)[0];
+  const x = root(a), y = root(b);
+  if (x.includes('*') || y.includes('*')) return true;
+  return (subdomains || a.includes('*') || b.includes('*')) && (x === y || x.endsWith(`.${y}`) || y.endsWith(`.${x}`));
+}
+function siteName(candidate) {
+  const first = candidate.site.patterns[0]?.replace(/^www\./i,'').replace(/^\*+\./,'').split(/[/:?#]/)[0];
+  const name = first?.split('.')[0] ?? candidate.name;
+  // Preserve user labels on rules. Derive the combined website title from its
+  // actual domain, not potentially contradictory names of the numbered sets.
+  if (candidate.name.toLowerCase().startsWith(name.toLowerCase()) && !/[a-z]/i.test(candidate.name.charAt(name.length))) return candidate.name.slice(0,name.length);
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+function assignSites(candidates, config, previous, reasons) {
+  const old = previousConfig(previous);
+  const previousSites = new Map((old?.sites ?? []).filter(site => site.legacyMatch).map(site => [matchKey(site),site]));
+  const previousRules = new Map((old?.rules ?? []).map(rule => [rule.id,rule]));
+  const claimed = new Set();
+  const identities = new Map();
+  const makeSite = (candidate, patterns) => {
+    const site = {...candidate.site,patterns};
+    const key = matchKey(site);
+    let prior = previousSites.get(key);
+    if (!prior && patterns.length === candidate.site.patterns.length) {
+      const oldRule = previousRules.get(candidate.rule.id);
+      if (oldRule?.members.length === 1) prior = old.sites.find(item => item.id === oldRule.members[0]);
+    }
+    let id = prior && !claimed.has(prior.id) ? prior.id : `legacy-site-${hash(key)}-${hash(key,83492791)}`;
+    if (claimed.has(id)) id = `legacy-site-${stableUUID(key)}`;
+    claimed.add(id);
+    const value = {...site,id,name:prior?.name || siteName(candidate)};
+    config.sites.push(value);
+    identities.set(value.id, {patterns:targetList(patterns.join(' ')),exceptions:exceptionKey(value)});
+    return value;
+  };
+  // Smallest exact scopes first: a superset can then reuse whole sites as a
+  // shared rule. Never split a group's scope across overlapping URL patterns.
+  for (const candidate of [...candidates].sort((a,b) => a.site.patterns.length - b.site.patterns.length || a.rule.legacySet - b.rule.legacySet)) {
+    const {site,rule} = candidate;
+    const patterns = targetList(site.patterns.join(' '));
+    const key = exceptionKey(site);
+    const matched = [];
+    const remaining = new Set(patterns);
+    let ambiguous = false;
+    for (const existing of config.sites) {
+      const identity = identities.get(existing.id);
+      if (identity.exceptions === key && identity.patterns.every(pattern => remaining.has(pattern))) {
+        matched.push(existing);
+        for (const pattern of identity.patterns) remaining.delete(pattern);
+      } else if (patterns.some(a => identity.patterns.some(b => patternOverlap(a,b,site.matchSubdomains || existing.matchSubdomains)))) {
+        ambiguous = true;
+        break;
+      }
+    }
+    if (ambiguous) {
+      reasons[rule.legacySet] = 'Overlapping or partially matching website groups are ambiguous; original URL scope and accounting are retained.';
+      continue;
+    }
+    if (remaining.size) matched.push(makeSite(candidate,site.patterns.filter(token => remaining.has(targetList(token)[0]))));
+    rule.members = matched.map(item => item.id);
+    if (matched.length > 1) rule.shared = true;
+    if (matched.some(item => item.basis !== site.basis)) rule.basis = site.basis;
+    config.rules.push(rule);
+  }
+  config.rules.sort((a,b) => a.legacySet - b.legacySet);
+  // Derive the everyday site's usage selector from its usage-bearing limits,
+  // rather than a delay-only set whose counting flags were irrelevant.
+  const requested = new Map(candidates.map(candidate => [candidate.rule.id,candidate.site.basis]));
+  for (const site of config.sites) {
+    const budgets = config.rules.filter(rule => rule.kind === 'budget' && rule.members.includes(site.id));
+    if (budgets.length) {
+      const counts = new Map();
+      for (const rule of budgets) {
+        const value = requested.get(rule.id);
+        counts.set(value,(counts.get(value) ?? 0) + 1);
+      }
+      site.basis = [...counts].sort((a,b) => b[1] - a[1])[0][0];
+    }
+  }
+  for (const rule of config.rules) {
+    const value = requested.get(rule.id);
+    if (rule.members.some(id => config.sites.find(site => site.id === id).basis !== value)) rule.basis = value;
+    else delete rule.basis;
+  }
+}
+
+// Give original-engine rules a discoverable place on the website screen
+// without representing those rules in the new engine. Only exact, whole-site
+// scopes get an association; ambiguous targets remain in the advanced editor.
+function associateLegacySets(options, config, legacySets, {create=false,previous}={}) {
+  const members = {};
+  for (const set of legacySets) {
+    const get = key => options[`${key}${set}`];
+    const tokens = get('sites').trim().split(/\s+/).filter(token => token && !token.startsWith('#'));
+    if (tokens.some(token => /^[>~]/.test(token) || token === 'FILE' || token === '+FILE' || token.includes('://')) ||
+        ['regexpBlock','regexpAllow','regexpKeyword','sitesURL'].some(get)) continue;
+    const compiled = getRegExpSites(get('sites'),options.matchSubdomains);
+    if (DERIVED.some((key,index) => get(key) !== compiled[['block','allow','refer','keyword'][index]])) continue;
+    const site = {patterns:[...new Set(tokens.filter(token => !token.startsWith('+')))],
+      exceptions:[...new Set(tokens.filter(token => token.startsWith('+')).map(token => token.slice(1)))],
+      basis:basis(options,set),legacyMatch:true,matchSubdomains:options.matchSubdomains,ignoreHash:get('ignoreHash'),legacyAllowLBWebsite:options.allowLBWebsite};
+    if (targetErrors(site).length) continue;
+    const key = matchKey(site), remaining = new Set(targetList(site.patterns.join(' ')));
+    const matching = [];
+    let ambiguous = false;
+    for (const existing of config.sites) {
+      if (!existing.legacyMatch || existing.regexBlock || existing.regexAllow || existing.referrers?.length || existing.keywords?.length || existing.remoteURL) continue;
+      const patterns = targetList(existing.patterns.join(' '));
+      if (exceptionKey(site) === exceptionKey(existing) && patterns.every(pattern => remaining.has(pattern))) {
+        matching.push(existing.id);
+        for (const pattern of patterns) remaining.delete(pattern);
+      } else if ([...remaining].some(a => patterns.some(b => patternOverlap(a,b,site.matchSubdomains || existing.matchSubdomains)))) ambiguous = true;
+    }
+    if (!remaining.size) members[set] = matching;
+    else if (create && !matching.length && !ambiguous) {
+      const prior = previousConfig(previous)?.sites?.find(item => item.legacyMatch && matchKey(item) === key);
+      const id = prior && !config.sites.some(item => item.id === prior.id) ? prior.id : `legacy-site-${hash(key)}-${hash(key,83492791)}`;
+      config.sites.push({...site,id,name:prior?.name ?? siteName({site,name:get('setName')})});
+      members[set] = [id];
+    } else if (matching.length) members[set] = matching;
+  }
+  return members;
+}
+
+function initialConfig() {
+  return {sites:[],rules:[],protection:{enabled:false,windows:[],surfaces:[]}};
+}
+function usageSeed(rule, data, options, now) {
+  if (!data && !(rule.kind === 'budget' && rule.rollover)) return null;
+  const seed = data ? {legacyTimeData:[...data]} : {};
+  if (rule.kind === 'budget') {
+    const current = Math.floor(now / 1000) + Number(options.clockOffset) * 60;
+    const expected = getTimePeriodStart(current, options[`limitPeriod${rule.legacySet}`], options[`limitOffset${rule.legacySet}`]);
+    const rolled = data ? [...data] : Array(9).fill(0);
+    updateRolloverTime(rolled,rule.amount,Number(options[`limitPeriod${rule.legacySet}`]),expected);
+    seed.spent = data?.[2] === expected ? data[3] / 60 : 0;
+    if (rule.rollover) {
+      seed.carry = rolled[5] / 60;
+      seed.trackedCarry = rolled[6] / 60;
+      seed.rolloverEnd = rolled[7] * 1000;
+      seed.balance = Math.max(0,rule.amount + seed.carry - seed.spent);
+    }
+  }
+  return seed;
+}
+
+/** A pure, retryable projection. Only profile migration supplies usage seeds. */
+export function migrateLegacy(input, {source='profile',now=Date.now(),previous}={}) {
+  if (source === 'options' || source === 'import') source = 'options-only';
+  if (!['profile','options-only','normalized'].includes(source) || !Number.isFinite(now)) error('Invalid migration source or time.');
+  const notices = [];
+  const options = normalizeLegacy(input,source,previous,notices);
+  const config = initialConfig();
+  const seeds = {}, reasons = {}, candidates = [], meaningful = [];
+  const count = Number(options.numSets || 0);
+  for (let set = 1; set <= count; set++) {
+    const data = getTimedata(input,set,now,options,source);
+    const candidate = projection(options,set,data,now);
+    if (candidate.empty) continue;
+    meaningful.push(set);
+    if (candidate.reason) reasons[set] = candidate.reason;
+    else candidates.push(candidate);
+  }
+  assignSites(candidates,config,previous,reasons);
+  const converted = config.rules.map(rule => rule.legacySet);
+  const legacySets = meaningful.filter(set => !converted.includes(set));
+  const members = associateLegacySets(options,config,legacySets,{create:true,previous});
+  config.legacy = {options,sets:legacySets,converted,order: config.rules.map(rule => rule.id),reasons,members};
+  for (const set of legacySets) notices.push(`Block set ${set} (${options[`setName${set}`] || `Block Set ${set}`}): ${reasons[set]}`);
+  if (options.apt) notices.push('Explicit legacy options access hours are retained; edit them through the original advanced settings.');
+  if (options.oa && options.oa !== '0') notices.push('The configured legacy options access challenge is retained. It never bypasses a saved editing lock.');
+  if (source === 'profile') {
+    for (const rule of config.rules) {
+      const data = candidates.find(candidate => candidate.rule.id === rule.id)?.timedata;
+      const seed = usageSeed(rule,data,options,now);
+      if (seed) seeds[rule.id] = seed;
+    }
+    if (Object.keys(seeds).length) notices.push('In-profile usage and timer identities were carried forward. Legacy aggregate usage does not contain a rolling timeline.');
+  } else if (count) notices.push('Options-only import: no historical usage can be reconstructed. Existing matching counters must be retained.');
+  validateConfig(config);
+  return {config,seeds,notices,legacySets};
+}
+
+function readTextOptions(text) {
+  const options = {};
+  for (const line of text.split(/\r?\n|\r/)) {
+    if (!line.trim()) continue;
+    const match = /^(\w+)=(.*)$/.exec(line);
+    if (!match) error('Invalid legacy settings line.');
+    const [,key,value] = match;
+    const definition = optionDefinition(key);
+    if (!definition || own(options,key)) error('Unknown or duplicate legacy settings field.');
+    if (definition.type === 'runtime' || timeKey(key)) continue;
+    if (definition.type === 'boolean') {
+      if (value !== 'true' && value !== 'false') error(`Invalid boolean in ${key}.`);
+      options[key] = value === 'true';
+    } else if (definition.type === 'number') {
+      if (!/^\d+$/.test(value)) error(`Invalid number in ${key}.`);
+      options[key] = Number(value);
+    } else options[key] = value;
+  }
+  return options;
+}
+
+const SITE_KEYS = 'id name patterns exceptions basis privacy tabScope blockAction redirectUrl blockPassword filter mute warningSeconds regexBlock regexAllow keywords keywordMode keywordScope referrers referrerMode remoteURL remoteSnapshotURL remotePatterns remoteExceptions remoteKeywords remoteReferrers legacyMatch matchSubdomains ignoreHash legacyAllowLBWebsite';
+const RULE_KEYS = 'id name kind members enabled schedule shared basis amount period method offset rollover earn away awayBasis grants seconds interval waitSeconds autoStart requireFocus autoContinue combine allowOverride allowPassword lockWhileBlocked timer legacySet legacyPeriod';
+const validKeys = (value, allowed) => record(value) && Object.keys(value).every(key => allowed.split(' ').includes(key));
+const safeID = value => typeof value === 'string' && value !== 'prototype' && !own(Object.prototype,value) && /^[A-Za-z0-9_.:-]{1,256}$/.test(value);
+const validWindow = window => validKeys(window,'days start end') && Array.isArray(window.days);
+
+function validateArchive(legacy, rules) {
+  if (!validKeys(legacy,'options sets converted order reasons members') || !record(legacy.options) ||
+    !Array.isArray(legacy.sets) || !Array.isArray(legacy.converted) || !Array.isArray(legacy.order) ||
+    !record(legacy.reasons) || !record(legacy.members)) error('Invalid legacy compatibility metadata.');
+  const {options,sets,converted,order,reasons,members} = legacy;
+  const count = Number(options.numSets || 0);
+  if (!Number.isInteger(count) || count < 0 || count > MAX_SETS ||
+    (!count && Object.keys(options).length)) error('Invalid legacy block set count.');
+  for (const [key,value] of Object.entries(options)) {
+    const definition = optionDefinition(key);
+    if (!definition || definition.type === 'runtime' || timeKey(key)) error('Invalid legacy archived setting.');
+    optionValue(value,key,definition,'normalized');
+  }
+  if (count) {
+    const ids = new Set();
+    for (let set = 1; set <= count; set++) {
+      const id = options[`timerId${set}`];
+      if (!UUID.test(id ?? '') || ids.has(id.toLowerCase())) error('Invalid archived timer identity.');
+      ids.add(id.toLowerCase());
+      for (const key of [...Object.keys(PER_SET_OPTIONS),...DERIVED]) if (key !== 'passwordSetSpec' && !own(options,`${key}${set}`)) error('Incomplete legacy archive.');
+    }
+    validateLegacyOptions(options);
+  }
+  const all = [...sets,...converted];
+  if (new Set(all).size !== all.length || all.some(set => !Number.isInteger(set) || set < 1 || set > count) ||
+    order.some(id => !safeID(id)) || new Set(order).size !== order.length ||
+    Object.entries(reasons).some(([set,reason]) => !sets.includes(Number(set)) || typeof reason !== 'string') ||
+    Object.entries(members).some(([set,ids]) => !sets.includes(Number(set)) || !Array.isArray(ids) || ids.some(id => !safeID(id)))) error('Invalid legacy compatibility identities.');
+  const seen = new Set();
+  for (const rule of rules) if (own(rule,'legacySet')) {
+    const set = rule.legacySet, timer = options[`timerId${set}`];
+    if (!converted.includes(set) || seen.has(set) || rule.id !== `legacy-rule-${timer?.toLowerCase()}` ||
+      rule.timer?.id.toLowerCase() !== timer?.toLowerCase()) error('Invalid migrated rule identity.');
+    seen.add(set);
+  }
+}
+
+/** Validate a complete settings candidate without reading or writing storage. */
+export function validateConfig(config) {
+  if (!validKeys(config,'sites rules protection legacy general') || !Array.isArray(config.sites) || !Array.isArray(config.rules) || !record(config.protection) ||
+    config.sites.some(site => !record(site)) || config.rules.some(rule => !record(rule))) error('Invalid website settings structure.');
+  const protection = config.protection;
+  if (!validKeys(protection,'enabled windows surfaces accessMode accessPassword') || typeof protection.enabled !== 'boolean' || !Array.isArray(protection.windows) || !Array.isArray(protection.surfaces) ||
+    protection.surfaces.some(surface => !own(SURFACES,surface)) || new Set(protection.surfaces).size !== protection.surfaces.length ||
+    protection.windows.some(window => !validWindow(window)) ||
+    own(protection,'accessPassword') && !isPasswordVerifier(protection.accessPassword)) error('Invalid protection settings.');
+  if (config.general !== undefined) {
+    const general = config.general;
+    if (!validKeys(general,'timerBadge timerMaxHours') ||
+      own(general,'timerBadge') && typeof general.timerBadge !== 'boolean' ||
+      own(general,'timerMaxHours') && !(general.timerMaxHours === '' || ['number','string'].includes(typeof general.timerMaxHours) && /^(0|[1-9]\d*)$/.test(String(general.timerMaxHours)) && Number.isSafeInteger(Number(general.timerMaxHours)))) error('Invalid general settings.');
+  }
+  const timerIds = new Set();
+  for (const site of config.sites) {
+    if (!validKeys(site,SITE_KEYS) || !safeID(site.id)) error('Invalid website fields or identity.');
+    for (const key of ['legacyMatch','matchSubdomains','ignoreHash','legacyAllowLBWebsite']) {
+      if (own(site,key) && typeof site[key] !== 'boolean') error('Invalid legacy matching setting.');
+    }
+  }
+  for (const rule of config.rules) {
+    if (!validKeys(rule,RULE_KEYS) || !safeID(rule.id) || !Array.isArray(rule.schedule) ||
+      rule.schedule.some(window => !validWindow(window)) ||
+      rule.grants !== undefined && (!Array.isArray(rule.grants) || rule.grants.some(grant => !validKeys(grant,'days amount time') || !Array.isArray(grant.days))) ||
+      ['shared','rollover','legacyPeriod'].some(key => own(rule,key) && typeof rule[key] !== 'boolean')) error('Invalid restriction fields or identity.');
+    if (own(rule,'basis') && !['open','focused','audio','focused-audio'].includes(rule.basis)) error('Invalid usage basis exception.');
+    if (rule.timer !== undefined) {
+      const timer = rule.timer;
+      if (!validKeys(timer,'id visible label size anchor offsetX offsetY badge') || !safeID(timer.id) || timerIds.has(timer.id.toLowerCase()) ||
+        typeof timer.visible !== 'boolean' || typeof timer.label !== 'boolean' || typeof timer.size !== 'string' || !/^[0-3]$/.test(timer.size) || typeof timer.anchor !== 'string' || !/^[0-8]$/.test(timer.anchor) ||
+        !['offsetX','offsetY'].every(key => typeof timer[key] === 'string' && timer[key].trim() !== '' && Number.isFinite(Number(timer[key])) && Math.abs(Number(timer[key])) <= 1000000) ||
+        timer.badge !== undefined && typeof timer.badge !== 'boolean') error('Invalid or duplicate timer settings.');
+      timerIds.add(timer.id.toLowerCase());
+    }
+  }
+  let problems;
+  try { problems = [...protectionErrors(protection),...validateRules(config)]; }
+  catch { error('Invalid rule, website or schedule structure.'); }
+  if (problems.length) error(problems.join('\n'));
+  if (config.legacy !== undefined) validateArchive(config.legacy,config.rules);
+  else if (config.rules.some(rule => own(rule,'legacySet'))) error('Migrated rules require legacy identity metadata.');
+  return config;
+}
+
+function restoreAccess(config, previous) {
+  const old = previousConfig(previous);
+  if (!old) return;
+  if (config.protection?.accessMode === 'password' && !own(config.protection,'accessPassword') && old.protection?.accessMode === 'password' && old.protection.accessPassword !== undefined) config.protection.accessPassword = old.protection.accessPassword;
+  for (const site of config.sites ?? []) if (!own(site,'blockPassword')) {
+    const existing = old.sites?.find(item => item.id === site.id);
+    if (existing?.blockPassword !== undefined) site.blockPassword = existing.blockPassword;
+  }
+}
+
+/** Versioned configuration imports are candidates, not commits or usage snapshots. */
+export function parseImport(text, {previous,now=Date.now()}={}) {
+  if (typeof text !== 'string' || !text.trim()) error('Choose a nonempty settings file.');
+  const trimmed = text.trim().replace(/^\uFEFF/,'');
+  let payload;
+  if (/^[{[]/.test(trimmed)) {
+    try { payload = JSON.parse(trimmed); } catch { error('Settings JSON is corrupt.'); }
+    if (!record(payload)) error('Settings JSON must contain an object.');
+  } else return migrateLegacy(readTextOptions(trimmed),{source:'options-only',previous,now});
+  if (!own(payload,'format') && !own(payload,'version')) return migrateLegacy(payload,{source:'options-only',previous,now});
+  if (payload.format !== FORMAT || payload.version !== VERSION) error('Unsupported website settings format or version.');
+  const config = clone(payload.config);
+  if (!record(config) || !Array.isArray(config.sites) || !Array.isArray(config.rules) || !record(config.protection)) error('Missing or invalid website settings.');
+  restoreAccess(config,previous);
+  const notices = ['Settings-only import: existing matching rule counters and pending waits must be retained.'];
+  let legacySets = [];
+  if (config.legacy !== undefined) {
+    if (!record(config.legacy) || !record(config.legacy.options) || !Array.isArray(config.legacy.converted)) error('Invalid legacy compatibility metadata.');
+    const original = migrateLegacy(config.legacy.options,{source:'normalized',previous,now});
+    const eligible = new Set(original.config.legacy.converted);
+    const converted = new Set(config.legacy.converted);
+    if (converted.size !== config.legacy.converted.length || [...converted].some(set => !eligible.has(set))) error('Invalid legacy conversion identity.');
+    const seen = new Set();
+    for (const rule of config.rules) if (own(rule,'legacySet')) {
+      const set = rule.legacySet;
+      const timer = original.config.legacy.options[`timerId${set}`];
+      if (!converted.has(set) || seen.has(set) || rule.id !== `legacy-rule-${timer?.toLowerCase()}` || rule.timer?.id.toLowerCase() !== timer?.toLowerCase()) error('Invalid migrated rule identity.');
+      seen.add(set);
+    }
+    legacySets = [...new Set([...original.legacySets,...eligible].filter(set => !converted.has(set)))].sort((a,b) => a-b);
+    const reasons = {...original.config.legacy.reasons};
+    for (const set of legacySets) reasons[set] ??= 'This set remains in the original engine.';
+    const members = associateLegacySets(original.config.legacy.options,config,legacySets);
+    config.legacy = {options:original.config.legacy.options,sets:legacySets,converted:[...converted],order:config.rules.filter(rule => own(rule,'legacySet')).map(rule => rule.id),reasons,members};
+    for (const set of legacySets) notices.push(`Block set ${set}: ${reasons[set]}`);
+  } else if (config.rules.some(rule => own(rule,'legacySet'))) error('Migrated rules require legacy identity metadata.');
+  validateConfig(config);
+  return {config,seeds:{},notices,legacySets};
+}
+
+/** Redact credentials by default. Configuration exports never include runtime usage. */
+export function exportSettings(config, {includePasswords=false}={}) {
+  const settings = clone(config);
+  for (const key of ['seeds','usage','history','versions','notices']) delete settings[key];
+  if (!includePasswords) {
+    delete settings.protection.accessPassword;
+    for (const site of settings.sites) delete site.blockPassword;
+  }
+  for (const [key] of Object.entries(settings.legacy?.options ?? {})) {
+    if (timeKey(key) || !includePasswords && secretKey(key)) delete settings.legacy.options[key];
+  }
+  return JSON.stringify({format:FORMAT,version:VERSION,config:settings},null,2) + '\n';
+}

@@ -687,3 +687,11 @@ function hashCode32(str) {
 function getTimestampSuffix() {
 	return new Date().toISOString().substring(0, 19).replaceAll(":", "-");
 }
+
+// Pure legacy primitives are also used by the website migration. Keep the
+// original compiler and option definitions as the source of truth.
+globalThis.LeechBlockLegacy = {
+	PER_SET_OPTIONS, GENERAL_OPTIONS, MAX_SETS, PARSE_URL, LEECHBLOCK_URL,
+	getRegExpSites, getTimePeriodStart, getMinPeriods, cleanTimePeriods,
+	decodeDays, checkTimerOffsetFormat, updateRolloverTime, cleanOptions
+};

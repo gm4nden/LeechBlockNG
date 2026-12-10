@@ -1,0 +1,321 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {migrateLegacy, parseImport, exportSettings, validateConfig} from '../website/migration.mjs';
+import {matchesPage} from '../prototype/matching.mjs';
+import {sampleConfig} from '../prototype/sample.mjs';
+import {NOW, timerId, legacyFixture, profileFixture, asLegacyExport, asLegacyText} from './fixtures/website-legacy.mjs';
+
+const bySet = (config, set) => config.rules.find(rule => rule.legacySet === set);
+const ruleId = set => `legacy-rule-${timerId(set)}`;
+const allDays = () => Array(7).fill(true);
+
+function migration(options = profileFixture(), previous) {
+  return migrateLegacy(options, {source:'profile',now:NOW,previous});
+}
+
+function optionsFor(n, sets, general = {}) {
+  const options = {numSets:String(n),...general};
+  sets.forEach((set,i) => {
+    for (const [key,value] of Object.entries({days:allDays(),activeBlock:true,...set})) options[`${key}${i+1}`] = value;
+  });
+  return options;
+}
+
+test('fresh install is empty and unlocked, even when classic defaults have been initialized', () => {
+  const first = migration({});
+  assert.deepEqual(first.config.sites,[]);
+  assert.deepEqual(first.config.rules,[]);
+  assert.equal(first.config.protection.enabled,false);
+  assert.deepEqual(first.legacySets,[]);
+  assert.deepEqual(first.seeds,{});
+  const classicDefaults = migration({numSets:'6'});
+  assert.deepEqual(classicDefaults.config.sites,[]);
+  assert.deepEqual(classicDefaults.config.rules,[]);
+  assert.deepEqual(classicDefaults.legacySets,[]);
+  assert.equal(classicDefaults.config.protection.enabled,false);
+  assert.deepEqual(parseImport(exportSettings(first.config),{now:NOW}).config,first.config);
+});
+
+test('12 sets become four websites plus individually preserved restrictions and an incomplete Options set', () => {
+  const {config,seeds,legacySets,notices} = migration();
+  assert.equal(config.sites.length,4);
+  assert.equal(config.rules.length,11);
+  const youtube = config.sites.find(site => site.name === 'YouTube');
+  const reddit = config.sites.find(site => site.name === 'Reddit');
+  const discord = config.sites.find(site => site.name === 'Discord');
+  const linkedin = config.sites.find(site => site.name === 'LinkedIn');
+  assert.ok(youtube && reddit && discord && linkedin);
+  assert.equal(youtube.basis,'audio');
+  assert.deepEqual(bySet(config,1).members,[youtube.id]);
+  assert.deepEqual(bySet(config,2).members,[youtube.id]);
+  assert.deepEqual(bySet(config,3).members,[youtube.id]);
+  assert.equal(bySet(config,1).seconds,60);
+  assert.equal(bySet(config,1).requireFocus,false);
+  assert.equal(bySet(config,1).autoStart,true);
+  assert.equal(bySet(config,2).amount,40);
+  assert.equal(bySet(config,2).period,120);
+  assert.equal(bySet(config,2).legacyPeriod,true);
+  assert.equal(bySet(config,3).amount,180);
+  assert.equal(bySet(config,4).seconds,45);
+  assert.equal(bySet(config,4).autoContinue,false);
+  assert.equal(bySet(config,4).requireFocus,true);
+  assert.equal(bySet(config,5).period,30);
+  assert.equal(reddit.basis,'focused');
+  assert.equal(bySet(config,6).schedule[0].end,'14:00');
+  for (const set of [7,8,9]) {
+    assert.deepEqual(bySet(config,set).members,[discord.id]);
+    assert.equal(bySet(config,set).enabled,false);
+  }
+  assert.equal(bySet(config,7).seconds,45);
+  assert.equal(bySet(config,8).amount,30);
+  assert.equal(bySet(config,9).amount,80);
+  assert.deepEqual(bySet(config,10).members,[linkedin.id]);
+  assert.equal(bySet(config,10).schedule[0].end,'24:00');
+  assert.deepEqual(new Set(bySet(config,11).members),new Set([youtube.id,reddit.id]));
+  assert.equal(bySet(config,11).shared,true);
+  assert.equal(bySet(config,11).enabled,false);
+  assert.equal(bySet(config,11).schedule[0].end,'12:00');
+  assert.deepEqual(legacySets,[12]);
+  assert.equal(config.protection.enabled,false);
+  assert.ok(notices.some(notice => notice.includes('does not enable protection')));
+  assert.deepEqual(config.legacy.order,Array.from({length:11},(_,i) => ruleId(i+1)));
+  assert.deepEqual(bySet(config,2).timer,{id:timerId(2),visible:true,label:false,size:'2',anchor:'8',offsetX:'-17.5',offsetY:'-23',badge:false});
+  assert.equal(seeds[ruleId(2)].spent,2103.5/60);
+  assert.equal(seeds[ruleId(3)].spent,160);
+  assert.equal(seeds[ruleId(9)].spent,100/60);
+  assert.equal(seeds[ruleId(2)].legacyTimeData[1],6712.25);
+  assert.equal(Object.hasOwn(config.legacy.options,'timedata2'),false);
+});
+
+test('retry is deterministic and options-only text/JSON supply no invented usage', () => {
+  const input = profileFixture();
+  const unchanged = structuredClone(input);
+  const first = migration(input);
+  assert.deepEqual(migration(input),first);
+  assert.deepEqual(input,unchanged);
+  // Current legacy exports are escaped JSON or numbered CRLF text.
+  const fromText = parseImport(asLegacyText(input),{previous:first.config,now:NOW});
+  const fromJSON = parseImport(JSON.stringify(asLegacyExport(input)),{previous:first.config,now:NOW});
+  for (const result of [fromText,fromJSON]) {
+    assert.deepEqual(result.config,first.config);
+    assert.deepEqual(result.seeds,{});
+    assert.ok(result.notices.some(notice => notice.includes('Options-only')));
+  }
+  // Even a JSON file falsely containing runtime data is still an options file.
+  const claimedUsage = asLegacyExport(input);
+  claimedUsage.timedata2 = [0,0,0,1,0,0,0,0,0];
+  assert.deepEqual(parseImport(JSON.stringify(claimedUsage),{now:NOW}).seeds,{});
+});
+
+test('old files lacking timer UUIDs preserve identities across reorder and rename', () => {
+  const input = legacyFixture({ids:false});
+  const old = migration(input).config;
+  const reordered = structuredClone(input);
+  for (const key of Object.keys(input)) {
+    const match = /^(\D+)(2|3)$/.exec(key);
+    if (!match) continue;
+    const other = `${match[1]}${match[2] === '2' ? 3 : 2}`;
+    delete reordered[key];
+    if (Object.hasOwn(input,other)) reordered[key] = input[other];
+  }
+  // Remove one-sided timer presentation keys and move those to their new set.
+  for (const key of Object.keys(input)) {
+    const match = /^(\D+)2$/.exec(key);
+    if (match && !Object.hasOwn(input,`${match[1]}3`)) reordered[`${match[1]}3`] = input[key];
+  }
+  reordered.setName2 = 'Daily cap renamed';
+  reordered.setName3 = 'Short cap renamed';
+  const next = parseImport(asLegacyText(reordered),{previous:old,now:NOW}).config;
+  assert.equal(bySet(next,2).id,bySet(old,3).id);
+  assert.equal(bySet(next,3).id,bySet(old,2).id);
+  assert.equal(bySet(next,2).timer.id,bySet(old,3).timer.id);
+  assert.deepEqual(bySet(next,3).members,bySet(old,2).members);
+  assert.equal(bySet(next,3).timer.offsetX,'-17.5');
+  assert.equal(bySet(next,2).name,'Daily cap renamed');
+  assert.equal(next.rules.length,old.rules.length);
+});
+
+test('versioned settings round trip without reactivating disabled rules or deleted converted slots', () => {
+  const {config} = migration();
+  const edited = structuredClone(config);
+  bySet(edited,2).amount = 50;
+  edited.rules = edited.rules.filter(rule => rule.legacySet !== 9);
+  edited.rules.reverse();
+  const imported = parseImport(exportSettings(edited),{previous:config,now:NOW});
+  assert.equal(bySet(imported.config,2).amount,50);
+  assert.equal(bySet(imported.config,7).enabled,false);
+  assert.equal(bySet(imported.config,8).enabled,false);
+  assert.equal(bySet(imported.config,9),undefined);
+  assert.ok(imported.config.legacy.converted.includes(9));
+  assert.deepEqual(imported.legacySets,[12]);
+  assert.deepEqual(imported.config.rules.map(rule => rule.id),edited.rules.map(rule => rule.id));
+  assert.deepEqual(imported.seeds,{});
+  assert.equal(imported.config.protection.enabled,false);
+});
+
+test('legacy URL behavior agrees with the original compiler including prefixes, www, hash and exceptions', () => {
+  const options = optionsFor(1,[{setName:'Pattern',sites:'media.example/path +media.example/path?public +media.example/path#!public',times:'0000-2400'}]);
+  const {config} = migration(options);
+  const site = config.sites[0];
+  const urls = ['https://media.example/path','https://www.media.example/path/child','https://m.media.example/path','https://media.example/path?public',
+    'https://media.example/path#!public','https://media.example/path#other','https://media.example/pathway','https://media.example.other/path'];
+  const parsed = globalThis.LeechBlockLegacy.PARSE_URL;
+  const compiled = globalThis.LeechBlockLegacy.getRegExpSites(options.sites1,false);
+  const block = new RegExp(compiled.block,'i'), allow = new RegExp(compiled.allow,'i');
+  for (const url of urls) {
+    const parts = parsed.exec(url);
+    const target = parts[1] + (parts[8] ?? '') + (parts[9]?.startsWith('#!') ? parts[9] : '');
+    assert.equal(matchesPage(site,{url}),block.test(target) && !allow.test(target),url);
+  }
+  assert.equal(matchesPage(site,{url:'https://media.example/path?public'}),false);
+  assert.equal(matchesPage(site,{url:'https://media.example/path#other'}),true);
+  assert.equal(matchesPage({...site,matchSubdomains:true},{url:'https://m.media.example/path'}),true);
+});
+
+test('advanced behavior and explicit locks stay on original numbered engine; passive sites are discoverable', () => {
+  const options = optionsFor(8,[
+    {setName:'Protection',sites:'',times:'0000-1000',prevOpts:true,prevGenOpts:true,prevProfiles:true},
+    {setName:'Filtered',sites:'filtered.example',times:'0000-2400',applyFilter:true,filterName:'custom',filterCustom:'brightness(10%)'},
+    {setName:'Regex',sites:'regex.example',times:'0000-2400',regexpBlock:'^https?://regex\\.example/specific'},
+    {setName:'Keywords',sites:'keyword.example ~example',times:'0000-2400',allowKeywords:true},
+    {setName:'Referrer',sites:'ref.example >source.example',times:'0000-2400',allowRefers:true},
+    {setName:'Passive',sites:'passive.example',limitMins:'15',limitPeriod:'1800',activeBlock:false},
+    {setName:'Active lockdown',sites:'locked.example',times:'0000-2400'},
+    {setName:'Simple offset rollover',sites:'budget.example',limitMins:'20',limitPeriod:'86400',limitOffset:'-1',rollover:true,countFocus:true,countAudio:true},
+  ],{apt:'0000-1000'});
+  const now = NOW / 1000;
+  const start = globalThis.LeechBlockLegacy.getTimePeriodStart(now,'86400','-1');
+  options.timedata7 = [now-100,50,0,0,now+3600,0,0,0,0];
+  options.timedata8 = [now-10000,1234,start,450,0,300,750,start+86400,0];
+  const {config,seeds,legacySets} = migration(options);
+  assert.deepEqual(legacySets,[1,2,3,4,5,6,7]);
+  assert.equal(config.rules.length,1);
+  const rule = bySet(config,8);
+  assert.equal(rule.offset,1380);
+  assert.equal(rule.rollover,true);
+  assert.equal(config.sites.find(site => rule.members.includes(site.id)).basis,'focused-audio');
+  assert.equal(seeds[rule.id].carry,5);
+  assert.equal(seeds[rule.id].spent,7.5);
+  assert.equal(seeds[rule.id].balance,17.5);
+  assert.equal(seeds[rule.id].trackedCarry,12.5);
+  assert.equal(seeds[rule.id].rolloverEnd,(start+86400)*1000);
+  assert.equal(config.legacy.options.apt,'0000-1000');
+  assert.equal(config.legacy.options.prevOpts1,true);
+  assert.equal(config.legacy.options.prevProfiles1,true);
+  assert.equal(config.legacy.options.filterCustom2,'brightness(10%)');
+  assert.equal(config.legacy.options.regexpBlock3,'^https?://regex\\.example/specific');
+  assert.ok(config.sites.some(site => config.legacy.members[6]?.includes(site.id) && site.patterns.includes('passive.example')));
+  assert.equal(config.legacy.members[3],undefined);
+  assert.equal(config.protection.enabled,false);
+  assert.deepEqual(parseImport(exportSettings(config),{now:NOW,previous:config}).legacySets,legacySets);
+});
+
+test('overlapping targets and differing basis are preserved conservatively', () => {
+  const options = optionsFor(4,[
+    {setName:'Website',sites:'example.com',limitMins:'10',limitPeriod:'1800',countFocus:false,countAudio:true},
+    {setName:'Different basis',sites:'example.com',limitMins:'20',limitPeriod:'3600',countFocus:true,countAudio:true},
+    {setName:'Narrower path',sites:'example.com/one',times:'0000-2400'},
+    {setName:'Count permitted exceptions',sites:'other.example +other.example/allowed',limitMins:'15',limitPeriod:'3600',countAllowed:true},
+  ]);
+  const {config,legacySets} = migration(options);
+  assert.deepEqual(bySet(config,1).members,bySet(config,2).members);
+  assert.equal(bySet(config,2).basis,'focused-audio');
+  assert.deepEqual(legacySets,[3,4]);
+  assert.match(config.legacy.reasons[3],/Overlapping/);
+  assert.equal(config.legacy.options.countAllowed4,true);
+});
+
+test('passwords require explicit export opt-in; omitted legacy secrets are preserved from the current identity', () => {
+  const options = optionsFor(1,[{sites:'password.example',times:'0000-2400',blockURL:'password.html?$S&$U',passwordSetSpec:'synthetic-set-value'}],
+    {oa:'1',password:'synthetic-options-value',ora:'9',orp:'synthetic-override-value',orcode:'synthetic-code-value'});
+  const {config} = migration(options);
+  const privateExport = exportSettings(config,{includePasswords:true});
+  const safeExport = exportSettings(config);
+  assert.doesNotMatch(safeExport,/synthetic-(?:set|options|override|code)-value/);
+  assert.match(privateExport,/synthetic-set-value/);
+  assert.match(privateExport,/synthetic-options-value/);
+  assert.equal(parseImport(safeExport,{now:NOW,previous:config}).config.legacy.options.passwordSetSpec1,'synthetic-set-value');
+  assert.equal(parseImport(safeExport,{now:NOW,previous:config}).config.legacy.options.password,'synthetic-options-value');
+  assert.equal(parseImport(privateExport,{now:NOW}).config.legacy.options.orp,'synthetic-override-value');
+  assert.deepEqual(parseImport(privateExport,{now:NOW}).seeds,{});
+  assert.throws(() => parseImport(safeExport,{now:NOW}),/credential/);
+  // A redacted historical snapshot can be validated without reviving a
+  // deleted or retired password. Import candidates restore current secrets.
+  assert.equal(validateConfig(JSON.parse(safeExport).config).legacy.options.passwordSetSpec1,undefined);
+});
+
+test('new format preserves independent settings and all replenishment choices', () => {
+  const config = sampleConfig();
+  const short = config.rules.find(rule => rule.id === 'yt-short');
+  Object.assign(short,{method:'rolling'});
+  config.rules.push({...short,id:'another',method:'anchored',name:'First use'});
+  config.rules.push({...short,id:'regen',method:'regen',earn:1,away:3,awayBasis:'left',name:'Earn'});
+  config.rules.push({...short,id:'scheduled',method:'scheduled',grants:[{days:[1,2,3,4,5],time:'10:00',amount:20}],name:'Grant'});
+  const next = parseImport(exportSettings(config),{now:NOW});
+  assert.deepEqual(next.config,config);
+  assert.deepEqual(next.seeds,{});
+  assert.deepEqual(next.legacySets,[]);
+});
+
+test('invalid files and forged legacy conversion metadata fail without mutating prior settings', () => {
+  const config = migration().config;
+  const old = structuredClone(config);
+  const broken = [
+    '', '{', '[]', '{}', '{"format":"leechblock-website-settings","version":999,"config":{}}',
+    'unknown=1', 'numSets=12\ninvalid', 'numSets=1\ndisable1=maybe', 'numSets=1\ndays1=128',
+    'numSets=1\ntimes1=2500-2700', 'numSets=1\nlimitMins1=bad', 'numSets=1\nregexpBlock1=%5B',
+    `numSets=2\ntimerId1=${timerId(1)}\ntimerId2=${timerId(1)}`,
+  ];
+  for (const text of broken) assert.throws(() => parseImport(text,{now:NOW,previous:config}),undefined,text);
+  const damaged = structuredClone(config);
+  bySet(damaged,2).amount = -1;
+  assert.throws(() => validateConfig(damaged));
+  assert.throws(() => parseImport(exportSettings(damaged),{now:NOW,previous:config}));
+  for (const id of ['__proto__','constructor','prototype']) {
+    const candidate = sampleConfig();
+    candidate.rules[0].id = id;
+    assert.throws(() => validateConfig(candidate),/identity/);
+    candidate.rules[0].id = 'yt-short';
+    candidate.sites[0].id = id;
+    assert.throws(() => validateConfig(candidate),/identity/);
+  }
+  const forged = structuredClone(config);
+  forged.legacy.converted.push(12);
+  forged.legacy.sets = [];
+  assert.throws(() => parseImport(exportSettings(forged),{now:NOW,previous:config}),/conversion identity/);
+  const untrustedList = structuredClone(config);
+  untrustedList.legacy.sets = [];
+  assert.deepEqual(parseImport(exportSettings(untrustedList),{now:NOW,previous:config}).legacySets,[12]);
+  const badUsage = profileFixture(); badUsage.timedata2[3] = 'invalid';
+  assert.throws(() => migration(badUsage),/usage data/);
+  assert.deepEqual(config,old);
+});
+
+test('legacy AND and OR combinations preserve selected days and original offsets', () => {
+  const input = optionsFor(3,[
+    {setName:'Conjunction',sites:'and.example',times:'0900-1700',days:[false,true,true,true,true,true,false],limitMins:'20',limitPeriod:'7200',limitOffset:'1',conjMode:true},
+    {setName:'Disjunction',sites:'or.example',times:'0900-1700',days:[false,true,true,true,true,true,false],limitMins:'30',limitPeriod:'7200',limitOffset:'1',conjMode:false},
+    {setName:'Three-day anchor',sites:'long.example',limitMins:'120',limitPeriod:'259200'},
+  ]);
+  const {config,legacySets} = migration(input);
+  assert.deepEqual(legacySets,[3]);
+  assert.equal(bySet(config,1).combine,'and');
+  assert.equal(bySet(config,2).combine,'or');
+  for (const set of [1,2]) {
+    assert.equal(bySet(config,set).offset,60);
+    assert.deepEqual(bySet(config,set).schedule,[{days:[1,2,3,4,5],start:'09:00',end:'17:00'}]);
+  }
+});
+
+test('a duplicate from an older file gets independent identity rather than reusing existing time', () => {
+  const base = optionsFor(1,[{setName:'Original',sites:'media.example',limitMins:'10',limitPeriod:'1800'}]);
+  const previous = migration(base).config;
+  const duplicated = {...base,numSets:'2'};
+  for (const [key,value] of Object.entries(base)) if (/1$/.test(key)) duplicated[key.replace(/1$/,'2')] = value;
+  duplicated.setName2 = 'Copy';
+  const {config,seeds} = parseImport(asLegacyText(duplicated),{previous,now:NOW});
+  assert.equal(bySet(config,1).id,bySet(previous,1).id);
+  assert.notEqual(bySet(config,2).id,bySet(config,1).id);
+  assert.notEqual(bySet(config,2).timer.id,bySet(config,1).timer.id);
+  assert.deepEqual(seeds,{});
+});

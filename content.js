@@ -7,11 +7,14 @@ const TIMER_SNAP_DISTANCE = 12;
 const TIMER_EDGE_INSET = 2;
 
 var gTimers = new Map();
+var gTimerChannels = new Map();
 var gTimerGroups = new Map();
 var gHiddenTimers = new Set();
 var gTimerDrag = null;
 var gTimerLayoutFrame = null;
 var gAlert;
+var gAlertSource;
+var gMediaRestore;
 
 // Notify background script that page has loaded
 //
@@ -151,7 +154,9 @@ function createTimer(data) {
 
 // Update rows by stable ID so ticks never replace a dragged or hidden countdown.
 //
-function updateTimer(timers) {
+function updateTimer(timers, channel = "legacy") {
+	gTimerChannels.set(channel, timers);
+	timers = Array.from(gTimerChannels.values()).flat();
 	let present = new Set();
 	for (let data of timers) {
 		present.add(data.id);
@@ -454,7 +459,8 @@ function finishTimerDrag(save) {
 		timer.pending = pending;
 		// Keep the dropped position through stale ticks until the saved update arrives.
 		browser.runtime.sendMessage({
-			type: "timer-position", id: timer.data.id,
+			type: timer.data.channel === "website" ? "website-timer-position" : "timer-position",
+			id: timer.data.id, ruleId: timer.data.ruleId,
 			anchor: pending.position.anchor, x: pending.position.x, y: pending.position.y
 		}).then(response => {
 			if (timer.pending != pending) {
@@ -477,8 +483,9 @@ function finishTimerDrag(save) {
 
 // Show alert message
 //
-function showAlert(text) {
+function showAlert(text, source = "legacy") {
 	let alertBox, alertIcon, alertText;
+	gAlertSource = source;
 
 	if (!gAlert) {
 		// Create container
@@ -499,6 +506,7 @@ function showAlert(text) {
 		gAlert.appendChild(alertBox);
 	}
 
+	alertText = gAlert.querySelector(".leechblock-alert-text");
 	// Set text
 	alertText.innerText = text;
 
@@ -561,6 +569,109 @@ function applyFilter(filterName, filterCustom) {
 	}
 }
 
+
+// Website gates use independent presentation and per-document media state.
+// Only the original tab is asked to pause, and resume messages must describe
+// this very document. Media embedded in inaccessible frames is not seekable.
+function cancelMediaRestore() {
+	if (gMediaRestore) {
+		gMediaRestore();
+		gMediaRestore = null;
+	}
+}
+
+function pauseWebsiteMedia(url) {
+	if (url !== document.URL) return [];
+	cancelMediaRestore();
+	let entries = [];
+	for (let kind of ["video", "audio"]) {
+		document.querySelectorAll(kind).forEach((media, index) => {
+			if (Number.isFinite(media.currentTime)) {
+				entries.push({kind, index, seconds: media.currentTime, playing: !media.paused && !media.ended});
+			}
+			media.pause();
+		});
+	}
+	return entries;
+}
+
+function restoreWebsiteMedia(message) {
+	if (message.url !== document.URL) return false;
+	cancelMediaRestore();
+	let pending = message.media.map(entry => ({...entry}));
+	let button, timer, observer;
+	let retry = new Set();
+	let cancelled = false;
+	function showResume() {
+		if (cancelled || button || !document.documentElement) return;
+		button = document.createElement("button");
+		button.type = "button";
+		button.className = "leechblock-resume-media";
+		button.textContent = "Resume playback";
+		button.title = "Resume interrupted playback. If this fails, use the page’s own playback controls.";
+		button.addEventListener("click", () => {
+			attempt();
+			for (const media of retry) {
+				media.play().then(() => {
+					retry.delete(media);
+					if (!retry.size && !pending.length) button?.remove();
+				}, () => { button.textContent = "Use the page’s playback controls"; });
+			}
+			if (!retry.size && !pending.length) button.remove();
+		});
+		document.documentElement.append(button);
+	}
+	function stopWatching() {
+		observer?.disconnect();
+		document.removeEventListener("loadedmetadata", attempt, true);
+		clearTimeout(timer);
+	}
+	function attempt() {
+		if (cancelled) return;
+		pending = pending.filter(entry => {
+			const media = document.querySelectorAll(entry.kind)[entry.index];
+			if (!media || media.readyState < 1) return true;
+			try { media.currentTime = entry.seconds; } catch { /* Non-seekable streams. */ }
+			if (entry.playing) {
+				retry.add(media);
+				media.play().then(() => {
+					retry.delete(media);
+					if (!retry.size && !pending.length) button?.remove();
+				}, showResume);
+			}
+			return false;
+		});
+		if (!pending.length) stopWatching();
+	}
+	observer = new MutationObserver(attempt);
+	observer.observe(document, {childList: true, subtree: true});
+	document.addEventListener("loadedmetadata", attempt, true);
+	timer = setTimeout(() => {
+		stopWatching();
+		if (pending.some(entry => entry.playing)) showResume();
+	}, 30000);
+	gMediaRestore = () => {
+		cancelled = true;
+		stopWatching();
+		button?.remove();
+	};
+	attempt();
+	return true;
+}
+
+function applyWebsiteFilter(name) {
+	const filters = {blur: "blur(16px)", grayscale: "grayscale(100%)", fade: "opacity(10%)"};
+	const root = document.documentElement;
+	if (!root) return false;
+	if (filters[name]) {
+		root.style.setProperty("--leechblock-website-filter", filters[name]);
+		root.classList.add("leechblock-website-filter");
+	} else {
+		root.classList.remove("leechblock-website-filter");
+		root.style.removeProperty("--leechblock-website-filter");
+	}
+	return true;
+}
 /*** EVENT HANDLERS BEGIN HERE ***/
 
 function handleMessage(message, sender, sendResponse) {
@@ -588,6 +699,35 @@ function handleMessage(message, sender, sendResponse) {
 			updateTimer(message.timers);
 			break;
 
+		case "website-timer":
+			updateTimer(message.timers, "website");
+			break;
+
+		case "website-alert":
+			if (message.text) showAlert(message.text, "website");
+			else if (gAlertSource === "website") hideAlert();
+			sendResponse(true);
+			break;
+
+		case "website-page-info":
+			if (message.url === document.URL && document.readyState !== "loading") sendResponse({
+				url: document.URL, title: document.title, referrer: document.referrer,
+				text: message.text ? document.body?.innerText ?? "" : ""
+			});
+			break;
+
+		case "website-pause-media":
+			sendResponse(pauseWebsiteMedia(message.url));
+			break;
+
+		case "website-resume-media":
+			sendResponse({accepted: restoreWebsiteMedia(message)});
+			break;
+
+		case "website-filter":
+			sendResponse({accepted: applyWebsiteFilter(message.filter)});
+			break;
+
 	}
 
 }
@@ -602,6 +742,7 @@ function onBlur(event) {
 }
 
 function onPageHide(event) {
+	cancelMediaRestore();
 	finishTimerDrag(!!(gTimerDrag && gTimerDrag.keyboard));
 	if (gTimerLayoutFrame !== null) {
 		window.cancelAnimationFrame(gTimerLayoutFrame);
@@ -612,6 +753,7 @@ function onPageHide(event) {
 	}
 	gTimerGroups.clear();
 	gTimers.clear();
+	gTimerChannels.clear();
 
 	if (gAlert && gAlert.parentNode) {
 		gAlert.parentNode.removeChild(gAlert);

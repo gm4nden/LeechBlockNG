@@ -1,0 +1,426 @@
+import {MINUTE, compileGrants, nextGrant, grantTimeForAmount, grantAmountBetween, nextFixedReset, legacyFixedStart} from './simulation-time.mjs';
+
+const toMs = minutes => Number.isFinite(Number(minutes)) ? Math.round(Math.max(0, Number(minutes)) * MINUTE) : 0;
+const toTime = value => typeof value === 'number' ? value : new Date(value).getTime();
+const first = (...times) => times.reduce((best, t) => t != null && (best == null || t < best) ? t : best, null);
+
+// Accounting identity intentionally excludes cap, name, membership and schedule:
+// those edits must not discard consumption. Quantities in checkpoints are ms,
+// not rounded display minutes.
+export function accountingIdentity(rule) {
+  return {
+    method: rule.method,
+    period: ['fixed', 'rolling', 'anchored'].includes(rule.method) ? toMs(rule.period) : null,
+    offset: rule.method === 'fixed' ? Math.round((Number(rule.offset) || 0) * MINUTE) : null,
+    rollover: rule.method === 'fixed' && Boolean(rule.rollover),
+    legacyPeriod: rule.method === 'fixed' && Boolean(rule.legacyPeriod),
+  };
+}
+
+export function sameAccounting(rule, checkpoint) {
+  const identity = accountingIdentity(rule);
+  return Object.keys(identity).every(key => identity[key] === (key === 'legacyPeriod' ? Boolean(checkpoint[key]) : checkpoint[key]));
+}
+
+export class Budget {
+  constructor(rule, start, seed, checkpoint) {
+    this.rule = rule;
+    this.capacity = toMs(rule.amount);
+    this.period = toMs(rule.period);
+    this.method = rule.method;
+    this.seedNote = null;
+    this.spent = seed?.spent !== undefined ? toMs(seed.spent) : Math.max(0, this.capacity - toMs(seed?.balance ?? rule.amount));
+    this.carry = rule.rollover ? (seed?.carry !== undefined ? toMs(seed.carry) : Math.max(0, toMs(seed?.balance) - this.capacity)) : 0;
+    if (this.method === 'fixed') {
+      this.reset = nextFixedReset(rule, start);
+      if (rule.legacyPeriod) {
+        this.legacyStart = legacyFixedStart(rule, start);
+        this.legacyRolloverEnd = seed?.rolloverEnd ?? this.legacyStart + this.period;
+        this.legacyTrackedCarry = seed?.trackedCarry !== undefined ? toMs(seed.trackedCarry) : Math.max(0, this.capacity - this.spent);
+      }
+    }
+    if (this.method === 'anchored') {
+      this.anchor = seed?.anchor != null ? toTime(seed.anchor) : this.spent > 0 ? start : null;
+      if (this.spent > 0 && seed?.anchor == null) this.seedNote = 'Known spend held until one full period from the preview start; first-use time is unknown.';
+      if (this.anchor != null && this.anchor + this.period <= start) {
+        this.spent = 0;
+        this.anchor = null;
+      }
+    }
+    if (this.method === 'rolling') {
+      this.use = [];
+      const history = (seed?.history ?? []).map(({start: a, end: b}) => [toTime(a), Math.min(start, toTime(b))]).sort((a, b) => a[0] - b[0]);
+      for (const [a, b] of history) if (b > a && b > start - this.period) this.record(Math.max(a, start - this.period), b);
+      this.held = seed?.held !== undefined ? toMs(seed.held) : Math.max(0, this.spent - this.rollingSpent(start));
+      this.heldUntil = this.held > 0 ? seed?.heldUntil ?? start + this.period : null;
+      if (this.held > 0) this.seedNote = 'Known spend without timestamps is held for one full rolling window. Exact release timing is unknown.';
+    }
+    if (this.method === 'regen') {
+      this.stock = Math.max(0, this.capacity - this.spent);
+      this.earnRate = toMs(rule.away) > 0 ? toMs(rule.earn) / toMs(rule.away) : 0;
+    }
+    if (this.method === 'scheduled') {
+      this.grants = compileGrants(rule.grants);
+      this.stock = seed ? Math.max(0, this.capacity - this.spent) : 0;
+      this.grant = nextGrant(this.grants, start, !seed && !checkpoint);
+      if (!checkpoint) this.replenish(start);
+    }
+    if (checkpoint) {
+      if (!sameAccounting(rule, checkpoint)) throw new RangeError(`Accounting conversion required for ${rule.name ?? rule.id}.`);
+      this.spent = checkpoint.spent;
+      this.carry = checkpoint.capacity === this.capacity ? checkpoint.carry : Math.min(this.capacity, checkpoint.carry);
+      this.seedNote = checkpoint.seedNote ?? null;
+      if (this.method === 'fixed') this.reset = checkpoint.reset;
+      if (this.method === 'fixed' && rule.legacyPeriod) {
+        this.legacyStart = checkpoint.legacyStart;
+        this.legacyRolloverEnd = checkpoint.legacyRolloverEnd;
+        this.legacyTrackedCarry = checkpoint.capacity === this.capacity ? checkpoint.legacyTrackedCarry
+          : this.legacyRolloverEnd === this.legacyStart + this.period ? Math.max(0, this.capacity - this.spent)
+          : Math.min(this.capacity, checkpoint.legacyTrackedCarry);
+      }
+      if (this.method === 'anchored') this.anchor = checkpoint.anchor;
+      if (this.method === 'rolling') {
+        this.use = checkpoint.history.map(span => [...span]);
+        this.held = checkpoint.held;
+        this.heldUntil = checkpoint.heldUntil;
+      }
+      if (this.method === 'regen') this.stock = this.capacity - checkpoint.spent;
+      if (this.method === 'scheduled') this.stock = Math.min(this.capacity, checkpoint.capacity - checkpoint.spent);
+    }
+  }
+
+  refreshClock(time) {
+    if (this.method === 'fixed') {
+      if (this.rule.legacyPeriod) this.rebaseLegacy(time);
+      else this.reset = nextFixedReset(this.rule, time);
+    }
+    if (this.method === 'scheduled') this.grant = nextGrant(this.grants, time);
+  }
+
+  rebaseLegacy(time) {
+    const start = legacyFixedStart(this.rule, time);
+    const changed = start !== this.legacyStart;
+    // Mirror the classic rollover fields: DST can change the current period
+    // identity before the previously tracked rollover timestamp has arrived.
+    if (this.legacyRolloverEnd <= start) {
+      if (this.rule.rollover) this.carry = this.legacyRolloverEnd === start ? this.legacyTrackedCarry : this.capacity;
+      this.legacyTrackedCarry = this.capacity;
+      this.legacyRolloverEnd = start + this.period;
+    }
+    if (changed) this.spent = 0;
+    this.legacyStart = start;
+    this.reset = nextFixedReset(this.rule, time);
+    return changed;
+  }
+
+  legacyRefillTime(enough) {
+    if (!enough(this.capacity * (this.rule.rollover ? 2 : 1))) return null;
+    let end = this.legacyRolloverEnd, tracked = this.legacyTrackedCarry, carry = this.carry;
+    for (let next = this.reset; next != null; next = nextFixedReset(this.rule, next)) {
+      if (!this.rule.rollover) return next;
+      const start = legacyFixedStart(this.rule, next);
+      if (end <= start) {
+        carry = end === start ? tracked : this.capacity;
+        tracked = this.capacity;
+        end = start + this.period;
+      }
+      if (enough(this.capacity + carry)) return next;
+    }
+    return null;
+  }
+
+  spentAt(time) {
+    if (this.method === 'rolling') return this.rollingSpent(time);
+    if (this.method === 'scheduled' || this.method === 'regen') return this.capacity - this.stock;
+    return this.spent;
+  }
+
+  checkpoint(time) {
+    return {
+      ...accountingIdentity(this.rule), capacity: this.capacity,
+      spent: this.spentAt(time), balance: this.balance(time),
+      carry: this.carry, reset: this.reset ?? null, anchor: this.anchor ?? null,
+      legacyStart: this.legacyStart ?? null, legacyRolloverEnd: this.legacyRolloverEnd ?? null,
+      legacyTrackedCarry: this.legacyTrackedCarry ?? null,
+      // Keep only the relevant rolling window, with adjacent counted intervals
+      // merged. No tab identity, page, or per-visit events are stored.
+      history: this.method === 'rolling' ? this.use.map(([a, b]) => [Math.max(a, time - this.period), b]) : [],
+      held: this.held ?? 0, heldUntil: this.heldUntil ?? null,
+      seedNote: this.seedNote,
+    };
+  }
+
+  seed(time) {
+    const checkpoint = this.checkpoint(time);
+    return {
+      spent: checkpoint.spent / MINUTE, balance: checkpoint.balance / MINUTE,
+      carry: checkpoint.carry / MINUTE,
+      ...(this.legacyStart == null ? {} : {rolloverEnd: this.legacyRolloverEnd, trackedCarry: this.legacyTrackedCarry / MINUTE}),
+      anchor: checkpoint.anchor, history: checkpoint.history.map(([start, end]) => ({start, end})),
+      held: checkpoint.held / MINUTE, heldUntil: checkpoint.heldUntil,
+    };
+  }
+
+  // Conversion is intentionally lossy and explicit. Exact rolling intervals
+  // cannot establish an older period's consumption, and a current aggregate
+  // does not establish a first-use anchor. Retain the known debit, rather
+  // than inventing timestamps or minting a fresh allowance.
+  static convert(rule, time, checkpoint) {
+    const budget = new Budget(rule, time, {spent: checkpoint.spent / MINUTE});
+    budget.spent = checkpoint.spent;
+    if (rule.method === 'fixed' && rule.legacyPeriod) budget.legacyTrackedCarry = Math.max(0, budget.capacity - budget.spent);
+    if (budget.method === 'rolling') {
+      budget.held = checkpoint.spent;
+      budget.heldUntil = checkpoint.spent > 0 ? time + budget.period : null;
+    }
+    if (budget.method === 'anchored') budget.anchor = checkpoint.spent > 0 ? time : null;
+    if (budget.method === 'regen' || budget.method === 'scheduled') budget.stock = budget.capacity - checkpoint.spent;
+    budget.seedNote = 'Previous accounting changed; known consumption is carried forward conservatively.';
+    return budget.checkpoint(time);
+  }
+
+  record(start, end) {
+    const last = this.use.at(-1);
+    if (last && start <= last[1]) last[1] = Math.max(end, last[1]);
+    else this.use.push([start, end]);
+  }
+
+  rollingSpent(time) {
+    const windowStart = time - this.period;
+    let spent = this.heldUntil != null && time < this.heldUntil ? this.held : 0;
+    for (const [start, end] of this.use) spent += Math.max(0, Math.min(time, end) - Math.max(windowStart, start));
+    return spent;
+  }
+
+  releaseRate(time) {
+    const past = time - this.period;
+    return this.use.some(([start, end]) => start <= past && past < end) ? 1 : 0;
+  }
+
+  releaseBoundaries(time) {
+    const events = new Set();
+    if (this.heldUntil > time) events.add(this.heldUntil);
+    for (const [start, end] of this.use) {
+      if (start + this.period > time) events.add(start + this.period);
+      if (end + this.period > time) events.add(end + this.period);
+    }
+    return [...events].sort((a, b) => a - b);
+  }
+
+  nextReleaseBoundary(time) {
+    const held = this.heldUntil > time ? this.heldUntil : null;
+    // Intervals are sorted and nonoverlapping, so the first future edge
+    // is also the earliest. Avoid sorting/copying the history every tick.
+    for (const [start, end] of this.use) {
+      if (start + this.period > time) return first(held, start + this.period);
+      if (end + this.period > time) return first(held, end + this.period);
+    }
+    return held;
+  }
+
+  rawBalance(time) {
+    if (this.method === 'rolling') return this.capacity - this.rollingSpent(time);
+    if (this.method === 'scheduled' || this.method === 'regen') return this.stock;
+    return this.capacity + this.carry - this.spent;
+  }
+
+  balance(time) { return Math.max(0, this.rawBalance(time)); }
+
+  usable(time) {
+    const raw = this.rawBalance(time);
+    return raw > 0 || this.method === 'rolling' && raw === 0 && this.releaseRate(time) > 0;
+  }
+
+  // The scenario owns all activity; no budget can earn due to its own block
+  // unless the explicitly simulated away basis is satisfied by tab state.
+  earning(sites) {
+    if (this.method !== 'regen' || this.earnRate <= 0) return false;
+    return this.rule.members.every(id => {
+      const site = sites.get(id);
+      return this.rule.awayBasis === 'inactive' ? site?.inactiveFor(this.rule) !== false : !site?.matchedTabCount;
+    });
+  }
+
+  timeForBalance(time, target, earning) {
+    const raw = this.rawBalance(time);
+    const enough = value => target === 0 ? value > 0 : value >= target;
+    if (enough(raw) || target === 0 && this.usable(time)) return time;
+    if (this.method === 'fixed') {
+      if (this.rule.legacyPeriod) return this.legacyRefillTime(enough);
+      const nextBalance = this.capacity + (this.rule.rollover ? Math.max(0, this.capacity - this.spent) : 0);
+      if (enough(nextBalance)) return this.reset;
+      return this.rule.rollover && enough(2 * this.capacity) && this.reset != null ? nextFixedReset(this.rule, this.reset) : null;
+    }
+    if (this.method === 'anchored') return enough(this.capacity) && this.anchor != null ? this.anchor + this.period : null;
+    if (this.method === 'regen') {
+      if (!earning || !enough(this.capacity)) return null;
+      // Positive availability is continuous; display its first elapsed second.
+      return time + Math.ceil(((target || Math.min(this.capacity, 1000)) - raw) / this.earnRate);
+    }
+    if (this.method === 'scheduled') {
+      if (!enough(this.capacity)) return null;
+      return grantTimeForAmount(this.grants, time, (target || 1) - this.stock);
+    }
+    if (this.method === 'rolling') {
+      if (!enough(this.capacity)) return null;
+      let cursor = time;
+      for (const end of this.releaseBoundaries(time)) {
+        const now = this.rawBalance(cursor), rate = this.releaseRate(cursor);
+        if (enough(now) || target === 0 && now === 0 && rate > 0) return cursor;
+        if (rate > 0) {
+          const crossing = cursor + (target - now) / rate;
+          if (target ? crossing <= end : crossing < end) return Math.ceil(crossing);
+        }
+        cursor = end;
+      }
+      if (enough(this.rawBalance(cursor))) return cursor;
+    }
+    return null;
+  }
+
+  nextIncrement(time, earning) {
+    switch (this.method) {
+      case 'fixed': return this.reset;
+      case 'anchored': return this.anchor != null ? this.anchor + this.period : null;
+      case 'scheduled': return this.grant?.time ?? null;
+      case 'regen': return earning && this.stock < this.capacity ? time + Math.ceil(Math.min(1000, this.capacity - this.stock) / this.earnRate) : null;
+      case 'rolling':
+        if (this.releaseRate(time) > 0) return time;
+        return this.nextReleaseBoundary(time);
+      default: return null;
+    }
+  }
+
+  // The warning predictor uses the same boundaries without starting an
+  // anchored period merely by displaying a forecast.
+  nextRebalanceBoundary(time, counted, earning) {
+    switch (this.method) {
+      case 'fixed': return this.reset;
+      case 'anchored':
+        return this.anchor != null ? this.anchor + this.period : counted && this.period > 0 ? time + this.period : null;
+      case 'rolling':
+        return first(this.nextReleaseBoundary(time), counted && this.period > 0 ? time + this.period : null);
+      case 'scheduled': return this.grant?.time ?? null;
+      case 'regen':
+        if (!counted && earning && this.stock < this.capacity) {
+          const next = time + Math.ceil((this.capacity - this.stock) / this.earnRate);
+          return this.stock <= 0 ? Math.min(next, this.timeForBalance(time, 0, earning)) : next;
+        }
+        break;
+    }
+    return null;
+  }
+
+  depletionTime(time, counted) {
+    const rate = (counted ? 1 : 0) - (this.method === 'rolling' ? this.releaseRate(time) : 0);
+    const raw = this.rawBalance(time);
+    if (rate > 0 && raw > 0) return time + Math.ceil(raw / rate);
+    if (this.method === 'rolling' && counted && raw === 0 && rate === 0) {
+      // A zero balance can remain usable while old use returns at the same
+      // rate. If that earlier interval ends before our current interval,
+      // release stops and the page blocks at that boundary.
+      const past = time - this.period;
+      const interval = this.use.find(([start, end]) => start <= past && past < end);
+      if (interval && interval[1] < time) return interval[1] + this.period;
+    }
+    return null;
+  }
+
+  // Called at each piecewise-constant activity interval before advancing time.
+  nextBoundary(time, counted, earning) {
+    if (this.method === 'anchored' && counted && this.anchor == null && this.period > 0) this.anchor = time;
+    return first(this.nextRebalanceBoundary(time, counted, earning), this.depletionTime(time, counted));
+  }
+
+  advance(time, duration, counted, earning) {
+    if (counted) {
+      if (this.method === 'rolling') this.record(time, time + duration);
+      else if (this.method === 'regen' || this.method === 'scheduled') this.stock = Math.min(this.stock, Math.max(0, this.stock - duration));
+      else {
+        this.spent += duration;
+        if (this.method === 'fixed' && this.rule.legacyPeriod) {
+          this.legacyTrackedCarry = Math.max(0, this.capacity - this.spent);
+          this.legacyRolloverEnd = this.legacyStart + this.period;
+        }
+      }
+    } else if (earning && this.method === 'regen') {
+      this.stock = Math.min(this.capacity, this.stock + duration * this.earnRate);
+    }
+  }
+
+  replenish(time) {
+    const events = [];
+    if (this.method === 'fixed' && this.reset != null && time >= this.reset) {
+      if (this.rule.legacyPeriod) {
+        if (this.rebaseLegacy(time)) events.push('fixed reset');
+      } else {
+        this.carry = this.rule.rollover ? Math.max(0, this.capacity - this.spent) : 0;
+        this.spent = 0;
+        this.reset = nextFixedReset(this.rule, time);
+        events.push('fixed reset');
+      }
+    }
+    if (this.method === 'anchored' && this.anchor != null && time >= this.anchor + this.period) {
+      this.anchor = null;
+      this.spent = 0;
+      events.push('first-use period expired');
+    }
+    if (this.method === 'rolling') {
+      if (this.heldUntil != null && this.heldUntil <= time) {
+        this.held = 0;
+        this.heldUntil = null;
+        events.push('seed debit released');
+      }
+      const horizon = time - this.period;
+      let expired = 0;
+      while (expired < this.use.length && this.use[expired][1] <= horizon) expired++;
+      if (expired) this.use.splice(0, expired);
+      if (this.use.length && this.use[0][0] < horizon) this.use[0][0] = horizon;
+    }
+    if (this.method === 'scheduled' && this.grant && time >= this.grant.time) {
+      this.stock = Math.min(this.capacity, this.stock + this.grant.amount);
+      events.push(`grant ${this.grant.amount / MINUTE} min`);
+      this.grant = nextGrant(this.grants, time);
+    }
+    return events;
+  }
+
+  // With no spend or gate/schedule observations to emit, skip the unobserved
+  // intermediate boundaries. One unused fixed period fills rollover; all
+  // scheduled grants in (time,target] sum before the capacity clamp.
+  advanceIdle(time, target, earning) {
+    if (this.method === 'fixed' && this.reset != null && this.reset <= target) {
+      if (this.rule.legacyPeriod) {
+        this.rebaseLegacy(target);
+        return;
+      }
+      const following = this.rule.rollover ? nextFixedReset(this.rule, this.reset) : null;
+      this.carry = this.rule.rollover
+        ? following != null && following <= target ? this.capacity : Math.max(0, this.capacity - this.spent)
+        : 0;
+      this.spent = 0;
+      this.reset = nextFixedReset(this.rule, target);
+    } else if (this.method === 'scheduled') {
+      if (this.grant && this.grant.time <= target) {
+        this.stock = Math.min(this.capacity, this.stock + grantAmountBetween(this.grants, time, target));
+        this.grant = nextGrant(this.grants, target);
+      }
+    } else {
+      this.advance(time, target - time, false, earning);
+      this.replenish(target);
+    }
+  }
+
+  snapshot(time, active, earning) {
+    const spent = this.spentAt(time);
+    return {
+      id: this.rule.id, name: this.rule.name, method: this.method, enabled: this.rule.enabled, active,
+      spent: spent / MINUTE, balance: this.balance(time) / MINUTE,
+      capacity: this.capacity / MINUTE,
+      members: [...this.rule.members], seedNote: this.seedNote,
+      nextTime: this.nextIncrement(time, earning), nextFiveTime: this.timeForBalance(time, 5 * MINUTE, earning),
+      nextFullTime: this.timeForBalance(time, this.capacity, earning),
+      nextGrant: this.grant ? {time: this.grant.time, amount: this.grant.amount / MINUTE, balance: Math.min(this.capacity, this.stock + this.grant.amount) / MINUTE} : null,
+    };
+  }
+}

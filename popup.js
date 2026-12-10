@@ -8,6 +8,10 @@ const SUPPORT_URL = "https://www.proginosko.com/leechblock/support/";
 //
 function initializePage() {
 	browser.storage.local.get("sync").then(onGotSync);
+	const protection=document.createElement("p");protection.setAttribute("role","status");
+	document.getElementById("button-container").before(protection);
+	const update=()=>browser.runtime.sendMessage({type:"website-settings",op:"toolbar-status"}).then(s=>{protection.textContent=s.label;},e=>{protection.textContent=e.message;});
+	update();window.setInterval(update,1000);
 
 	function onGotSync(options) {
 		if (options["sync"]) {
@@ -29,7 +33,7 @@ function initializePage() {
 // Open options page
 //
 function openOptions() {
-	openExtensionPage("options.html");
+	openExtensionPage("website/settings.html");
 }
 
 // Open lockdown page

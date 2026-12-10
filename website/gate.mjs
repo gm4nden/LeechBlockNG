@@ -1,0 +1,126 @@
+const $ = id => document.getElementById(id);
+const text = (id, value) => { const node = $(id); if (node.textContent !== value) node.textContent = value; };
+const time = seconds => {
+  const n = Math.max(0, Math.ceil(seconds));
+  const hours = Math.floor(n / 3600), minutes = Math.floor(n / 60) % 60, secs = String(n % 60).padStart(2,'0');
+  return hours ? `${hours}:${String(minutes).padStart(2,'0')}:${secs}` : `${minutes}:${secs}`;
+};
+const date = epoch => new Date(epoch).toLocaleString(undefined,{weekday:'long',hour:'numeric',minute:'2-digit',second:'2-digit'});
+const duration = seconds => `${Math.ceil(seconds)}-second`;
+let busy = false, primaryAction = '', previousState = '', lastInfo, pendingAction;
+
+function primary(action, label) {
+  primaryAction = action;
+  $('primary').hidden = !action;
+  if (action) text('primary',label);
+}
+
+function render(info) {
+  lastInfo = info;
+  if (!info) {
+    text('title','Checking access…');
+    text('reason','Waiting for the background extension to check this tab.');
+    primary('');
+    return;
+  }
+  if (previousState !== info.state) text('notice','');
+  previousState = info.state;
+  if (info.notice) text('notice',info.notice);
+  text('target',info.target ?? '');
+  text('close',info.name && !info.name.startsWith('about:') ? `Close ${info.name}` : 'Close tab');
+  $('clock').hidden = true;
+  $('password').hidden = !info.password;
+  switch (info.state) {
+    case 'management':
+      primary('');
+      text('title','Firefox page protected');
+      text('reason',info.nextTime == null ? 'Editing is locked.' : `Editing is locked until ${date(info.nextTime)}.`);
+      text('hint','LeechBlock restricts selected management tabs using Firefox’s available tab controls. It cannot make itself uninstall-proof.');
+      break;
+    case 'management-open':
+      text('title','Editing is open');
+      text('reason','This management page is no longer protected.');
+      text('hint','If Firefox does not allow LeechBlock to reopen a privileged page, type its address into the address bar yourself.');
+      primary('reopen','Reopen Firefox page');
+      break;
+    case 'blocked':
+      primary('');
+      text('title',`${info.name} is blocked`);
+      text('reason',info.nextTime == null ? 'There is no known time when all current restrictions will clear.' : `Next possible access: ${date(info.nextTime)}.`);
+      text('hint','All applicable restrictions must permit access. A limit that refills while you are away may require closing or leaving this tab.');
+      break;
+    case 'click':
+      text('title',info.repeat ? `Time for a break from ${info.name}` : `Before entering ${info.name}`);
+      text('reason',`${info.gateNames.join(' + ') || 'Entry delay'}: waiting for your click.`);
+      text('hint','The countdown has not started. Waiting here does not use your allowances.');
+      primary('start',`Start ${duration(info.waitSeconds)} wait`);
+      break;
+    case 'waiting':
+      primary('');
+      text('title',`Waiting for ${info.name}`);
+      text('reason',info.gateNames.join(' + ') || 'Access will be checked when the wait finishes.');
+      $('clock').hidden = false;
+      text('clock',time(info.waitSeconds));
+      text('hint',`${info.requireFocus ? 'Keep a matching gate tab focused; switching away cancels this wait.' : 'The timer continues even when you switch away.'} ${info.autoContinue ? 'Your page returns automatically when the wait finishes.' : 'You will be asked to Continue after the wait.'} Your usage allowances are unchanged.`);
+      break;
+    case 'continue':
+      text('title','Wait complete');
+      text('reason',`Continue to ${info.name} when you are ready.`);
+      text('hint','All other restrictions will be checked again before returning to your page.');
+      primary('continue','Continue');
+      break;
+    default:
+      primary('');
+      text('title','Access granted');
+      text('reason','Returning to your original page…');
+      text('hint','If Firefox cannot return automatically, enter the original address in the address bar.');
+  }
+  $('blocks').hidden = !info.bindings.length;
+  $('bindings').replaceChildren(...info.bindings.map(binding => {
+    const li = document.createElement('li');
+    li.textContent = binding.name + (binding.nextTime == null ? binding.kind === 'block' ? ' — blocked all day, every day' : ' — no known reset while here' : ` — clears ${date(binding.nextTime)}`);
+    return li;
+  }));
+  $('balances').hidden = !info.budgets.length;
+  $('budgets').replaceChildren(...info.budgets.map(budget => {
+    const row = document.createElement('div'), name = document.createElement('dt'), balance = document.createElement('dd');
+    name.textContent = budget.name + (budget.members.length > 1 ? ' · Shared' : '') + (budget.active ? '' : ' · Inactive now');
+    balance.textContent = `${time(budget.balance * 60)} ${budget.method === 'rolling' && budget.balance === 0 && budget.nextTime === info.time ? 'banked · time returning now' : 'left'} · ${time(budget.spent * 60)} spent`;
+    row.append(name,balance);
+    return row;
+  }));
+}
+
+async function request(action = 'status', password) {
+  if (busy) {
+    // A click concurrent with a status poll still reaches the background.
+    if (action !== 'status') pendingAction = [action,password];
+    return;
+  }
+  busy = true;
+  if (action !== 'status') for (const button of document.querySelectorAll('button')) button.disabled = true;
+  try {
+    const info = await browser.runtime.sendMessage({type:'website-gate',action,...(password === undefined ? {} : {password})});
+    if (info || !lastInfo) render(info);
+  } catch {
+    text('notice','LeechBlock could not check this tab. Trying again…');
+  } finally {
+    busy = false;
+    for (const button of document.querySelectorAll('button')) button.disabled = false;
+    if (pendingAction) {
+      const next = pendingAction;
+      pendingAction = null;
+      request(...next);
+    }
+  }
+}
+$('primary').addEventListener('click',() => { if (primaryAction) request(primaryAction); });
+$('close').addEventListener('click',() => request('close'));
+$('password').addEventListener('submit',event => {
+  event.preventDefault();
+  const field = $('password-input'), password = field.value;
+  field.value = '';
+  request('password',password);
+});
+request();
+setInterval(request,1000);

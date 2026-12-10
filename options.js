@@ -21,8 +21,6 @@ function escape(str) { return str.replace(/\n/g, "\\n"); }
 function unescape(str) { return str.replace(/\\n/g, "\n"); }
 
 var gIsAndroid = false;
-var gAccessConfirmed = false;
-var gAccessHashCode;
 var gFormHTML;
 var gBlockTabHTML, gBlockSetHTML;
 var gNumSets, gNumSetsMin;
@@ -34,6 +32,7 @@ var gSimplified = false;
 var gClockTimeOpts;
 var gStorageArea;
 var gStoredTimerIds = {};
+var gWebsiteBase;
 
 // Initialize form (with specified number of block sets)
 //
@@ -676,30 +675,12 @@ function saveOptions(event) {
 
 	let complete = event.data.closeOptions ? closeOptions : retrieveOptions;
 
-	let message = {
-		type: "options",
-		ordering: gSetReordered ? gSetOrdering : null
-	};
-
-	if (options["sync"]) {
-		// Set sync option in local storage and all options in sync storage
-		browser.storage.local.set({ sync: true });
-		browser.storage.sync.set(options).then(async function () {
-			await browser.runtime.sendMessage(message);
-			$("#form").hide({ effect: "fade", complete: complete });
-		}).catch(function (error) { warn("Cannot set options: " + error); });
-	} else {
-		// Export options to sync storage if selected
-		if (options["autoExportSync"] && !gIsAndroid) {
-			exportOptionsSync(undefined, options); // no event passed, so dialogs suppressed
-		}
-
-		// Set all options in local storage
-		browser.storage.local.set(options).then(async function () {
-			await browser.runtime.sendMessage(message);
-			$("#form").hide({ effect: "fade", complete: complete });
-		}).catch(function (error) { warn("Cannot set options: " + error); });
-	}
+	const request={type:"website-settings",base:gWebsiteBase,options};
+	browser.runtime.sendMessage({...request,op:"classic-plan"}).then(async ({notices})=>{
+		if(notices.length && !window.confirm(notices.join("\n\n")+"\n\nSave with this carry-forward?")) return;
+		await browser.runtime.sendMessage({...request,op:"classic-save",allowLossy:notices.length>0});
+		$("#form").hide({effect:"fade",complete});
+	}).catch(error=>window.alert(error.message));
 
 	return true;
 }
@@ -716,19 +697,12 @@ function closeOptions() {
 function retrieveOptions() {
 	//log("retrieveOptions");
 
-	browser.storage.local.get("sync").then(onGotSync, onError);
-
-	function onGotSync(options) {
-		if(options["sync"]) {
-			gStorageArea = "sync";
-			// Get all options from sync storage
-			browser.storage.sync.get().then(onGot, onError);
-		} else {
-			gStorageArea = "local";
-			// Get all options from local storage
-			browser.storage.local.get().then(onGot, onError);
-		}
-	}
+	browser.runtime.sendMessage({type:"website-settings",op:"classic-read"}).then(reply=>{
+		gWebsiteBase=reply.base; gStorageArea="local"; onGot(reply.options);
+	},error=>{
+		const notice=document.createElement("p"),link=document.createElement("a");
+		notice.textContent=error.message+" "; link.href=browser.runtime.getURL("website/settings.html");link.textContent="Open website settings";notice.append(link);document.body.prepend(notice);
+	});
 
 	function onGot(options) {
 		cleanOptions(options);
@@ -900,129 +874,10 @@ function retrieveOptions() {
 
 		updateMoveSetButtons();
 
-		confirmAccess(options);
+		// Authorization is carried by this tab from the main editor.
+		$("#form").show({effect:"fade"});
 	}
 
-	function onError(error) {
-		warn("Cannot get options: " + error);
-		$("#alertRetrieveError").dialog("open");
-	}
-}
-
-// Confirm access to options
-//
-function confirmAccess(options) {
-	if (gAccessConfirmed) {
-		// Access already confirmed
-		$("#form").show({ effect: "fade" });
-		return;
-	}
-
-	let oa = options["oa"];
-	let password = options["password"];
-	let hpp = options["hpp"];
-	let ppp = options["prevPastePassword"];
-
-	function onPaste(e) { e.preventDefault(); }
-
-	if (oa == 1 && password) {
-		gAccessHashCode = hashCode32(password);
-		if (hpp) {
-			$("#promptPasswordInput").attr("type", "password");
-		} else {
-			$("#promptPasswordInput").attr("type", "text");
-		}
-		$("#promptPasswordInput").val("");
-		if (ppp) {
-			$("#promptPasswordInput").on("paste", onPaste);
-		}
-		$("#promptPassword").dialog("open");
-		$("#promptPasswordInput").focus();
-	} else if (oa > 1) {
-		let code = createAccessCode(32);
-		if (oa > 2) {
-			code += createAccessCode(32);
-		}
-		if (oa > 3) {
-			code += createAccessCode(64);
-		}
-		gAccessHashCode = hashCode32(code);
-		let numLines = displayAccessCode(code, options["accessCodeImage"]);
-		resizePromptInputHeight(numLines);
-		$("#promptAccessCodeInput").val("");
-		$("#promptAccessCodeInput").on("paste", onPaste);
-		$("#promptAccessCode").dialog("open");
-		$("#promptAccessCodeInput").focus();
-	} else {
-		gAccessConfirmed = true;
-		$("#form").show({ effect: "fade" });
-	}
-}
-
-// Display access code (as text or image)
-//
-function displayAccessCode(code, asImage) {
-	let codeText = getElement("promptAccessCodeText");
-	let codeImage = getElement("promptAccessCodeImage");
-	let codeCanvas = getElement("promptAccessCodeCanvas");
-
-	let lines = [];
-	let idx = 0;
-	do {
-		let chunk = code.substring(idx, idx + 64)
-		let spaceIdx = chunk.lastIndexOf(" ");
-		if (spaceIdx == -1) {
-			lines.push(chunk);
-			idx += 64;
-		} else {
-			lines.push(chunk.substring(0, spaceIdx));
-			idx += spaceIdx + 1;
-		}
-	} while (idx < code.length);
-
-	if (asImage) {
-		// Display code as image
-		codeText.style.display = "none";
-		codeImage.style.display = "";
-		let ctx = codeCanvas.getContext("2d");
-		ctx.font = "normal 14px monospace";
-		let width = ctx.measureText(code.substring(0, 64)).width + 8;
-		let height = lines.length * 16 + 8;
-		codeCanvas.width = width * devicePixelRatio;
-		codeCanvas.height = height * devicePixelRatio;
-		ctx.scale(devicePixelRatio, devicePixelRatio);
-		codeCanvas.style.width = width + 'px';
-		codeCanvas.style.height = height + 'px';
-		ctx.font = "normal 14px monospace"; // resizing canvas resets font!
-		ctx.fillStyle = "#000";
-		for (let i = 0; i < lines.length; i++) {
-			ctx.fillText(lines[i], 4, 16 * (i+1));
-		}
-	} else {
-		// Display code as text
-		codeText.style.display = "";
-		codeImage.style.display = "none";
-		for (let i = 0; i < lines.length; i++) {
-			codeText.appendChild(document.createTextNode(lines[i]));
-			codeText.appendChild(document.createElement("br"));
-		}
-	}
-
-	return lines.length;
-}
-
-// Convert #promptAccessCodeInput to a textarea and resize its height based
-// on the number of lines of the access code
-//
-function resizePromptInputHeight(numLines) {
-	if (numLines < 2) return;
-	let codeInput = getElement("promptAccessCodeInput");
-	let textarea = document.createElement("textarea");
-	textarea.id = codeInput.id;
-	textarea.font = codeInput.font;
-	textarea.rows = numLines;
-	textarea.cols = codeInput.size;
-	codeInput.replaceWith(textarea);
 }
 
 // Show/hide access password
@@ -1296,9 +1151,7 @@ function exportOptionsJSON() {
 // Export options to sync storage
 //
 function exportOptionsSync(event, options) {
-	options = options || compileExportOptions(true);
-
-	browser.storage.sync.set(options).then(onSuccess, onError);
+	browser.runtime.sendMessage({type:"website-settings",op:"classic-sync"}).then(onSuccess,onError);
 
 	function onSuccess() {
 		if (event) {
@@ -1317,7 +1170,7 @@ function exportOptionsSync(event, options) {
 // Import options from sync storage
 //
 function importOptionsSync(event) {
-	browser.storage.sync.get().then(onGot, onError);
+	browser.runtime.sendMessage({type:"website-settings",op:"classic-sync-read"}).then(onGot,onError);
 
 	function onGot(options) {
 		applyImportOptions(options);
@@ -1538,47 +1391,6 @@ function updateMoveSetButtons() {
 	}
 }
 
-// Initialize access control prompt
-//
-function initAccessControlPrompt(prompt) {
-	// Create functions for buttons
-	let dialogButtons = {
-		OK: function () {
-			let input = $(`#${prompt}Input`);
-			if (hashCode32(input.val()) == gAccessHashCode) {
-				gAccessConfirmed = true;
-				$("#form").show({ effect: "fade" });
-				$(`#${prompt}`).dialog("close");
-			} else {
-				input.val("");
-				input.effect({ effect: "highlight", color: "#ff0000" });
-				input.focus();
-			}
-		},
-		Cancel: function () {
-			$(`#${prompt}`).dialog("close");
-		}
-	};
-
-	// Initialize prompt dialog
-	$(`#${prompt}`).dialog({
-		autoOpen: false,
-		modal: true,
-		width: 600,
-		buttons: dialogButtons,
-		close: function (event, ui) { if (!gAccessConfirmed) closeOptions(); }
-	});
-
-	// Connect ENTER key to OK button
-	$(`#${prompt}Input`).keydown(
-		function (event) {
-			if (event.which == 13) {
-				dialogButtons.OK();
-			}
-		}
-	);
-}
-
 // Handle keydown event
 //
 function handleKeyDown(event) {
@@ -1637,10 +1449,6 @@ $("div[id^='alert']").dialog({
 		OK: function () { $(this).dialog("close"); }
 	}
 });
-
-// Initialize access control prompts
-initAccessControlPrompt("promptPassword");
-initAccessControlPrompt("promptAccessCode");
 
 document.addEventListener("DOMContentLoaded", retrieveOptions);
 

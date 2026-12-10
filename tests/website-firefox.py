@@ -1,0 +1,216 @@
+"""GM4-57 installed-extension acceptance. Never uses an existing Firefox profile.
+
+Requires marionette_driver, Firefox, restored jquery-ui assets and the pre-redesign
+commit. The disposable build adds only a test clock. Real Firefox emits all tab,
+media, navigation and focus events. No test endpoint ships with the extension.
+"""
+import argparse
+import io
+import json
+import subprocess
+import tempfile
+import time
+import zipfile
+from contextlib import ExitStack
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+
+from marionette_driver import By
+from marionette_driver.addons import Addons
+from marionette_driver.marionette import Marionette
+
+ROOT = Path(__file__).resolve().parents[1]
+CLOCK = datetime(2026, 12, 7, 10, 5)
+GECKO_ID = '{812249fc-1116-4407-9aae-02ac7dcb2946}'
+ALL = [{'days': list(range(7)), 'start': '00:00', 'end': '24:00'}]
+
+def millis(dt):
+    return round(dt.timestamp() * 1000)
+
+
+def package(destination, revision=None):
+    sources = {}
+    if revision:
+        data = subprocess.check_output(['git', 'archive', '--format=zip', revision], cwd=ROOT)
+        with zipfile.ZipFile(io.BytesIO(data)) as base:
+            sources.update({n: base.read(n) for n in base.namelist() if not n.endswith('/')})
+    else:
+        for file in ROOT.rglob('*'):
+            name = file.relative_to(ROOT)
+            if any(p.startswith('.') for p in name.parts) or name.parts[0] in ('tests','dist','node_modules') or 'screenshots' in name.parts:
+                continue
+            if file.is_file() and file.suffix.lower() in {'.js','.mjs','.json','.html','.css','.png','.gif','.jpg','.svg','.woff','.woff2','.txt'}:
+                sources[name.as_posix()] = file.read_bytes()
+    for file in (ROOT/'jquery-ui').rglob('*'):
+        if file.is_file(): sources[file.relative_to(ROOT).as_posix()] = file.read_bytes()
+    assert 'jquery-ui/external/jquery/jquery.js' in sources, 'Restore jquery-ui as documented in README first'
+    manifest = json.loads(sources['manifest.json']); assert manifest['browser_specific_settings']['gecko']['id'] == GECKO_ID
+    if revision: assert manifest['options_ui']['page'].endswith('options.html'), 'Expected pre-redesign baseline'
+    manifest['background']['scripts'].insert(0,'disposable-clock.js')
+    sources['manifest.json'] = json.dumps(manifest).encode()
+    sources['disposable-clock.js'] = ('''let disposableNow=%d;
+Date.now=()=>disposableNow;
+browser.runtime.onMessage.addListener((msg,sender)=>{
+  if(msg.type==='disposable-clock' && sender.id===browser.runtime.id && sender.url?.startsWith(browser.runtime.getURL(''))) {
+    disposableNow=msg.time;return Promise.resolve(disposableNow);
+  }
+});''' % millis(CLOCK)).encode()
+    with zipfile.ZipFile(destination,'w',zipfile.ZIP_DEFLATED) as xpi:
+        for name,data in sources.items(): xpi.writestr(name,data)
+
+
+class Media(BaseHTTPRequestHandler):
+    def do_GET(self):
+        data = b'''<!doctype html><title>Local audio fixture</title><button id="play">Play tone</button>
+<script>play.onclick=async()=>{window.ctx=new AudioContext();let o=ctx.createOscillator(),g=ctx.createGain();g.gain.value=.03;o.connect(g);g.connect(ctx.destination);o.start();await ctx.resume();play.textContent='Playing';};</script>'''
+        self.send_response(200); self.send_header('Content-Type','text/html'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
+    def log_message(self,*_): pass
+
+
+def until(fn, message, timeout=12):
+    deadline=time.monotonic()+timeout; observed=None
+    while time.monotonic()<deadline:
+        try:
+            observed=fn()
+            if observed: return observed
+        except Exception as error: observed=repr(error)
+        time.sleep(.08)
+    raise AssertionError(f'{message}; last observation: {observed!r}')
+
+
+class Walk:
+    def __init__(self, browser, shots): self.b=browser; self.shots=shots
+    def install(self, xpi):
+        assert Addons(self.b).install(str(xpi),temp=True)==GECKO_ID
+        with self.b.using_context('chrome'):
+            self.root=self.b.execute_script('return WebExtensionPolicy.getByID(arguments[0]).getURL("")',script_args=[GECKO_ID])
+    def css(self,s): return self.b.find_element(By.CSS_SELECTOR,s)
+    def text(self,s): return self.css(s).text
+    def click(self,s): self.css(s).click()
+    def button(self,text): self.b.find_element(By.XPATH,f'//button[normalize-space(text())="{text}"]').click()
+    def api(self,script,*args):
+        # Run against the actual extension page principal, not background globals.
+        result=self.b.execute_async_script('const args=arguments,done=args[args.length-1];const api=window.wrappedJSObject.browser;Promise.resolve().then(async()=>{'+script+'}).then(v=>done({value:JSON.stringify(v)}),e=>done({error:e.message || String(e)}));',script_args=list(args))
+        if 'error' in result: raise ValueError(result['error'])
+        return json.loads(result['value']) if result.get('value') else None
+    def send(self,payload): return self.api('return api.runtime.sendMessage(JSON.parse(args[0]));',json.dumps(payload))
+    def op(self,op,**kw): return self.send({'type':'website-settings','op':op,**kw})
+    def clock(self,dt): assert self.send({'type':'disposable-clock','time':millis(dt)})==millis(dt)
+    def settings(self):
+        self.b.navigate(self.root+'website/settings.html');self.editor=self.b.current_window_handle
+        until(lambda:self.text('#window-status') not in ('Loading…',''), 'real editor did not initialize')
+        return self.op('load')
+    def tab(self,url):
+        handle=self.b.open(type='tab')['handle'];self.b.switch_to_window(handle);self.b.navigate(url);return handle
+    def shot(self,name):
+        if self.shots:
+            self.shots.mkdir(parents=True,exist_ok=True);(self.shots/(name+'.png')).write_bytes(self.b.screenshot(format='binary',full=False))
+    def commit(self,mutate):
+        data=self.op('load')['workspace'];config=data['config'];mutate(config)
+        return self.op('commit',base=data['revision'],draft=config)
+    def edit(self):self.b.switch_to_window(self.editor)
+    def physical(self):return self.api('return (await api.tabs.query({})).map(({id,url,active,audible})=>({id,url,active,audible}));')
+    def reach(self,dt):
+        self.clock(dt);until(lambda:self.op('load')['checkpoint']['time']>=millis(dt),'heartbeat did not reach the fixture clock')
+    def wait_gate(self,id,expected):
+        def checked():
+            t=next((t for t in self.physical() if t['id']==id),None)
+            return (not t or t['url'].startswith(self.root+'website/gate.html#')) if expected else t and t['url'].startswith('about:')
+        until(checked,f'tab {id}: expected protected={expected}')
+
+
+def fresh(w,port):
+    ws=w.settings()['workspace'];assert ws['revision']==0 and not ws['config']['sites'] and not ws['config']['protection']['enabled'];assert not w.b.find_elements(By.CSS_SELECTOR,'#clock-controls')
+    w.button('+ Add website');inputs=w.b.find_elements(By.CSS_SELECTOR,'#dialog-body input');inputs[0].clear();inputs[0].send_keys('Local audio');inputs[1].clear();inputs[1].send_keys('127.0.0.1');w.click('#dialog-accept')
+    until(lambda:w.text('#view-title')=='Local audio','website was not staged');w.click('details[data-editor-detail$="-add-picker"] summary');w.button('Add restriction');w.shot('add-restriction');w.click('#save')
+    until(lambda:w.op('load')['workspace']['revision']==1,'first site and restriction not saved');w.shot('editable')
+    rule=w.op('load')['workspace']['config']['rules'][0];site=rule['members'][0];key=f'[data-editor-key="{rule["id"]}-amount"]'
+    field=w.css(key);field.clear();field.send_keys('50');w.button('Preview');w.shot('draft-preview');w.click('#save');until(lambda:w.op('load')['workspace']['revision']==2,'changed allowance not saved');w.button('History');w.click('#content article:nth-of-type(2) button');w.click('#dialog-accept');w.shot('restore-as-draft');w.click('#save');until(lambda:w.op('load')['workspace']['revision']==3,'history restore did not save')
+    print('PASS fresh install: empty, no lock; add website and restriction, preview a draft, restore to a new version',flush=True)
+    def install_rules(c):
+        c['sites'][0]['basis']='audio';c['sites'].append({'id':'neighbor','name':'Neighbour','basis':'open','patterns':['localhost'],'exceptions':[]})
+        def rule(id,name,kind,members,**kw):return dict(id=id,name=name,kind=kind,members=members,enabled=True,schedule=ALL,**kw)
+        c['rules']=[rule('private','Personal allowance','budget',[site],amount=4,period=120,method='fixed',offset=0,rollover=False),rule('repeat','Playback break','repeat',[site],interval=1,waitSeconds=2,autoStart=False,requireFocus=False,autoContinue=True),rule('pool','Shared allowance','budget',[site,'neighbor'],shared=True,amount=2,method='fixed',period=120,offset=0,rollover=False)]
+    w.commit(install_rules)
+    target=f'http://127.0.0.1:{port}/';media=w.tab(target);w.click('#play');w.edit()
+    until(lambda:any(t['url']==target and t['audible'] and not t['active'] for t in w.physical()),'Firefox did not report audible background playback')
+    for seconds in range(4,61,4):w.reach(CLOCK+timedelta(seconds=seconds))
+    until(lambda:any(t['url'].startswith(w.root+'website/gate.html#') for t in w.physical()),'background playback was not interrupted');w.b.switch_to_window(media)
+    until(lambda:'Start' in w.text('#primary'),'manual restart button not shown');assert 'Personal allowance' in w.text('#budgets');w.shot('repeat-interruption')
+    w.click('#primary');until(lambda:w.css('#clock').is_displayed(),'manual wait did not start');w.edit();w.reach(CLOCK+timedelta(seconds=62));w.b.switch_to_window(media)
+    until(lambda:w.b.get_url()==target and w.css('#play').is_displayed(),'original document not restored');w.click('#play');w.edit()
+    until(lambda:any(t['url']==target and t['audible'] for t in w.physical()),'second audio not observed')
+    for seconds in range(66,123,4):w.reach(CLOCK+timedelta(seconds=seconds))
+    w.b.switch_to_window(media);until(lambda:'Shared allowance' in w.text('#bindings'),'cap did not win over repeat');assert not w.css('#primary').is_displayed();w.shot('pool-cap-over-repeat')
+    w.tab(f'http://localhost:{port}/');until(lambda:'Shared allowance' in w.text('#bindings'),'pool did not block another member');w.edit()
+    snapshot=w.op('load');assert snapshot['seeds']['private']['spent']==2
+    print('PASS Firefox audible background tab stopped at repeat, wait restored the page, shared cap beat simultaneous repeat with two personal minutes left, second site blocked',flush=True)
+    pages=['about:addons','about:support','about:profiles','about:debugging']
+    # Extension tabs.create cannot open some privileged URLs; navigate from the
+    # browser harness just as the user would from the address bar.
+    def open_about(url):
+        w.tab(url);w.edit();return next(t['id'] for t in w.physical() if t['url'].split('#')[0]==url)
+    ids={p:open_about(p) for p in pages};unselected=open_about('about:preferences')
+    ordinary_url=f'http://127.0.0.1:{port}/ordinary'
+    def protect(c):
+        c['sites']=[];c['rules']=[]
+        c['protection']={'enabled':True,'surfaces':['sites','groups','general','protection',*pages],'windows':[{'days':list(range(7)),'start':'10:00','end':'10:20'},{'days':list(range(7)),'start':'12:00','end':'12:20'}]}
+    w.commit(protect);w.settings();w.reach(CLOCK.replace(minute=20));until(lambda:'Locked' in w.text('#window-status'),'open editor did not become read-only');w.shot('locked');assert w.css('.addlink').get_property('disabled')
+    stale=w.op('load')['workspace'];stale['config']['sites'].append(snapshot['workspace']['config']['sites'][0])
+    try:w.op('commit',base=stale['revision'],draft=stale['config']);raise AssertionError('Locked commit succeeded')
+    except ValueError as error:assert 'lock' in str(error).lower()
+    for p,id in ids.items():w.wait_gate(id,True)
+    assert next(t for t in w.physical() if t['id']==unselected)['url'].startswith('about:preferences')
+    for p in pages:
+        before={t['id'] for t in w.physical()};h=w.tab('about:blank');w.edit()
+        created=next(t['id'] for t in w.physical() if t['id'] not in before);w.b.switch_to_window(h)
+        try:w.b.navigate(p)
+        except Exception:pass  # the extension can redirect before navigation completes
+        w.edit();w.wait_gate(created,True)
+        observed=next((t for t in w.physical() if t['id']==created),None)
+        print(f'{p}: {"redirected to protection gate" if observed else "closed by Firefox extension"}',flush=True)
+    w.tab(ordinary_url);assert w.css('#play').is_displayed() and w.b.get_url()==ordinary_url;w.edit()
+    w.reach(CLOCK.replace(hour=12,minute=0));until(lambda:'open' in w.text('#window-status').lower(),'editor did not reopen');print('PASS selected Firefox management targets across closing and on new navigation:',', '.join(pages),'; about:preferences unaffected; stale save rejected and editor reopened',flush=True)
+
+
+def upgrade(w,old,new):
+    w.install(old);w.b.navigate(w.root+'options.html');until(lambda:w.css('#form').is_displayed(),'classic editor not loaded')
+    # An actual legacy extension owns the profile and writes its original format.
+    raw={'numSets':'1','setName1':'Upgrade allowance','sites1':'example.org','limitMins1':'40','limitPeriod1':'7200','activeBlock1':True,'times1':'','timerId1':'11111111-1111-4111-8111-111111111111'}
+    raw.update(numSets='2',setName2='Classic exception',sites2='example.net',times2='',limitMins2='30',limitPeriod2='7200',activeBlock2=True,allowOverride2=True,timerId2='22222222-2222-4222-8222-222222222222')
+    sec=millis(CLOCK)//1000;offset=int(CLOCK.astimezone().utcoffset().total_seconds());boundary=((sec+offset)//7200)*7200-offset
+    raw['timedata1']=[sec,2100,boundary,2100,0,0,0,0,0]
+    w.api('await api.storage.local.set(JSON.parse(args[0]));return true;',json.dumps(raw))
+    # Replacing a temporary add-on closes its owned tabs. Keep a browser-owned
+    # tab open; otherwise Firefox exits before the update finishes.
+    w.b.navigate('about:blank');w.install(new);restored=w.settings();cfg=restored['workspace']['config']
+    assert not cfg['protection']['enabled'];rule=next(r for r in cfg['rules'] if r['name']=='Upgrade allowance')
+    assert restored['seeds'][rule['id']]['spent']==35 and rule['timer']['id']==raw['timerId1'] and restored['workspace']['revision']==0
+    w.shot('upgraded-profile');w.b.navigate('about:blank');w.b.restart(in_app=True);w.install(new);after=w.settings()
+    assert after['workspace']['revision']==0 and after['seeds'][rule['id']]['spent']==35
+    print('PASS actual in-place upgrade and Firefox restart: same add-on ID, retained 35/40 minutes and timer; no inferred protection or duplicate version',flush=True)
+    w.b.navigate(w.root+'options.html');until(lambda:w.css('#setName1').is_displayed(),'advanced editor not available')
+    name=w.css('#setName1');name.clear();name.send_keys('Renamed allowance');w.click('#saveOptions')
+    until(lambda:w.op('classic-read')['base']==1,'advanced rename did not commit')
+    after=w.settings();assert after['workspace']['config']['rules'][0]['name']=='Renamed allowance' and after['seeds'][rule['id']]['spent']==35
+    w.b.navigate(w.root+'override.html');assert w.op('override-targets')==['Classic exception']
+    print('PASS advanced editor renamed the same rule without minting time; override lists the explicitly opted-in restriction',flush=True)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','both'],default='both');args=p.parse_args()
+    with tempfile.TemporaryDirectory() as temp,ThreadingHTTPServer(('127.0.0.1',0),Media) as server,ExitStack() as cleanup:
+        Thread(target=server.serve_forever,daemon=True).start();cleanup.callback(server.shutdown);new=Path(temp)/'website.xpi';old=Path(temp)/'classic.xpi';package(new)
+        if args.case!='fresh':package(old,args.baseline)
+        for case in (['fresh','upgrade'] if args.case=='both' else [args.case]):
+            browser=Marionette(bin=args.firefox,port=0,headless=True,app_args=['--remote-allow-system-access'],prefs={'media.autoplay.default':0},gecko_log='-')
+            try:
+                print('Firefox',browser.start_session()['browserVersion'],case,flush=True);browser.set_window_rect(width=1280,height=960);w=Walk(browser,args.screenshots)
+                if case=='fresh':w.install(new);fresh(w,server.server_port)
+                else:upgrade(w,old,new)
+            finally:
+                browser.cleanup()
+
+if __name__=='__main__':main()

@@ -33,6 +33,8 @@ var gOverrideIcon = false;
 var gSaveSecsCount = 0;
 var gTickerID;
 var gTickerSecs = 1; // update every second by default
+var gWebsite = null;
+var gLegacySets = null; // null only before the website profile is initialized
 
 // Initialize object to track tab (returns false if already initialized)
 //
@@ -92,12 +94,15 @@ function testURL(url, referrer, blockRE, allowRE, referRE, allowRefers) {
 
 // Refresh menus
 //
-function refreshMenus() {
+let menuRevision=0;
+async function refreshMenus() {
 	if (!browser.menus) {
 		return; // no support for menus!
 	}
 
-	browser.menus.removeAll();
+	const revision=++menuRevision;
+	await browser.menus.removeAll();
+	if(revision!==menuRevision)return;
 
 	let context = gOptions["contextMenu"] ? "all" : "action";
 
@@ -145,6 +150,7 @@ function refreshMenus() {
 	// Add Site submenu
 	for (let set = 1; set <= gNumSets; set++) {
 		let title = browser.i18n.getMessage("addSiteToBlockSetMenuItem");
+		if (gLegacySets && !gLegacySets.has(set)) continue;
 		let setName = gOptions[`setName${set}`];
 		title += setName ? ` ${set} (${setName})` : ` ${set}`;
 		browser.menus.create({
@@ -164,6 +170,7 @@ function refreshMenus() {
 
 	// Add Page submenu
 	for (let set = 1; set <= gNumSets; set++) {
+		if (gLegacySets && !gLegacySets.has(set)) continue;
 		let title = browser.i18n.getMessage("addPageToBlockSetMenuItem");
 		let setName = gOptions[`setName${set}`];
 		title += setName ? ` ${set} (${setName})` : ` ${set}`;
@@ -173,6 +180,11 @@ function refreshMenus() {
 			title: title,
 			contexts: [context]
 		});
+	}
+	for (const site of gWebsite?.repo.config().sites ?? []) {
+		for (const [parent, prefix] of [["addSite","website-host:"],["addPage","website-page:"]]) {
+			browser.menus.create({id:prefix+site.id,parentId:parent,title:site.name,contexts:[context]});
+		}
 	}
 }
 
@@ -189,79 +201,6 @@ function refreshTicker() {
 	}
 }
 
-// Retrieve options from storage
-//
-function retrieveOptions(update) {
-	//log("retrieveOptions: " + update);
-
-	return browser.storage.local.get("sync").then(onGotSync, onError);
-
-	function onGotSync(options) {
-		gStorage = options["sync"]
-				? browser.storage.sync
-				: browser.storage.local;
-
-		return gStorage.get().then(onGot, onError);
-	}
-
-	async function onGot(options) {
-		// Migrate the retrieved snapshot before merging: old imports must not
-		// inherit presentation fields from the previous in-memory configuration.
-		let original = { ...options };
-		cleanOptions(options);
-		let migrated = {};
-		for (let key in options) {
-			if (/^timer(Visible|Label|Size|Anchor|OffsetX|OffsetY|Id)\d+$/.test(key)
-					&& options[key] !== original[key]) {
-				migrated[key] = options[key];
-			}
-		}
-		try {
-			if (Object.keys(migrated).length) await gStorage.set(migrated);
-			await gStorage.remove(["timerVisible", "timerSize", "timerLocation"]);
-		} catch (error) {
-			warn("Cannot persist countdown migration: " + error);
-		}
-		// Copy retrieved options (exclude timedata if update)
-		for (let option in options) {
-			if (!update || !/^timedata/.test(option)) {
-				gOptions[option] = options[option];
-			}
-		}
-		gGotOptions = true;
-
-		cleanOptions(gOptions);
-		cleanTimeData(gOptions);
-
-		gDiagMode = gOptions["diagMode"];
-
-		gNumSets = +gOptions["numSets"];
-
-		gClockOffset = +gOptions["clockOffset"];
-		gIgnoreJumpSecs = +gOptions["ignoreJumpSecs"];
-		gAllFocused = gOptions["allFocused"];
-		gUseDocFocus = gOptions["useDocFocus"];
-
-		createRegExps();
-		refreshMenus();
-		refreshTicker();
-		loadSiteLists();
-		updateIcon();
-
-		// Keep track of saved time data to avoid unnecessary writes
-		for (let set = 1; set <= gNumSets; set++) {
-			gSavedTimeData[set] = gOptions[`timedata${set}`].toString();
-		}
-		return true;
-	}
-
-	function onError(error) {
-		gGotOptions = false;
-		warn("Cannot get options: " + error);
-		return false;
-	}
-}
-
 // Load lists of sites if URLs specified
 //
 function loadSiteLists() {
@@ -269,10 +208,13 @@ function loadSiteLists() {
 
 	let time = Date.now();
 
+	const sitesURLAtRequest=new Map();
 	for (let set = 1; set <= gNumSets; set++) {
+		if (gLegacySets && !gLegacySets.has(set)) continue;
 		// Get sites for block set from HTTP source (if specified)
 		let sitesURL = gOptions[`sitesURL${set}`];
 		if (sitesURL) {
+			sitesURLAtRequest.set(set,sitesURL);
 			sitesURL = sitesURL.replace(/\$S/, set).replace(/\$T/, time);
 			fetch(sitesURL).then(
 				(response) => {
@@ -295,25 +237,16 @@ function loadSiteLists() {
 			// Get regular expressions to match sites
 			let regexps = getRegExpSites(sites, gOptions["matchSubdomains"]);
 
-			// Update options
-			gOptions[`sites${set}`] = sites;
-			gOptions[`blockRE${set}`] = regexps.block;
-			gOptions[`allowRE${set}`] = regexps.allow;
-			gOptions[`referRE${set}`] = regexps.refer;
-			gOptions[`keywordRE${set}`] = regexps.keyword;
-
-			createRegExps();
-
-			// Save updated options to local storage
+			// A hosted list is an edit. Apply it against the saved lock and
+			// current revision rather than modifying the running regex first.
 			let options = {};
 			options[`sites${set}`] = sites;
 			options[`blockRE${set}`] = regexps.block;
 			options[`allowRE${set}`] = regexps.allow;
 			options[`referRE${set}`] = regexps.refer;
 			options[`keywordRE${set}`] = regexps.keyword;
-			gStorage.set(options).catch(
-				function (error) { warn("Cannot set options: " + error); }
-			);
+			if (!gWebsite || gOptions[`sitesURL${set}`] !== sitesURLAtRequest.get(set) || sites === gOptions[`sites${set}`]) return;
+			gWebsite.classicSave(null,gWebsite.repo.revision(),{...gOptions,...options}).catch(error=>warn("Hosted list unchanged: "+error.message));
 		}
 	}
 }
@@ -499,6 +432,7 @@ function checkTab(id, isBeforeNav, isRepeat) {
 			|| url.startsWith(BLOCKED_PAGE_URL)
 			|| url.startsWith(DELAYED_PAGE_URL)
 			|| url.startsWith(PASSWORD_PAGE_URL)
+			|| url.startsWith(EXTENSION_URL+"website/gate.html")
 			|| (url.startsWith(LEECHBLOCK_URL) && gOptions["allowLBWebsite"])) {
 		return false; // not blocked
 	}
@@ -537,6 +471,7 @@ function checkTab(id, isBeforeNav, isRepeat) {
 	gTabs[id].timers = [];
 
 	for (let set = 1; set <= gNumSets; set++) {
+		if (gLegacySets && !gLegacySets.has(set)) continue;
 		// Do nothing if set is disabled
 		if (gOptions[`disable${set}`]) continue;
 
@@ -590,7 +525,7 @@ function checkTab(id, isBeforeNav, isRepeat) {
 		let allowRE = gRegExps[set].allow;
 		let referRE = gRegExps[set].refer;
 		let keywordRE = gRegExps[set].keyword;
-		if (!blockRE && !referRE) continue; // no block for this set
+		if (!blockRE && !referRE && !isInternalPage) continue;
 
 		if (keywordRE && !isInternalPage && isBeforeNav) continue; // too soon to check for keywords!
 
@@ -970,6 +905,7 @@ function updateTimeData(id, secsOpen, secsFocus) {
 	let timedate = new Date(now * 1000);
 
 	for (let set = 1; set <= gNumSets; set++) {
+		if (gLegacySets && !gLegacySets.has(set)) continue;
 		// Get regular expressions for matching sites to block/allow
 		let blockRE = gRegExps[set].block;
 		let allowRE = gRegExps[set].allow;
@@ -1116,13 +1052,15 @@ function updateTimer(id) {
 	// Send independently styled timers; badge eligibility remains separate.
 	let message = { type: "timer", timers: timers };
 	browser.tabs.sendMessage(id, message).catch(function (error) {});
+	if (gWebsite?.live.ownsTab(id)) return;
 
 	// Set tooltip
 	if (!gIsAndroid) {
 		if (secsLeft == Infinity) {
 			browser.action.setTitle({ title: null, tabId: id });
 		} else {
-			let title = "LeechBlock [" + formatTime(secsLeft) + "]"
+			const status=gWebsite?.repo.label();
+			let title = "LeechBlock [" + formatTime(secsLeft) + "]" + (status?"\n"+status:"");
 			browser.action.setTitle({ title: title, tabId: id });
 		}
 	}
@@ -1432,6 +1370,7 @@ function applyLockdown(set, endTime) {
 	// Apply lockdown only if it doesn't reduce any current lockdown
 	if (endTime > gOptions[`timedata${set}`][4]) {
 		gOptions[`timedata${set}`][4] = endTime;
+		projectLockdown(set);
 	}
 
 	saveTimeData();
@@ -1447,8 +1386,19 @@ function cancelLockdown(set) {
 	}
 
 	gOptions[`timedata${set}`][4] = 0;
+	projectLockdown(set);
 
 	saveTimeData();
+}
+
+function projectLockdown(set) {
+	if(!gWebsite || gLegacySets?.has(set)) return;
+	const rules=gWebsite.repo.config().rules, now=Date.now()/1000+gClockOffset*60;
+	const members=new Set(rules.filter(rule=>rule.legacySet===set).flatMap(rule=>rule.members));
+	for(const site of members) {
+		const expiry=Math.max(0,...rules.filter(r=>r.legacySet && r.members.includes(site)).map(r=>gOptions["timedata"+r.legacySet][4]));
+		gWebsite.live.apply({type:"set-lockdown",site,until:expiry>now?Date.now()+(expiry-now)*1000:null}).catch(error=>warn(error.message));
+	}
 }
 
 // Apply override
@@ -1464,6 +1414,11 @@ function applyOverride(endTime) {
 
 	// Set override end time
 	options["oret"] = gOptions["oret"] = endTime;
+	if(gWebsite) {
+		const now=Date.now()/1000+gClockOffset*60;
+		const sites=new Set(gWebsite.repo.config().rules.filter(r=>r.enabled && r.allowOverride).flatMap(r=>r.members));
+		for(const site of sites) gWebsite.live.apply(endTime>now?{type:"override",site,minutes:(endTime-now)/60}:{type:"cancel-override",site}).catch(error=>warn(error.message));
+	}
 
 	if (endTime) {
 		// Get current time in seconds
@@ -1600,154 +1555,25 @@ function allowBlockedPage(id, url, set, autoLoad) {
 	}
 }
 
-// Add site to block set
-//
-function addSiteToSet(url, set, includePath) {
-	//log("addSiteToSet: " + url + " " + set + " " + includePath);
 
-	if (!gGotOptions || set < 1 || set > gNumSets || !/^http/i.test(url)) {
-		return;
-	}
-
-	// Get parsed URL for this page
-	let parsedURL = getParsedURL(url);
-
-	// Get sites for this set
-	let sites = gOptions[`sites${set}`];
-
-	// Add site if not already included
-	let site = parsedURL.host.replace(/^www\./, "");
-	if (includePath) {
-		site += parsedURL.path; // include full path to page
-	}
-	let patterns = sites.split(/\s+/);
-	if (patterns.indexOf(site) < 0) {
-		// Get clean list of sites including new one
-		patterns.push(site);
-		sites = cleanSites(patterns.join(" "));
-
-		// Get regular expressions to match sites
-		let regexps = getRegExpSites(sites, gOptions["matchSubdomains"]);
-
-		// Update options
-		gOptions[`sites${set}`] = sites;
-		gOptions[`blockRE${set}`] = regexps.block;
-		gOptions[`allowRE${set}`] = regexps.allow;
-		gOptions[`referRE${set}`] = regexps.refer;
-		gOptions[`keywordRE${set}`] = regexps.keyword;
-
-		createRegExps();
-
-		// Save updated options to storage
-		let options = {};
-		options[`sites${set}`] = sites;
-		options[`blockRE${set}`] = regexps.block;
-		options[`allowRE${set}`] = regexps.allow;
-		options[`referRE${set}`] = regexps.refer;
-		options[`keywordRE${set}`] = regexps.keyword;
-		gStorage.set(options).catch(
-			function (error) { warn("Cannot set options: " + error); }
-		);
-	}
-}
-
-// Add list of sites to block set
-//
-function addSitesToSet(siteList, set) {
-	//log("addSitesToSet: " + set);
-
-	if (!gGotOptions || set < 1 || set > gNumSets) {
-		return;
-	}
-
-	// Get sites for this set
-	let sites = gOptions[`sites${set}`];
-
-	// Get keyword info
-	let keywordRE = gOptions[`keywordRE${set}`];
-	let allowKeywords = gOptions[`allowKeywords${set}`];
-
-	// Add sites to list
-	let patterns = sites.split(/\s+/);
-	for (let site of siteList.split(/\s+/)) {
-		let firstChar = site.charAt(0);
-		// Add item only if not exception and not already in list
-		if (firstChar != "+" && patterns.indexOf(site) < 0) {
-			// Add keywords only if keywords already there (and not as allow-condition)
-			if (firstChar != "~" || (keywordRE && !allowKeywords)) {
-				patterns.push(site);
-			}
-		}
-	}
-
-	// Get clean list of sites
-	sites = cleanSites(patterns.join(" "));
-
-	// Get regular expressions to match sites
-	let regexps = getRegExpSites(sites, gOptions["matchSubdomains"]);
-
-	// Update options
-	gOptions[`sites${set}`] = sites;
-	gOptions[`blockRE${set}`] = regexps.block;
-	gOptions[`allowRE${set}`] = regexps.allow;
-	gOptions[`referRE${set}`] = regexps.refer;
-	gOptions[`keywordRE${set}`] = regexps.keyword;
-
-	createRegExps();
-
-	// Save updated options to storage
-	let options = {};
-	options[`sites${set}`] = sites;
-	options[`blockRE${set}`] = regexps.block;
-	options[`allowRE${set}`] = regexps.allow;
-	options[`referRE${set}`] = regexps.refer;
-	options[`keywordRE${set}`] = regexps.keyword;
-	gStorage.set(options).catch(
-		function (error) { warn("Cannot set options: " + error); }
-	);
-}
-
-// Check for options in managed storage
-//
-function checkManagedStorage() {
-	//log("checkManagedStorage");
-
-	if (browser.storage.managed) {
-		browser.storage.managed.get().then(onGot, onError);
-
-		function onGot(data) {
-			browser.storage.local.set(data).then(
-				() => {
-					log("Copied options from managed to local storage.");
-				},
-				(error) => {
-					warn("Cannot copy options from managed to local storage: " + error);
-				}
-			);
-		}
-
-		function onError(error) {
-			warn("No options available from managed storage: " + error);
-		}
-	}
-}
 
 /*** EVENT HANDLERS BEGIN HERE ***/
 
 function handleMenuClick(info, tab) {
 	let id = info.menuItemId;
 	if (id == "options") {
-		openExtensionPage("options.html");
+		openExtensionPage("website/settings.html");
 	} else if (id == "lockdown") {
 		openExtensionPage("lockdown.html");
 	} else if (id == "override") {
 		openExtensionPage("override.html");
 	} else if (id == "stats") {
 		openExtensionPage("stats.html");
-	} else if (id.startsWith("addSite-")) {
-		addSiteToSet(info.pageUrl, id.substr(8), false);
-	} else if (id.startsWith("addPage-")) {
-		addSiteToSet(info.pageUrl, id.substr(8), true);
+	} else if (/^(?:addSite-|addPage-|website-host:|website-page:)/.test(id)) {
+		const url=new URL(info.pageUrl);if(!/^https?:$/.test(url.protocol))return;
+		const page=id.startsWith("addPage-") || id.startsWith("website-page:");
+		const target=id.includes(":") ? id.slice(id.indexOf(":")+1) : "classic:"+id.split("-")[1];
+		gWebsite?.addTargets(null,target,url.hostname+(page?url.pathname:"")).catch(error=>warn(error.message));
 	}
 }
 
@@ -1757,7 +1583,7 @@ function handleCommand(command) {
 	switch(command) {
 
 		case "lb-options":
-			openExtensionPage("options.html");
+			openExtensionPage("website/settings.html");
 			break;
 
 		case "lb-statistics":
@@ -1811,8 +1637,7 @@ async function saveTimerPosition(message, sender) {
 		[`timerOffsetY${set}`]: String(message.y)
 	};
 	try {
-		await gStorage.set(patch);
-		Object.assign(gOptions, patch);
+		await gWebsite.classicSave(null,gWebsite.repo.revision(),{...gOptions,...patch});
 		refreshTimers();
 		return { saved: true };
 	} catch (error) {
@@ -1827,23 +1652,6 @@ function refreshTimers() {
 	}
 }
 
-// Sync changes and drags on another page update presentation without touching
-// the live time counters. Full options changes still use the options message.
-function handleTimerStorageChanged(changes, area) {
-	if (!gGotOptions || area !== (gOptions["sync"] ? "sync" : "local")) return;
-	let changed = false;
-	for (let key in changes) {
-		if (/^timer(Visible|Label|Size|Anchor|OffsetX|OffsetY|Id)\d+$/.test(key)
-				&& changes[key].newValue !== undefined) {
-			gOptions[key] = changes[key].newValue;
-			changed = true;
-		}
-	}
-	if (changed) {
-		cleanOptions(gOptions);
-		refreshTimers();
-	}
-}
 
 function handleMessage(message, sender, sendResponse) {
 	if (!sender) {
@@ -1854,14 +1662,19 @@ function handleMessage(message, sender, sendResponse) {
 	//log("handleMessage: " + sender.tab.id + " " + message.type);
 
 	switch (message.type) {
+		case "website-settings":
+			return websiteService().then(api=>api.request(message,sender));
+		case "website-targets":
+			if(sender.url!==EXTENSION_URL+"add-sites.html")return;
+			return websiteService().then(api=>api.targets(sender.tab?.id));
 
 		case "timer-position":
 			return saveTimerPosition(message, sender);
 
 		case "add-sites":
 			// Add sites to block set
-			addSitesToSet(message.sites, message.set);
-			break;
+			if(sender.url!==EXTENSION_URL+"add-sites.html")return;
+			return websiteService().then(api=>api.addTargets(sender.tab?.id,message.set,message.sites,message.base));
 
 		case "blocked":
 			// Block info requested by blocking page
@@ -1889,17 +1702,21 @@ function handleMessage(message, sender, sendResponse) {
 
 		case "focus":
 			// Tab focus event received
+			initTab(sender.tab.id);
 			gTabs[sender.tab.id].focused = message.focus;
 			break;
 
 		case "loaded":
 			// Register that content script has been loaded
+			initTab(sender.tab.id);
 			gTabs[sender.tab.id].loaded = true;
 			gTabs[sender.tab.id].loadedTime = Date.now();
 			gTabs[sender.tab.id].url = getCleanURL(message.url);
 			break;
 
 		case "lockdown":
+			if(![EXTENSION_URL+"lockdown.html",EXTENSION_URL+"options.html"].includes(sender.url) || !gWebsite)return;
+			if (!message.endTime) gWebsite.repo.authorize(sender.tab?.id,[{entity:"legacy",id:String(message.set),surfaces:["sites"]}]);
 			if (!message.endTime) {
 				// Lockdown canceled
 				cancelLockdown(message.set);
@@ -1910,12 +1727,9 @@ function handleMessage(message, sender, sendResponse) {
 			break;
 
 		case "options":
-			// Options updated
-			return retrieveOptions(true).then(function (success) {
-				if (success) return reorderTimeData(message.ordering);
-			});
-
+			return Promise.reject(Error("Reopen settings to save with the current version."));
 		case "override":
+			if(sender.url!==EXTENSION_URL+"override.html" && !(sender.url?.startsWith(EXTENSION_URL) && /\/popup\.html$/.test(sender.url) && !message.endTime))return;
 			// Override requested
 			applyOverride(message.endTime);
 			break;
@@ -1930,6 +1744,7 @@ function handleMessage(message, sender, sendResponse) {
 
 		case "referrer":
 			// URL of referring page received
+			initTab(sender.tab.id);
 			gTabs[sender.tab.id].referrer = message.referrer;
 			break;
 
@@ -2069,7 +1884,7 @@ function onInterval() {
 	//log("onInterval");
 
 	if (!gGotOptions) {
-		retrieveOptions();
+		websiteService().catch(()=>{});
 	} else {
 		processTabs(gOptions["processActiveTabs"]);
 		updateIcon();
@@ -2087,7 +1902,6 @@ function onAlarm(alarmInfo) {
 
 /*** STARTUP CODE BEGINS HERE ***/
 
-checkManagedStorage();
 
 browser.runtime.getPlatformInfo().then(
 	function (info) { gIsAndroid = (info.os == "android"); }
@@ -2130,4 +1944,3 @@ for (let alarm = 1; alarm <= 6; alarm++) {
 }
 browser.alarms.onAlarm.addListener(onAlarm);
 
-browser.storage.onChanged.addListener(handleTimerStorageChanged);

@@ -1,0 +1,551 @@
+import {sampleConfig} from './sample.mjs';
+import {renderEditor,siteErrors,validateRules} from './editor.mjs';
+import {renderPreview} from './preview.mjs';
+import {savedBlockingRuleIds} from './editor-locks.mjs';
+import {matchingEditor} from './matching-editor.mjs';
+import {passwordProofs,randomAccessCode} from './demo-credentials.mjs';
+import {renderReview} from './review.mjs';
+import {renderProtection,list} from './protection.mjs';
+import {scheduleLabel} from './schedule-labels.mjs';
+import {element as el,button} from './controls.mjs';
+import {DAYS,SURFACES,initialClock,clockTime,dayNumber,timeValue,windowState,shared,changes,changeLockReason,settingsKey,protectionErrors,current,openStore,nextVersion,withCurrentAccess} from './workspace.mjs';
+
+const $ = id => document.getElementById(id);
+const draftKey = 'leechblock-preview:draft:v1';
+const live = document.documentElement.dataset.settings === 'extension';
+const sessionKey = live ? 'leechblock-settings:draft:v1' : draftKey;
+const request = (op, fields = {}) => browser.runtime.sendMessage({type:'website-settings',op,...fields});
+let liveChallenge, liveReadReason, liveLabel, liveNotices = [], liveSnapshot, liveLockedSurfaces = new Set(), liveLockedSites = new Set(), connectionError = '', refreshing = false, liveEpoch = 0, preparingSave = false, liveBusy = false;
+let updateViewClock, heldDraft, credentialWrites=0;
+let store, workspace, draft, base, clock = live ? 0 : initialClock, route = live ? {type:'site',id:null,view:'Rules'} : {type:'site',id:'youtube',view:'Rules'}, saving = false, navKey;
+let bus, unlockedWith = null, lockedRuleIds = new Set();
+const saved = () => current(workspace);
+const origin = () => base === workspace.revision ? saved() : withCurrentAccess(workspace.versions.find(v => v.revision === base).config,saved());
+const challengeLocked = () => live ? !workspace : settingsKey(saved().protection) !== null && unlockedWith !== settingsKey(saved().protection);
+const access = () => ({unlockedWith:live && workspace ? settingsKey(saved().protection) : unlockedWith,lockedRuleIds});
+const lockReason = diff => live && diff.some(d=>d.surfaces.some(s=>liveLockedSurfaces.has(s)) || d.entity==='sites' && liveLockedSites.has(d.id)) ? 'These settings are protected now.' : changeLockReason(saved(),clock,diff,access());
+const locked = surface => challengeLocked() || liveLockedSurfaces.has(surface) || !windowState(saved().protection,clock).open && saved().protection.surfaces.includes(surface);
+const siteLocked = id => liveLockedSites.has(id) || saved().rules.some(r=>lockedRuleIds.has(r.id) && r.members.includes(id));
+function refreshRuleLocks() {
+	if (!live) lockedRuleIds = savedBlockingRuleIds(saved(),clock);
+}
+function message(text, error = false) { $('notice').textContent=text; $('notice').dataset.error=String(error); }
+function visibleError(e) { message(e.message || String(e),true); }
+function remember() {
+	if (!workspace) return;
+	try {
+		if (changes(origin(),draft).length) sessionStorage.setItem(sessionKey,JSON.stringify({format:2,base,draft})); else sessionStorage.removeItem(sessionKey);
+	} catch { message('This tab cannot keep a draft across reload. Keep the tab open until you save.',true); }
+}
+function updateStatus() {
+	if(challengeLocked()) { $('draft-bar').hidden=true; return; }
+	const diff = changes(origin(),draft), modified = diff.length > 0, conflict = base !== workspace.revision;
+	const blocked = modified && lockReason(changes(saved(),draft));
+	$('draft-status').textContent = modified ? `Unsaved draft · ${diff.length} ${diff.length === 1 ? 'change' : 'changes'}` : '';
+	$('draft-caption').textContent = conflict ? 'Another version was saved. Review the differences in History.' : connectionError ? 'Settings status unavailable. Saving requires a connection to the extension.' : blocked ? `${blocked} Draft retained; nothing auto-applies.` : '';
+	$('draft-bar').hidden = !modified;
+	$('discard').disabled = !modified || saving || liveBusy; $('save').disabled = !modified || !!blocked || !!connectionError || saving || preparingSave || liveBusy || credentialWrites>0;
+}
+function pendingCredential(delta) {credentialWrites+=delta; updateStatus();}
+function changed() {
+	message(''); remember(); updateStatus(); renderNav();
+	if (route.type === 'group') { const group=draft.rules.find(r=>r.id===route.id); if(group) $('view-title').textContent=group.name; }
+}
+function navigate(type,id,view='Rules') { route={type,id,view}; $('browse').setAttribute('aria-expanded','false'); message(''); render(); $('view-title').focus({preventScroll:true}); if (matchMedia('(max-width:50rem)').matches) $('view-title').scrollIntoView({block:'start'}); }
+function navitem(type,id,name) {
+	const b = button('',() => navigate(type,id),'navitem');
+	if (type === route.type && id === route.id) b.setAttribute('aria-current','page'); b.append(el('span',name,'name')); return b;
+}
+function renderNav() {
+	const groups = draft.rules.filter(shared);
+	const key = JSON.stringify([route.type,route.id,draft.sites.map(s => [s.id,s.name]),groups.map(g => [g.id,g.name]),locked('sites'),locked('groups')]);
+	if (navKey === key) return; navKey=key;
+	const make = (name,items,action) => { const section=el('section',undefined,'navgroup'), itemsEl=el('div',undefined,'navitems'); itemsEl.append(...items); if (action) itemsEl.append(action); section.append(el('h2',name),itemsEl); return section; };
+	const addWebsite = button('+ Add website',addSite,'addlink'), addPool = button('+ Add pool',addGroup,'addlink'); addWebsite.disabled=locked('sites'); addPool.disabled=locked('groups');
+	$('sidebar').replaceChildren(
+		make('Websites',draft.sites.map(s => navitem('site',s.id,s.name)),addWebsite),
+		make('Shared rules',groups.map(r => navitem('group',r.id,r.name)),addPool),
+		make('Workspace',[navitem('protection','protection','Protection'),live ? navitem('general','general','General settings') : navitem('review','review','Review guide')])
+	);
+}
+function clockRefresh() {
+	const state=workspace ? windowState(saved().protection,clock) : null;
+	const time=`${DAYS[dayNumber(clock)]} · ${clockTime(clock,clock%60 !== 0)}`;
+	const label=live && connectionError ? 'Settings status unavailable' : live && liveLabel ? liveLabel : state?.label || 'Settings locked';
+	if ($('clock-now').textContent!==time) $('clock-now').textContent=time;
+	if ($('window-status').textContent!==label) $('window-status').textContent=label;
+	$('window-status').closest('section').dataset.locked=String(!!connectionError || challengeLocked() || !state?.open || liveLockedSurfaces.size>0);
+	if (!live) {
+		$('clock-day').value=dayNumber(clock); $('clock-time').value=clockTime(clock,true);
+		$('next-boundary').textContent=state.open ? 'Move to closing' : 'Move to next opening'; $('next-boundary').disabled=state.next === null;
+	}
+	const classicAccess=workspace?.config.legacy?.options?.oa;
+	const key=workspace && (settingsKey(saved().protection) || live && classicAccess && classicAccess!=='0');
+	$('settings-access').hidden=!!liveReadReason || !(liveChallenge || key);
+	$('settings-access').textContent=challengeLocked() ? 'Unlock settings' : 'Lock settings';
+	$('settings-access').disabled=!!connectionError || saving || liveBusy;
+	return state;
+}
+function setClock(next) { clock=next; unlockedWith=null; render(); message(`${$('clock-now').textContent}. ${$('window-status').textContent}. No draft has been applied.`); }
+function render() {
+	updateViewClock=null;
+	const gated=challengeLocked();
+	$('sidebar').closest('aside').hidden=gated;
+	if(gated) {
+		clockRefresh(); navKey=null;
+		$('view-title').textContent='Settings locked';
+		$('domains').hidden=true; $('sections').replaceChildren(); $('draft-bar').hidden=true;
+		$('sidebar').replaceChildren();
+		$('content').replaceChildren(el('p',liveReadReason ? `${liveReadReason} This view will become available when access is permitted. Your unsaved draft is kept in this tab.` : 'Unlock settings above to view or edit this workspace. Any unsaved draft is kept in this tab.','setting-help'));
+		return;
+	}
+	refreshRuleLocks();
+	const savedWindow=clockRefresh();
+	let site = draft.sites.find(s => s.id === route.id), group = draft.rules.find(r => r.id === route.id && shared(r));
+	if ((route.type==='site' && !site) || (route.type==='group' && !group)) { site=draft.sites[0]; route=site ? {type:'site',id:site.id,view:'Rules'} : {type:'protection',id:'protection',view:'Rules'}; }
+	renderNav(); updateStatus();
+	const {type,id,view}=route;
+	$('view-title').textContent=type==='site' ? site.name : type==='group' ? group.name : type==='review' ? 'Review guide' : type==='general' ? 'General settings' : 'Protection';
+	$('domains').hidden=type!=='site';
+	if(type==='site') $('domains').textContent=`${locked('sites') || siteLocked(id) ? 'View' : 'Edit'} domains (${site.patterns.length})`;
+	const sections=type==='site' ? ['Rules','Preview','History'] : type==='review' ? [] : ['Rules','History'];
+	$('sections').replaceChildren(...sections.map(v => {const b=button(v==='Rules' && type==='protection' ? 'Editing windows' : v==='Rules' && type==='general' ? 'Settings files & advanced' : v,() => navigate(type,id,v)); if(v===view) b.setAttribute('aria-current','page'); return b;}));
+	const root=$('content'); root.replaceChildren();
+	const activeDraft=draft, isCurrent=()=>draft===activeDraft && route.type===type && route.id===id && route.view===view && !saving;
+	if(type==='review') renderReview(root,navigate);
+	else if(type==='general' && view!=='History') renderGeneral(root);
+	else if (view==='History') renderHistory(root);
+	else if (view==='Preview') {
+		const problems=validateRules(draft); if (problems.length) {root.append(el('h2','Fix the draft before previewing'),list(problems)); return;}
+		renderPreview(root,{draft,saved:saved(),siteId:id,snapshot:live ? liveSnapshot : undefined,live,refreshSnapshot:live ? reloadPreviewSnapshot : undefined});
+	} else if (type==='protection') updateViewClock=renderProtection(root,{draft,clock,savedWindow,savedProtection:saved().protection,locked:locked('protection'),changed,live,isCurrent,pendingCredential});
+	else {
+		updateViewClock=renderEditor(root,{draft,siteId:type==='site'?id:null,groupId:type==='group'?id:null,locked:locked(type==='site'?'sites':'groups'),lockedSite:type==='site' && siteLocked(id),lockedRuleIds,changed,isCurrent,pendingCredential,minuteOfDay:Math.floor(clock%86400/60),dayOfWeek:dayNumber(clock),openGroup:gid => navigate('group',gid),live,snapshot:liveSnapshot,savedConfig:live?saved():undefined,refreshSnapshot:live ? reloadPreviewSnapshot : undefined});
+	}
+	if(live && liveNotices.length && type!=='general') {
+		const notice=el('p',undefined,'setting-help'), more=button('Review compatibility notices',()=>navigate('general','general'));
+		notice.append('Some settings retain classic behavior. ',more); root.prepend(notice);
+	}
+}
+function recoverDraft() {
+	try {
+		const local=heldDraft || JSON.parse(sessionStorage.getItem(sessionKey)); heldDraft=null;
+		if(local && workspace.versions.some(v=>v.revision===local.base)) {
+			draft=local.format===2 ? local.draft : withCurrentAccess(local.draft,saved()); base=local.base; remember();
+			message(local.format===2 ? 'Recovered your unsaved draft. Review it before saving.' : 'Recovered your draft with current credentials. Re-enter any intended password change before saving.');
+		}
+	} catch {message('The tab draft could not be recovered; your saved version is intact.',true);}
+}
+function applyLiveLoad(reply) {
+	clock=reply.clock;
+	liveChallenge=reply.challenge;
+	liveReadReason=reply.readReason;
+	liveLabel=reply.label;
+	lockedRuleIds=new Set(reply.lockedRuleIds);
+	liveLockedSurfaces=new Set(reply.lockedSurfaces);
+	liveLockedSites=new Set(reply.lockedSiteIds);
+	liveNotices=reply.notices ?? [];
+	connectionError='';
+	if(!reply.workspace) {
+		remember();
+		if(workspace && changes(origin(),draft).length) heldDraft={format:2,base,draft};
+		workspace=draft=base=liveSnapshot=null;
+		return;
+	}
+	const previous=workspace, wasDirty=previous && changes(origin(),draft).length>0;
+	workspace=reply.workspace;
+	liveSnapshot={capturedAt:reply.checkpoint?.time ?? reply.capturedAt,seeds:reply.seeds,checkpoint:reply.checkpoint,sites:reply.liveSites};
+	if(!previous || !wasDirty) {
+		base=workspace.revision;
+		draft=structuredClone(saved());
+		if(!previous) recoverDraft();
+	}
+}
+function cancelReview() {
+	if($('confirm').open) $('confirm').close('cancel');
+}
+async function executeLive(op,fields) {
+	if(liveBusy || saving) return false;
+	liveBusy=true; liveEpoch++;
+	clockRefresh(); updateStatus();
+	try {
+		applyLiveLoad(await request(op,fields));
+		render();
+		return true;
+	} finally {liveBusy=false; liveEpoch++; clockRefresh(); updateStatus();}
+}
+async function refreshLive() {
+	if(refreshing || saving || liveBusy) return;
+	refreshing=true;
+	const epoch=liveEpoch;
+	try {
+		const status=await request('status');
+		if(epoch!==liveEpoch || saving || liveBusy) return;
+		const gating=!!(status.challenge || status.readReason);
+		const windowWasOpen=workspace && windowState(saved().protection,clock).open;
+		const wasLocked=lockedRuleIds;
+		const oldClock=clock, hadError=!!connectionError;
+		if(gating!==challengeLocked() || (!gating && workspace?.revision!==status.revision)) {
+			const hadDraft=workspace && changes(origin(),draft).length>0;
+			const reply=await request('load');
+			if(epoch!==liveEpoch || saving || liveBusy) return;
+			cancelReview();
+			applyLiveLoad(reply); render();
+			message(challengeLocked() ? 'Settings access is locked. Your unsaved draft is retained.' : hadDraft ? 'Saved settings changed. Your draft was kept; review History before saving.' : 'Loaded the latest settings.',!!hadDraft);
+			return;
+		}
+		const priorReadReason=liveReadReason, priorSurfaces=liveLockedSurfaces, priorSites=liveLockedSites;
+		clock=status.clock; liveChallenge=status.challenge; liveReadReason=status.readReason;
+		liveLockedSurfaces=new Set(status.lockedSurfaces);
+		liveLockedSites=new Set(status.lockedSiteIds);
+		liveLabel=status.label; lockedRuleIds=new Set(status.lockedRuleIds);
+		connectionError='';
+		const windowChanged=workspace && windowWasOpen!==windowState(saved().protection,clock).open;
+		const rulesChanged=wasLocked.size!==lockedRuleIds.size || [...wasLocked].some(id=>!lockedRuleIds.has(id));
+		const surfacesChanged=priorSurfaces.size!==liveLockedSurfaces.size || [...priorSurfaces].some(surface=>!liveLockedSurfaces.has(surface));
+		const sitesChanged=priorSites.size!==liveLockedSites.size || [...priorSites].some(site=>!liveLockedSites.has(site));
+		if(windowChanged || rulesChanged || surfacesChanged || sitesChanged || priorReadReason!==liveReadReason) {
+			cancelReview(); render();
+			message('Editing permissions changed. Your draft is retained; nothing auto-applies.');
+		} else {
+			clockRefresh();
+			if(hadError) {updateStatus(); message('Settings connection restored.');}
+			if(Math.floor(oldClock/60)!==Math.floor(clock/60)) updateViewClock?.(clock);
+		}
+	} catch(e) {
+		if(epoch===liveEpoch && !saving) {
+			const first=!connectionError;
+			connectionError=e.message || String(e); clockRefresh(); updateStatus();
+			if(first) message(`Could not refresh settings status. ${connectionError}`,true);
+		}
+	} finally {refreshing=false;}
+}
+async function reloadPreviewSnapshot() {
+	try {if(await executeLive('load')) message('Usage snapshot updated. Nothing was applied.');}
+	catch(e) {visibleError(e);}
+}
+function renderGeneral(root) {
+	const readOnly=locked('general'), legacy=draft.legacy;
+	if(readOnly) root.append(el('p','General settings are protected now. You can inspect saved settings but cannot apply changes.','ed-locked'));
+	const notices=el('section',undefined,'card');
+	if(liveNotices.length) {
+		notices.append(el('h2','Compatibility notices'),list(liveNotices));
+		root.append(notices);
+	}
+	const files=el('section',undefined,'card stack settings-transfer');
+	files.append(el('h2','Import and export'),el('p','Imported settings replace the draft, not the saved settings. Review the differences before you save. Exports contain the saved configuration, not usage or browsing history.'));
+	const input=el('input'); input.type='file'; input.accept='.json,.txt,application/json,text/plain'; input.disabled=readOnly;
+	const fileLabel=el('label','Choose a settings file'); fileLabel.append(input);
+	const text=el('textarea'); text.rows=4; text.placeholder='Paste website settings JSON or a classic LeechBlock export'; text.disabled=readOnly;
+	const textLabel=el('label','Or paste settings'); textLabel.append(text);
+	let busy=false;
+	async function reviewImport(op, fields, title) {
+		if(busy || readOnly || locked('general') || !workspace || saving || preparingSave) return;
+		busy=true;
+		const revision=workspace.revision, original=structuredClone(draft);
+		try {
+			const {config,notices}=await request(op,fields);
+			if(!workspace || workspace.revision!==revision || changes(original,draft).length) throw Error('Settings or draft changed during import. Review the import again.');
+			const diff=changes(saved(),config), box=el('div');
+			box.append(el('p','Review how this file differs from the saved settings. Applying it replaces your current draft; nothing is saved yet.'));
+			if(notices.length) box.append(list(notices));
+			box.append(diff.length ? list(diff.map(d=>d.text)) : el('p','No changes from the saved settings.'));
+			if(!await dialog(title,box,'Use as draft')) return;
+			if(!workspace || workspace.revision!==revision || changes(original,draft).length || locked('general')) throw Error('Settings or editing permissions changed. Review the import again.');
+			const reason=lockReason(diff); if(reason) throw Error(reason);
+			draft=structuredClone(config); base=revision; remember(); render(); message('Settings staged as a draft. Review and save explicitly.');
+		} catch(e) {visibleError(e);}
+		finally {busy=false;}
+	}
+	const inspect=button('Review import',async()=>{
+		try {
+			const content=input.files[0] ? await input.files[0].text() : text.value;
+			if(!content.trim()) throw Error('Choose a settings file or paste settings first.');
+			await reviewImport('inspect-import',{text:content},'Review imported settings');
+		} catch(e) {visibleError(e);}
+	});
+	inspect.disabled=readOnly;
+	const passwords=el('input'); passwords.type='checkbox';
+	const passwordLabel=el('label',undefined,'ed-check'); passwordLabel.append(passwords,'Include passwords in export');
+	const exportButton=button('Download saved settings',async()=>{
+		try {
+			const value=await request('export',{includePasswords:passwords.checked});
+			const url=URL.createObjectURL(new Blob([value],{type:'application/json'}));
+			const link=el('a'); link.href=url; link.download='leechblock-settings.json'; link.click();
+			setTimeout(()=>URL.revokeObjectURL(url),1000);
+			passwords.checked=false; message('Saved configuration exported.');
+		} catch(e) {visibleError(e);}
+	});
+	files.append(fileLabel,textLabel,inspect,passwordLabel,exportButton); root.append(files);
+	const sync=el('section',undefined,'card stack');
+	sync.append(el('h2','Browser sync'),el('p','Review a synced configuration as a draft. Upload only the current saved settings; unsaved edits are not included.'));
+	const syncRead=button('Review synced settings',()=>reviewImport('sync-read',{},'Review synced settings'));
+	const syncWrite=button('Upload saved settings',async()=>{
+		const revision=workspace?.revision;
+		try {
+			if(!await dialog('Upload saved settings to browser sync?',el('p','This replaces the synced configuration with this saved version. Unsaved edits are not included.'),'Upload saved settings')) return;
+			if(!workspace || workspace.revision!==revision || locked('general')) throw Error('Settings or editing permissions changed. Review sync again.');
+			await request('sync-write',{base:revision}); message('Saved settings uploaded to browser sync.');
+		} catch(e) {visibleError(e);}
+	});
+	syncRead.disabled=syncWrite.disabled=readOnly;
+	sync.append(syncRead,syncWrite); root.append(sync);
+	const advanced=el('section',undefined,'card stack'), classic=el('a','Open classic advanced settings');
+	classic.href='/options.html';
+	advanced.append(el('h2','Classic advanced settings'),el('p','Manage legacy-only settings, the toolbar countdown threshold and other global settings in the original editor. Saved settings are protected by the same authorization checks. Changes there are separate from this draft.'),classic);
+	if(legacy?.sets?.length) {
+		const items=legacy.sets.map(set=>{
+			const options=legacy.options, name=options[`setName${set}`] || `Block set ${set}`;
+			return `${name} · ${options[`disable${set}`] ? 'Off' : 'On'} · ${legacy.reasons?.[set] || 'Original block-set behavior retained'}`;
+		});
+		advanced.append(el('h3','Restrictions retained in the classic engine'),list(items));
+	}
+	root.append(advanced);
+}
+function dialog(title,content,accept) {
+	const d=$('confirm'); if(d.open) return Promise.resolve(false);
+	$('dialog-title').textContent=title; $('dialog-body').replaceChildren(content);
+	$('dialog-accept').textContent=accept || ''; $('dialog-accept').hidden=!accept; $('dialog-accept').disabled=false;
+	d.querySelector('[value=cancel]').textContent=accept ? 'Cancel' : 'Close';
+	d.returnValue='cancel'; return new Promise(resolve => {
+		d.addEventListener('close',() => {const accepted=d.returnValue==='ok'; $('dialog-body').replaceChildren(); resolve(accepted);},{once:true});
+		d.showModal();
+	});
+}
+function confirmProtection(before, after, otherChanges) {
+	const toggled=before.enabled!==after.enabled, state=windowState(after,clock);
+	const added=after.surfaces.filter(s=>!before.surfaces.includes(s)), removed=before.surfaces.filter(s=>!after.surfaces.includes(s));
+	const locksNow=!state.open && (windowState(before,clock).open || added.length>0);
+	const key=settingsKey(after), challengeChanged=key!==settingsKey(before);
+	const box=el('div',undefined,'protection-confirm'), facts=el('dl');
+	const fact=(label,value)=>facts.append(el('dt',label),el('dd',value));
+	// Compare individual windows as a multiset: reordering is not an edit.
+	const windows=new Map();
+	for (const [schedule,sign] of [[before.windows,-1],[after.windows,1]]) for (const w of schedule) {
+		const label=scheduleLabel([w]);
+		windows.set(label,(windows.get(label) || 0)+sign);
+	}
+	for (const [label,count] of windows) if(count) {
+		fact(count>0?'Window added':'Window removed',Math.abs(count)===1?label:`${label} (×${Math.abs(count)})`);
+	}
+	const windowsChanged=facts.childElementCount>0;
+	if(added.length) fact('Added to protection',added.map(s=>SURFACES[s]).join(', '));
+	if(removed.length) fact('Removed from protection',removed.map(s=>SURFACES[s]).join(', '));
+	if(challengeChanged) fact('Settings access',!key?'Challenge removed':after.accessMode==='code'?'Random access code required':'New settings password required');
+
+	let title='Save protection changes?', action='Save changes';
+	if(toggled) {
+		title=`Turn ${after.enabled?'on':'off'} scheduled editing protection?`;
+		action=`Save and turn ${after.enabled?'on':'off'}`;
+	} else if(windowsChanged && !added.length && !removed.length && !challengeChanged) {
+		title='Save editing windows?'; action='Save windows';
+	}
+	if(locksNow) {
+		box.append(el('p',`Saving will lock the selected settings now. ${state.label}.`));
+		action='Save and lock now';
+	} else if(toggled && after.enabled) {
+		box.append(el('p',`Selected settings will lock outside your editing windows. ${state.label}.`));
+	} else if(!after.enabled && (toggled || windowsChanged)) {
+		box.append(el('p',after.windows.length
+			?'Your editing windows stay saved, but won’t restrict when you can change settings. This schedule doesn’t change website blocking.'
+			:'Editing windows will no longer restrict when you can change settings. This schedule doesn’t change website blocking.'));
+	}
+	if(challengeChanged && key) box.append(el('p','This tab will lock when you save. Complete the new challenge to edit again.'));
+	if(after.enabled || after.surfaces.some(s=>s.startsWith('about:'))) {
+		box.append(el('p',after.enabled?'Outside the editing windows, the following settings and Firefox pages will be locked:':'The current protection selection is disabled. These settings and Firefox pages would be locked if protection were enabled:'),
+			list(after.surfaces.map(s=>SURFACES[s])));
+		if(live && after.surfaces.some(s=>s.startsWith('about:'))) box.append(el('p','Firefox controls access to its own management pages. Protection cannot make the extension uninstall-proof.','setting-help'));
+	}
+	if(facts.children.length) box.append(facts);
+	else if(!toggled) box.append(el('p','Only the order or formatting changed. Your protection works the same way.'));
+	if(otherChanges) box.append(el('small',`This also saves ${otherChanges} other ${otherChanges===1?'change':'changes'} in your draft.`));
+	return dialog(title,box,action);
+}
+async function toggleAccess() {
+	if (live) {
+		if (!challengeLocked()) {
+			if(await executeLive('lock')) message('Settings locked in this tab.');
+			return;
+		}
+		const challenge=liveChallenge, box=el('div');
+		if (!challenge) throw Error('The settings challenge is unavailable. Reload settings.');
+		if (challenge.mode==='code') box.append(el('p',`Type this code to access settings: ${challenge.code}`));
+		const input=field(box,challenge.mode==='code' ? 'Access code' : 'Settings password','');
+		input.type=challenge.mode==='password' ? 'password' : 'text'; input.autocomplete='off'; input.spellcheck=false;
+		const accepted=await dialog('Unlock settings',box,'Unlock'), value=input.value;
+		input.value='';
+		if (accepted) {
+			if(!await executeLive('unlock',{value})) return;
+			if (challengeLocked()) throw Error('Settings remain locked. The challenge did not match.');
+			message('Settings challenge passed for this tab. Editing windows and active rule locks still apply.');
+		}
+		return;
+	}
+	if (!challengeLocked()) { unlockedWith=null; render(); message('Settings locked in this tab.'); return; }
+	const p=saved().protection, key=settingsKey(p), box=el('div');
+	const code=p.accessMode==='code' ? randomAccessCode() : null;
+	if (code) box.append(el('p',`Type this code to edit settings: ${code}`));
+	const input=field(box,code ? 'Access code' : 'Sample settings password','');
+	input.type=code ? 'text' : 'password'; input.autocomplete='off'; input.spellcheck=false;
+	const accepted=await dialog('Unlock settings',box,'Unlock');
+	const value=input.value; input.value='';
+	if (!accepted) return;
+	const valid=code ? value===code : (await passwordProofs(value,[p.accessPassword])).length>0;
+	if (!valid || key!==settingsKey(saved().protection)) { message('Settings remain locked. The challenge did not match.',true); return; }
+	unlockedWith=key; render(); message('Settings challenge passed for this tab. Editing windows and active rule locks still apply.');
+}
+function field(box,name,placeholder) {
+	const label=el('label',name), input=el('input'); input.required=true; input.placeholder=placeholder; label.append(input); box.append(label); return input;
+}
+async function editDomains() {
+	const site=draft.sites.find(s=>s.id===route.id), readOnly=locked('sites') || siteLocked(site.id), box=el('div',undefined,'domain-fields');
+	const name=field(box,'Website name',''); name.value=site.name; name.readOnly=readOnly;
+	const multiline=(label,lines)=>{
+		const wrapper=el('label',label), input=el('textarea'); input.rows=3; input.value=lines.join('\n'); input.readOnly=readOnly;
+		input.setAttribute('aria-describedby','domain-format'); input.dataset.domainField=''; wrapper.append(input); box.append(wrapper); return input;
+	};
+	const patterns=multiline('Matching domains',site.patterns), exceptions=multiline('Exceptions',site.exceptions);
+	const hint=el('small','One pattern per line. Use * for all websites. An exception such as example.org/work/* keeps those pages available.'); hint.id='domain-format';
+	const error=el('p',undefined,'field-error'); error.setAttribute('aria-live','polite');
+	const lines=input=>input.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+	box.append(hint);
+	if(draft.legacy?.members && Object.values(draft.legacy.members).some(members=>members.includes(site.id))) {
+		box.append(el('p','Classic restrictions listed for this website keep their original match settings. Edit those restrictions in Classic advanced settings. These domains affect website-first rules only.','setting-help'));
+	}
+	const extra=matchingEditor(box,site,{readOnly,onChange:()=>{if(box.isConnected && $('confirm').open) validate();}});
+	box.append(error);
+	const values=()=>({name:name.value.trim(),patterns:lines(patterns),exceptions:lines(exceptions),...extra.read()});
+	const close=dialog(`Domains for ${site.name}`,box,readOnly ? null : 'Apply to draft');
+	function validate() {
+		const problems=siteErrors({...site,...values()});
+		error.textContent=problems.join(' '); $('dialog-accept').disabled=problems.length>0;
+	}
+	if(!readOnly) { box.addEventListener('input',validate); validate(); }
+	if(!await close || readOnly) return;
+	if(locked('sites') || siteLocked(site.id) || !draft.sites.includes(site)) { message('Settings changed while domains were open. Reopen domains to review the current version.',true); return; }
+	const patch=values();
+	for(const key of Object.keys(patch)) if(patch[key]===undefined) delete site[key]; else site[key]=patch[key];
+	changed(); render();
+}
+async function addSite() {
+	const box=el('div'), name=field(box,'Website name','Example'), pattern=field(box,'Domain or URL pattern','example.org');
+	if (!await dialog('Add a website',box,'Add website') || locked('sites')) return;
+	const site={id:crypto.randomUUID(),name:name.value.trim(),patterns:[pattern.value.trim()],exceptions:[],basis:'focused'};
+	draft.sites.push(site); changed(); navigate('site',site.id);
+}
+async function addGroup() {
+	const box=el('div'), name=field(box,'Pool name','Shared allowance'); box.append(el('p','Choose the websites that will spend from this balance.'));
+	const selected=[];
+	for(const site of draft.sites) {const label=el('label'), input=el('input'); input.type='checkbox'; input.value=site.id; selected.push(input); label.append(input,' '+site.name);box.append(label);}
+	if(!await dialog('Add a shared allowance',box,'Create pool') || locked('groups')) return;
+	const members=selected.filter(input => input.checked).map(input => input.value);
+	if(!members.length) {message('No pool created. Select at least one member.',true); return;}
+	const rule={id:crypto.randomUUID(),name:name.value.trim(),shared:true,members,kind:'budget',enabled:true,schedule:[{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],amount:240,period:1440,method:'fixed',offset:0,rollover:false,earn:1,away:3,awayBasis:'left',grants:[]};
+	draft.rules.push(rule); changed(); navigate('group',rule.id);
+}
+function renderHistory(root) {
+	const info=el('details',undefined,'context-note'); info.append(el('summary','What does History keep?'),el('p','Restore keeps the current settings challenge and existing website passwords. Versions do not store passwords, usage, visited URLs or clock changes. Nothing changes until you save.')); root.append(info);
+	if (base !== workspace.revision) {
+		const rebased=withCurrentAccess(draft,saved()), card=el('section',undefined,'card'), diff=changes(saved(),rebased);
+		card.append(el('h3',`Review draft against version ${workspace.revision}`),el('p','The current settings challenge and passwords will be kept. Re-enter any intended password change after review.'),list(diff.map(d => d.text)),button('Use this draft against the latest version',() => {draft=structuredClone(rebased); base=workspace.revision; remember(); render(); message('Comparison acknowledged. Review and save the draft explicitly.');}));root.append(card);
+	}
+	for (let i=workspace.versions.length-1;i>=0;i--) {
+		const v=workspace.versions[i], revision=workspace.revision, target=withCurrentAccess(v.config,saved());
+		const card=el('article',undefined,'card'), head=el('div',undefined,'version-head'), diff=changes(draft,target);
+		head.append(el('h3',`Version ${v.revision}${v.revision===workspace.revision ? ' · Current' : ''}`),el('span',v.date ? new Date(v.date).toLocaleString() : live ? 'Initial configuration' : 'Sample baseline','muted'));
+		card.append(head,list(v.summary));
+		const info=el('details'), summary=el('summary','Compare with this draft'); info.append(summary, diff.length ? list(diff.map(d => d.text)) : el('p','Matches the draft.')); card.append(info);
+		const restore=button('Restore as draft',async () => {
+			if(!await dialog(`Restore version ${v.revision} as a draft?`,list(diff.map(d => d.text)),'Restore draft')) return;
+			if(!workspace || workspace.revision!==revision) {message('A newer version was saved or settings are locked. Review the restore again.',true);return;}
+			const reason=lockReason(diff); if(reason) {message(`Restore is locked. ${reason}`,true); return;}
+			draft=structuredClone(target); base=revision; remember(); render(); message('Version staged as a draft. Nothing changes until you save.');
+		}); restore.disabled=!diff.length || !!lockReason(diff); card.append(restore); root.append(card);
+	}
+}
+async function refresh() {
+	if(live) return refreshLive();
+	if (!store || !workspace) return;
+	const latest=await store.load(); if(latest.revision<=workspace.revision) return;
+	const clean=!changes(origin(),draft).length; workspace=latest;
+	if(clean) {base=latest.revision;draft=structuredClone(current(latest));}
+	if(unlockedWith!==settingsKey(saved().protection)) unlockedWith=null;
+	render(); message(clean?'Loaded the latest saved version.':'Another editor saved a newer version. Your draft was kept; review the differences in History.',!clean);
+}
+async function save() {
+	if (saving || preparingSave || liveBusy || credentialWrites>0 || !workspace || $('confirm').open) return;
+	if(challengeLocked()) { message('Unlock settings before saving.',true); return; }
+	if(connectionError) {message('Settings status is unavailable. Wait for the extension connection to recover before saving.',true);return;}
+	const diff=changes(origin(),draft); if (!diff.length) return;
+	if (base!==workspace.revision) {route.view='History'; render(); message('Review the newer version before saving.',true); return;}
+	const proposed=structuredClone(draft), expected=base;
+	preparingSave=true; updateStatus();
+	try {
+		const issues=[...protectionErrors(proposed.protection),...validateRules(proposed)]; if(issues.length) throw Error(issues.join('\n'));
+		refreshRuleLocks();
+		const reason=lockReason(diff); if(reason) throw Error(`${reason} Your draft is retained.`);
+		const others=diff.reduce((count,d)=>count+Number(!d.surfaces.includes('protection')),0);
+		if(others!==diff.length && !await confirmProtection(saved().protection,proposed.protection,others)) return;
+		let allowLossy=false;
+		if(live) {
+			if(!workspace || expected!==workspace.revision || changes(proposed,draft).length) throw Error('Settings changed during review. Review your draft again.');
+			const inspection=await request('inspect-conversion',{draft:proposed});
+			if(inspection.notices.length) {
+				const explanation=el('div');
+				explanation.append(el('p','The following accounting changes need your explicit approval. Known consumption will be carried forward conservatively where exact history is unavailable.'),list(inspection.notices));
+				allowLossy=await dialog('Review accounting changes',explanation,'Confirm accounting conversion');
+				if(!allowLossy) return;
+			}
+		}
+		if(!workspace || expected!==workspace.revision || changes(proposed,draft).length) throw Error('Settings changed during review. Compare the current draft before saving again.');
+		if(credentialWrites>0) throw Error('Wait for the password change to be staged, then review and save again.');
+		const currentReason=lockReason(diff); if(currentReason) throw Error(`${currentReason} Your draft is retained.`);
+		saving=true;
+		for(const id of ['content','sidebar','sections']) $(id).inert=true;
+		for(const id of ['domains','settings-access']) $(id).disabled=true;
+		updateStatus();
+		if(live) {
+			liveEpoch++;
+			const reply=await request('commit',{base:expected,draft:proposed,allowLossy});
+			try {sessionStorage.removeItem(sessionKey);} catch {/* The commit has already succeeded. */}
+			heldDraft=null;
+			workspace=null; draft=null; base=null;
+			applyLiveLoad(reply);
+		} else {
+			workspace=await store.save(ws=>nextVersion(ws,expected,proposed,clock,validateRules,new Date().toISOString(),access()));
+			if(unlockedWith!==settingsKey(saved().protection)) unlockedWith=null;
+			base=workspace.revision; remember(); bus?.postMessage(base);
+		}
+		render(); message(`Saved version${workspace ? ` ${workspace.revision}` : ''}. ${diff.length} ${diff.length===1?'change':'changes'} recorded in History.`);
+	} catch(e) {saving=false; try{await refresh();}catch{/* Show the original write failure. */} visibleError(e);}
+	finally {
+		saving=false; preparingSave=false;
+		for(const id of ['content','sidebar','sections']) $(id).inert=false;
+		$('domains').disabled=false; clockRefresh(); updateStatus();
+	}
+}
+async function start() {
+	if(live) {
+		applyLiveLoad(await request('load'));
+	} else {
+		store=await openStore(sampleConfig); workspace=await store.load();base=workspace.revision;draft=structuredClone(saved());
+		recoverDraft();
+		DAYS.forEach((day,i)=>{const o=el('option',day);o.value=i;$('clock-day').append(o);});
+		$('apply-clock').onclick=()=>{const s=timeValue($('clock-time').value); if(!Number.isFinite(s)){message('Enter a valid local time.',true);return;}setClock(Number($('clock-day').value)*86400+s);};
+		$('next-boundary').onclick=()=>{const next=windowState(saved().protection,clock).next;if(next!==null)setClock(next);};
+		if ('BroadcastChannel' in window) {bus=new BroadcastChannel(draftKey);bus.onmessage=()=>refresh().catch(visibleError);}
+	}
+	$('browse').onclick=() => $('browse').setAttribute('aria-expanded',String($('browse').getAttribute('aria-expanded') !== 'true'));
+	$('domains').onclick=editDomains;
+	$('settings-access').onclick=()=>toggleAccess().catch(visibleError);
+	$('discard').onclick=async()=>{if(!await dialog('Discard your unsaved changes?',el('p','This returns the draft to the latest saved version. Saved versions are kept.'),'Discard draft') || !workspace) return; base=workspace.revision;draft=structuredClone(saved()); remember();render();message('Draft discarded.');};
+	$('save').onclick=save; $('confirm').querySelector('button[value=cancel]').formNoValidate=true;
+	document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault(); if(!$('confirm').open)save();}});
+	if(live) setInterval(()=>refreshLive().catch(visibleError),1000);
+	window.addEventListener('focus',()=>refresh().catch(visibleError)); $('workspace').hidden=false;render();
+}
+start().catch(e=>{
+	$('workspace').before($('notice'));
+	visibleError(e);
+	$('notice').append(' ',button('Retry loading',()=>location.reload()));
+});

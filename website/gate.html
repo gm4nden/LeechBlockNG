@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LeechBlock — Website access</title>
+  <link rel="stylesheet" href="gate.css">
+  <script type="module" src="gate.mjs"></script>
+</head>
+<body>
+  <main>
+    <p class="brand">LeechBlock · Website access</p>
+    <h1 id="title">Checking access…</h1>
+    <p id="target" class="address"></p>
+    <p id="reason" role="status" aria-live="polite">Checking your saved restrictions.</p>
+    <p id="clock" class="clock" hidden></p>
+    <section id="blocks" hidden aria-labelledby="blocks-title">
+      <h2 id="blocks-title">Why access is blocked</h2>
+      <ul id="bindings"></ul>
+    </section>
+    <section id="balances" hidden aria-labelledby="balances-title">
+      <h2 id="balances-title">Your allowances</h2>
+      <dl id="budgets"></dl>
+    </section>
+    <div id="actions" class="actions">
+      <button type="button" id="primary" hidden>Continue</button>
+      <button type="button" id="close">Close tab</button>
+    </div>
+    <form id="password" hidden>
+      <label for="password-input">Website access password</label>
+      <div class="actions">
+        <input id="password-input" type="password" autocomplete="off">
+        <button type="submit">Submit password</button>
+      </div>
+    </form>
+    <p id="notice" role="alert"></p>
+    <p class="hint" id="hint"></p>
+  </main>
+</body>
+</html>

@@ -1,0 +1,104 @@
+/* Classic WebExtension background globals: authoritative website settings and
+ * compatibility for legacy sets whose behavior cannot be converted exactly. */
+let websiteStartup;
+function websiteService() {
+  return websiteStartup ??= bootWebsite().catch(error=>{websiteStartup=null;warn('Cannot initialize website settings: '+error);throw error;});
+}
+async function bootWebsite() {
+  const {connectWebsite}=await import(browser.runtime.getURL('website/service.mjs'));
+  const local=await browser.storage.local.get(null);
+  const original=!local.websiteSettingsV1 && local.sync?await browser.storage.sync.get(null):local;
+  let managed={};try{managed=await browser.storage.managed?.get() ?? {};}catch{/* Firefox has no policy for this extension. */}
+  const managedSets=new Set(Object.keys(managed).flatMap(key=>{const n=key.match(/\d+$/);return n?[Number(n[0])]:[];}));
+  const raw={};
+  for(const [key,value] of Object.entries({...original,...managed})) {
+    const field=key.match(/^(.*?)(\d+)$/)?.[1];
+    if(Object.hasOwn(GENERAL_OPTIONS,key) || /^timer(Visible|Size|Location)$/.test(key) || field && (Object.hasOwn(PER_SET_OPTIONS,field) || ['timedata','blockRE','allowRE','referRE','keywordRE'].includes(field))) raw[key]=value;
+  }
+  const initial={...raw};cleanOptions(initial);cleanTimeData(initial);
+  const runtime=['orlps','orlc','oret','lockdownHours','lockdownMins'];
+  const ids=()=>new Map(Array.from({length:gNumSets || 0},(_,i)=>[gOptions['timerId'+(i+1)],gOptions['timedata'+(i+1)]]));
+  const options=()=>{
+    const result={...gOptions};for(let i=1;i<=gNumSets;i++) result['timedata'+i]=gOptions['timedata'+i].slice();
+    return result;
+  };
+  function compile(data,i) {
+    const re=getRegExpSites(data['sites'+i],data.matchSubdomains);
+    for(const key of ['block','allow','keyword','refer']) data[key+'RE'+i]=re[key];
+  }
+  function compat(config,previous,checkpoint) {
+    const data={...config.legacy?.options,...managed};
+    for(let i=1;i<=+(data.numSets ?? initial.numSets);i++) data['timerId'+i] ??= (gGotOptions?gOptions:initial)['timerId'+i];
+    cleanOptions(data);
+    // Pre-upgrade keys remain for the classic tools. Local policy is the
+    // authority; remote settings are imported through review, never auto-run.
+    data.sync=false;
+    for(const key of runtime) data[key]=gGotOptions?gOptions[key]:initial[key];
+    const byId=ids();for(let i=1;i<=+data.numSets;i++) data['timedata'+i]=byId.get(data['timerId'+i]) ?? (!gGotOptions && data['timerId'+i]===initial['timerId'+i]?initial['timedata'+i]:undefined);
+    cleanTimeData(data);
+    for(let i=1;i<=+data.numSets;i++) {
+      const re=getRegExpSites(data['sites'+i],data.matchSubdomains);
+      for(const key of ['block','allow','keyword','refer']) data[key+'RE'+i] ??= re[key];
+    }
+    for(const rule of previous?.rules ?? []) {
+      if(!rule.legacySet || rule.kind!=='budget' || !checkpoint?.budgets[rule.id]) continue;
+      const id=previous.legacy?.options?.['timerId'+rule.legacySet];
+      if(!id) continue;
+      for(let n=1;n<=+data.numSets;n++) if(data['timerId'+n]===id) {
+        const b=checkpoint.budgets[rule.id],td=data['timedata'+n].slice();
+        td[2]=b.legacyStart!=null?b.legacyStart/1000:getTimePeriodStart(Math.floor(checkpoint.time/1000),data['limitPeriod'+n],data['limitOffset'+n]);
+        td[3]=b.spent/1000;td[5]=(b.carry || 0)/1000;
+        if(b.legacyTrackedCarry!=null) td[6]=b.legacyTrackedCarry/1000;
+        if(b.legacyRolloverEnd!=null) td[7]=b.legacyRolloverEnd/1000;
+        data['timedata'+n]=td;break;
+      }
+    }
+    return data;
+  }
+  function apply(config,physical) {
+    gOptions=physical ?? compat(config);gStorage=browser.storage.local;gNumSets=+gOptions.numSets;
+    gLegacySets=new Set([...(config.legacy?.sets ?? []),...managedSets]);
+    gGotOptions=true;gDiagMode=gOptions.diagMode;gClockOffset=+gOptions.clockOffset;gIgnoreJumpSecs=+gOptions.ignoreJumpSecs;gAllFocused=gOptions.allFocused;gUseDocFocus=gOptions.useDocFocus;
+    createRegExps();refreshMenus();refreshTicker();updateIcon();
+    for(let n=1;n<=gNumSets;n++) gSavedTimeData[n]=gOptions['timedata'+n].toString();
+  }
+  function budget(rule,time) {
+    if(!rule.legacySet || !gGotOptions) return null;
+    const n=[...gLegacySets].find(n=>'legacy-rule-'+gOptions['timerId'+n]?.toLowerCase()===rule.id);
+    if(n===undefined) return null;
+    const amount=Number(gOptions['limitMins'+n]),seconds=Number(gOptions['limitPeriod'+n]);
+    if(!(amount>0 && seconds>0)) return null;
+    const period=seconds/60,offset=Number(gOptions['limitOffset'+n] || 0);
+    const start=getTimePeriodStart(Math.floor(time/1000)+gClockOffset*60,seconds,offset);
+    const td=gOptions['timedata'+n].slice();updateRolloverTime(td,amount,seconds,start);
+    return {rule:{...rule,amount,period,method:'fixed',legacyPeriod:true,rollover:gOptions['rollover'+n],offset:period>60?((offset*60%period)+period)%period:0},
+      seed:{spent:td[2]===start?td[3]/60:0,carry:td[5]/60,trackedCarry:td[6]/60,rolloverEnd:td[7]*1000}};
+  }
+  function policy(config,instant) {
+    const o=gOptions, now=Math.floor(instant/1000)+(+o.clockOffset || 0)*60, date=new Date(now*1000), minute=date.getHours()*60+date.getMinutes();
+    const inside=s=>getMinPeriods(s).some(p=>p.start<=minute && minute<p.end);
+    const readReason=inside(o.apt)?'Classic access prevention is active. Try again outside its blocked hours.':'';
+    let generalLocked=false;const lockedSets=new Set(managedSets),lockedRuleIds=new Set(config.rules.filter(rule=>managedSets.has(rule.legacySet)).map(r=>r.id));
+    for(let n=1;n<=gNumSets;n++) {
+      if(o['disable'+n] || !o['prevOpts'+n] && !o['prevGenOpts'+n]) continue;
+      const td=o['timedata'+n], selected=o['days'+n][date.getDay()], scheduled=selected && inside(o['times'+n]), mins=+o['limitMins'+n],period=+o['limitPeriod'+n];
+      const spent=selected && mins>0 && period>0 && td[2]===getTimePeriodStart(now,period,+o['limitOffset'+n]) && td[3]>=mins*60+(o['rollover'+n]?td[5]:0);
+      if(td[4]>now || td[8]>now || (o['conjMode'+n]?scheduled && spent:scheduled || spent)) {
+        if(o['prevOpts'+n]) {lockedSets.add(n);for(const r of config.rules) if(r.legacySet===n) lockedRuleIds.add(r.id);}
+        if(o['prevGenOpts'+n]) generalLocked=true;
+      }
+    }
+    return {readReason,generalLocked,lockedSets,lockedRuleIds};
+  }
+  function check(draft,current) {
+    for(const key of Object.keys(managed)) {
+      if(JSON.stringify(draft.legacy?.options?.[key])!==JSON.stringify(current.legacy?.options?.[key])) throw Error('This setting is managed by your administrator.');
+      const n=key.match(/\d+$/)?.[0];if(!n) continue;
+      const old=current.rules.filter(r=>r.legacySet===+n), sites=new Set(old.flatMap(r=>r.members));
+      if(JSON.stringify(old)!==JSON.stringify(draft.rules.filter(r=>r.legacySet===+n)) || current.sites.some(s=>sites.has(s.id) && JSON.stringify(s)!==JSON.stringify(draft.sites.find(d=>d.id===s.id)))) throw Error('This block set is managed by your administrator.');
+    }
+  }
+  const api=await connectWebsite(browser,{initial:()=>Object.keys(raw).length?initial:{},options,compile,apply,policy,budget,check,project:compat,managedSets});
+  gWebsite=api;refreshMenus();loadSiteLists();return api;
+}
+websiteService().catch(()=>{});

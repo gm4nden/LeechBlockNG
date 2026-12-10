@@ -12,6 +12,42 @@ The private package uses the UI assets from the [official LeechBlock NG 1.8 rele
 
 **Policy on PRs:** I'm happy to consider PRs, but unless they're relatively simple (e.g., bug fixes or UI tweaks) it will take me some time to review and test them, and even then I may decide not to approve them. Please understand that LeechBlock is just a hobby for me, and I have very little time even to develop my own code, never mind other people's code! If you want to fork LeechBlock and release your own version, you're more than welcome.
 
+## Website settings in the private Firefox fork
+
+**Settings** opens the website editor. Change an allowance directly in its restriction row. Use **Preview** to compare saved rules with the draft, including the current usage snapshot. **History → Restore as draft** restores settings, not time spent; nothing takes effect until **Save**.
+
+A fresh install has no website restrictions and no scheduled editing lock. An in-place update keeps the same add-on ID, compatible set and timer identities, counters and explicit protection choices. Sets that need the original evaluator remain available in **Advanced / Classic settings**. Settings-only imports cannot recover prior usage. Import and Firefox Sync changes are reviewed against the local settings before saving.
+
+Protection applies only to the selected settings and Firefox tabs. It does not make the add-on uninstall-proof. Firefox controls whether an extension can reopen a privileged page or resume media playback; use the supplied reopen or resume instructions when needed.
+
+**Installed Firefox walkthrough:** [add a restriction](tests/evidence/website-settings/add-restriction.png) → [edit](tests/evidence/website-settings/editable.png) → [preview](tests/evidence/website-settings/draft-preview.png) → [restore as a draft](tests/evidence/website-settings/restore-as-draft.png). Also: [repeat wait](tests/evidence/website-settings/repeat-interruption.png), [shared cap with personal time left](tests/evidence/website-settings/pool-cap-over-repeat.png), [locked editor](tests/evidence/website-settings/locked.png), [upgraded profile](tests/evidence/website-settings/upgraded-profile.png). All screenshots use synthetic data.
+
+## Website settings design preview (GM4-57)
+
+Run `python serve-prototype.py` from the checkout, then open **http://127.0.0.1:8765/**. The local server always serves the current prototype files so a reload picks up edits. No build, login or extension installation is needed. The sample workspace starts on YouTube, Monday at 10:05. The preview saves versions only to its own browser origin. It never reads your Firefox profile, opens the example websites, or changes the installed extension.
+
+Click or tab to an amount field such as **40 min** to type a value or use **− / +**. Press **Space** on a rule’s switch to turn just that rule on or off. Select a shared rule by name to see every site it affects. The preview serves its [AppleCN](https://applecn.vercel.app/components/stepper) steppers and switches and [shadcn/ui](https://ui.shadcn.com/docs/components/base/native-select) selects and dialogs locally.
+
+**Edit domains** beside a website’s name groups its name, matching patterns and exceptions. **Apply to draft** stages the edits; **Save changes** appears only when something differs from the saved settings.
+
+Expand a rule to see its allowance or wait, reset behavior, and active hours. **Resets at** takes a local clock time for daily limits. Open **Change reset pattern** to compare all five ways minutes can return, with an example beside each. Reading the options doesn’t change the draft. **Applies** controls which days and hours the rule is active.
+
+**Protection → Editing times** uses FeedBlock’s 06:00-to-06:00 planner. Click the ruler to add a 30-minute window; drag its middle to move it or either edge to resize in 15-minute steps. With a keyboard, use **Add editing time** and type the exact start and end. Choose **Every day** on a row to change its weekdays. Overnight windows carry into the following day; `00:00`–`24:00` covers a full day. These windows control when settings can be changed, not when sites can be used. Nothing takes effect until you save.
+
+For LeechBlock-compatible matching, open **Edit domains**. A single `*` matches every website; an exception such as `docs.example.org` leaves that site available. Test a URL, referring page or keyword in **Preview** without opening it. Loading a hosted blocklist is optional: the preview contacts the list server only when you ask, and keeps the last successful copy. Cross-origin list servers must permit CORS.
+
+Under the restriction list, **Blocking options** controls which tabs to block, what a blocked visitor sees, and how much warning to give. Try **Lockdown** or **Temporary override** in Preview and advance simulated time to see them expire. Neither an override nor a website password can unlock settings or bypass a firm rule. In **Protection**, a settings password or random access code is separate from the editing schedule. Use sample passwords only; this is a local simulation, not browser-level protection.
+
+### Try the three review tasks
+
+1. In YouTube, raise just the short-term allowance from 40 to **50 minutes**. Open **Preview**, compare the saved and draft outcomes, then save. In **History** the new version should list only that allowance. Restore the baseline as a draft and compare before saving or discarding it.
+2. In Discord, enable just the **80-minute daily limit**. Leave the delay and hourly limit disabled. Check the access schedule before expecting Discord to be available.
+3. In YouTube’s **Preview**, use **Change scenario** to start with 35 minutes used and 3 daily minutes left. The first line tells you whether you can enter now; the allowance underneath explains how much playback is available after the wait. With an unsaved rule edit, **What your draft changes** compares the same visit under both versions. Choose **Interruption example** to step through the waits yourself or use **Replay interruption example** under **Visit controls**.
+
+Use **Move clock → Move to closing** to leave a draft on screen at 10:20. Inspect it while locked, then **Move to next opening** at 12:00. Nothing auto-saves. Check **Protection** for the affected settings and Firefox pages; those pages are **not** protected by this prototype.
+
+**Approved behavior:** a focus-required wait restarts after focus loss. Matching tabs share one visit and repeat wait. The next counted use starts an expired first-use period. Away time earns proportional credit; scheduled grants apply once up to capacity. Shared budgets count overlapping use once. When the old counters cannot reconstruct a rolling window, review the conservative carry-forward before saving. The sample’s enabled editing protection is demo data, never an upgrade default.
+
 ## Managing block sets
 
 Drag block-set tabs to reorder them. Right-click a tab to **Duplicate block set** or **Delete block set**. Copies include unsaved settings but start with fresh usage counters and their own timer identity.
@@ -53,7 +89,7 @@ Version 1.8.4 and later require Firefox 142 or newer, including Firefox for Andr
 Build the unsigned package:
 
 ```sh
-npx --yes web-ext@10.7.0 build --source-dir . --artifacts-dir dist --filename leechblock-ng-private-1.8.4-unsigned.xpi --ignore-files "dist/**" "tests/**" ".git/**" ".gitignore" ".gitattributes" README.md VERSIONS.md "*.bat" "*.xlsx"
+npx --yes web-ext@10.7.0 build --source-dir . --artifacts-dir dist --filename leechblock-ng-private-unsigned.xpi --ignore-files "dist/**" "tests/**" "prototype/screenshots/**" "prototype/index.html" ".git/**" ".gitignore" ".gitattributes" README.md VERSIONS.md "*.py" "*.bat" "*.xlsx"
 ```
 
 Standard Firefox requires [Mozilla signing](https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/) for permanent installation. Submit this package through your Mozilla developer account and choose **On your own** (unlisted/self-distributed), not a public listing. Install the resulting signed `.xpi` using **about:addons → gear menu → Install Add-on From File**.

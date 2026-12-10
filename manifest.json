@@ -14,7 +14,7 @@
 	"author": "James Anderson",
 
 	"background": {
-		"scripts": ["common.js", "background.js"]
+		"scripts": ["common.js", "background.js", "website/background-entry.js"]
 	},
 
 	"browser_specific_settings": {
@@ -92,7 +92,7 @@
 	"name": "__MSG_extensionName__ (Private)",
 
 	"options_ui": {
-		"page": "options.html",
+		"page": "website/settings.html",
 		"open_in_tab": true
 	},
 
@@ -109,6 +109,6 @@
 		"webNavigation"
 	],
 
-	"version": "1.8.4"
+	"version": "1.9.0"
 
 }
