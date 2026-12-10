@@ -92,7 +92,6 @@ function initForm(numSets) {
 
 	if (gIsAndroid) {
 		// Hide sync options (sync storage not supported on Android yet)
-		getElement("syncOpts1").style.display = "none";
 		getElement("syncOpts2").style.display = "none";
 	}
 
@@ -615,6 +614,7 @@ function saveOptions(event) {
 
 	// Per-set options
 	let needHistoryPerm = false;
+	const refreshIds = [];
 	for (let set = 1; set <= gNumSets; set++) {
 		for (let name in PER_SET_OPTIONS) {
 			let type = PER_SET_OPTIONS[name].type;
@@ -650,6 +650,7 @@ function saveOptions(event) {
 			}
 		}
 
+		if (options[`sitesURL${set}`] && getElement(`refreshHosted${set}`).checked) refreshIds.push(options[`timerId${set}`]);
 		needHistoryPerm ||= options[`addHistory${set}`];
 	}
 
@@ -673,14 +674,14 @@ function saveOptions(event) {
 		browser.permissions.request({ permissions: ["history"] });
 	}
 
-	commitClassicOptions(options,event.data.closeOptions);
+	commitClassicOptions(options,event.data.closeOptions,refreshIds);
 
 	return true;
 }
 
 // Keep the draft and its editor session open until the entire save, including
 // any hosted lists, has committed. A failed fetch can be retried as-is.
-async function commitClassicOptions(options,close) {
+async function commitClassicOptions(options,close,refreshIds=[]) {
 	if (gSavingOptions) return;
 	gSavingOptions=true;
 	const form=getElement("form"),buttons=$("#saveOptions, #saveOptionsClose");
@@ -693,7 +694,7 @@ async function commitClassicOptions(options,close) {
 	};
 	let saved=false;
 	try {
-		const request={type:"website-settings",base:gWebsiteBase,options};
+		const request={type:"website-settings",base:gWebsiteBase,options,refreshIds};
 		const {notices}=await browser.runtime.sendMessage({...request,op:"classic-plan"});
 		if(notices.length && !window.confirm(notices.join("\n\n")+"\n\nSave with this carry-forward?")) return;
 		await browser.runtime.sendMessage({...request,op:"classic-save",allowLossy:notices.length>0});
@@ -848,6 +849,7 @@ function retrieveOptions() {
 
 		// Per-set options
 		for (let set = 1; set <= gNumSets; set++) {
+			getElement(`refreshHosted${set}`).checked = false;
 			for (let name in PER_SET_OPTIONS) {
 				let type = PER_SET_OPTIONS[name].type;
 				let id = PER_SET_OPTIONS[name].id;
@@ -1011,6 +1013,7 @@ function applyImportOptions(options) {
 				}
 			}
 		}
+		getElement(`refreshHosted${set}`).checked = false;
 
 		// Apply Chrome-specific options
 		let val = options[`prevExts${set}`];
@@ -1148,6 +1151,8 @@ function swapSetOptions(set1, set2) {
 	disableSetOptions(set2, disabled1);
 	getElement(`cancelLockdown${set1}`).disabled = cl_disabled2;
 	getElement(`cancelLockdown${set2}`).disabled = cl_disabled1;
+	const refresh1 = getElement(`refreshHosted${set1}`), refresh2 = getElement(`refreshHosted${set2}`);
+	[refresh1.checked, refresh2.checked] = [refresh2.checked, refresh1.checked];
 
 	// Swap all per-set options
 	for (let name in PER_SET_OPTIONS) {
@@ -1246,7 +1251,7 @@ function disableSetOptions(set, disabled) {
 		"clearRegExpBlock", "genRegExpBlock",
 		"clearRegExpAllow", "genRegExpAllow",
 		"clearRegExpKeyword", "genRegExpKeyword",
-		"cancelLockdown"
+		"cancelLockdown", "refreshHosted"
 	];
 	for (let item of items) {
 		getElement(`${item}${set}`).disabled = disabled;

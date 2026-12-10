@@ -14,13 +14,19 @@ const fail=message=>{throw Error(message);};
 // Writes from all extension surfaces (including live usage) go through one queue.
 // The local record, current usage and classic compatibility fields change in one
 // storage.local.set. Remote sync is never read as the running configuration.
-export function createRepository({storage,live,initial,clock=Date.now,legacyPolicy=()=>({}),classicBudget=()=>null,classicStatistics=()=>null,project=()=>({}),applyClassic=()=>{},checkDraft=()=>{}}) {
-  let record, loading, tail=Promise.resolve(), epoch=0, protectionRecovery='';
+export function createRepository({storage,live,initial,clock=Date.now,legacyPolicy=()=>({}),effectiveLegacyOptions=config=>config.legacy?.options,classicBudget=()=>null,classicStatistics=()=>null,project=()=>({}),applyClassic=()=>{},checkDraft=()=>{}}) {
+  let record, loading, tail=Promise.resolve(), epoch=0, protectionRecovery='', durableRetired;
   const sessions=new Map(), challenges=new Map();
   const serial=fn=>{const task=tail.then(fn); tail=task.catch(()=>{}); return task;};
   const config=()=>record.workspace.config;
   const revision=()=>record.workspace.revision;
   const policy=()=>legacyPolicy(config(),clock()) || {};
+  const recoveryFor=cfg=>protectionErrors(cfg.protection,{legacyOptions:effectiveLegacyOptions(cfg)})[0] || '';
+  function validateCandidate(cfg) {
+    validate(cfg,{allowUnreachable:true});
+    const reason=recoveryFor(cfg);
+    if(reason) fail(reason);
+  }
   function credential() {
     const p=config().protection, legacy=config().legacy?.options;
     const native=settingsKey(p);
@@ -88,18 +94,17 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       // Keep the saved blocking configuration running; only new saves must
       // pass the stricter reachability check.
       validate(saved.workspace.config,{allowUnreachable:true});
-      const cfg=saved.workspace.config;
-      protectionRecovery=protectionErrors(cfg.protection,{legacyOptions:cfg.legacy?.options})[0] || '';
+      protectionRecovery=recoveryFor(saved.workspace.config);
     } else {
       if(usage) fail('Usage exists without its settings record. Stored data was left untouched.');
-      const plan=await initial(), now=clock(); validate(plan.config);
+      const plan=await initial(), now=clock(); validateCandidate(plan.config);
       const baseline={revision:0,date:new Date(now).toISOString(),summary:[plan.config.sites.length || plan.config.legacy?.sets?.length?'Upgraded existing block sets':'Initial website settings'],config:withCurrentAccess(plan.config)};
       saved={schema:1,workspace:{format:2,revision:0,config:plan.config,versions:[baseline]},notices:plan.notices || [],retired:{}};
       usage={revision:0,checkpoint:createEngine(plan.config,{start:now,seeds:plan.seeds}).checkpoint()};
       await storage.set({...project(plan.config,null),[STATE]:saved,[USAGE]:usage});
     }
     await live.configure(saved.workspace.config,{checkpoint:usage.checkpoint});
-    record=saved; applyClassic(config());
+    record=saved; durableRetired=saved.retired; applyClassic(config());
     return record;
   }
   function start() {return loading ??= init().catch(e=>{loading=null;throw e;});}
@@ -112,11 +117,19 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     if(!correct || credential()?.key!==cred.key) fail('The settings challenge did not match.');
     sessions.set(actor,cred.key);challenges.delete(actor);return status(actor,true);
   }
+  function ageRetired(old,cp) {
+    return createEngine(old.config,{start:cp.civilHighWater ?? cp.time,startElapsed:cp.elapsedTime ?? cp.time,checkpoint:old.checkpoint}).checkpoint();
+  }
+  function classicCheckpoint(rule,cp) {
+    const old=classicBudget(rule,cp.time);if(!old) return null;
+    const elapsed=cp.elapsedTime ?? cp.time;
+    return {rule:old.rule,budget:new Budget(old.rule,elapsed,old.seed,undefined,{offset:cp.time-elapsed,highWater:cp.civilHighWater ?? cp.time}).checkpoint(elapsed)};
+  }
   function conversion(draft,cp) {
     let restored=cp;
     for(const rule of draft.rules) {
       const old=Object.hasOwn(record.retired,rule.id) && record.retired[rule.id]; if(!old) continue;
-      const aged=createEngine(old.config,{start:cp.civilHighWater ?? cp.time,startElapsed:cp.elapsedTime ?? cp.time,checkpoint:old.checkpoint}).checkpoint();
+      const aged=ageRetired(old,cp);
       if(restored===cp) restored=structuredClone(cp);
       if(aged.budgets[rule.id]) restored.budgets[rule.id]=aged.budgets[rule.id];
       if(aged.statistics?.[rule.id]) {
@@ -141,19 +154,48 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
         }
       }
       if(rule.kind!=='budget' || cp.budgets[rule.id]) continue;
-      const old=classicBudget(rule,cp.time);if(!old) continue;
-      const elapsed=cp.elapsedTime ?? cp.time;
-      const carried=new Budget(old.rule,elapsed,old.seed,undefined,{offset:cp.time-elapsed,highWater:cp.civilHighWater ?? cp.time}).checkpoint(elapsed);
-      if((restored.budgets[rule.id]?.spent ?? -1)>carried.spent) continue;
+      const carried=classicCheckpoint(rule,cp);if(!carried) continue;
+      if((restored.budgets[rule.id]?.spent ?? -1)>carried.budget.spent) continue;
       if(restored===cp) restored=structuredClone(cp);
-      restored.budgets[rule.id]=carried;
+      restored.budgets[rule.id]=carried.budget;
     }
     return convertCheckpoint(restored,draft);
+  }
+  function sampleLeavingClassic(draft,cp,retired,active) {
+    const classicIds=new Set((draft.legacy?.sets ?? []).map(n=>'legacy-rule-'+draft.legacy.options['timerId'+n].toLowerCase()));
+    for(const [id,old] of Object.entries(record.retired)) {
+      if(active.has(id) || classicIds.has(id)) continue;
+      const rule=old.config.rules[0];
+      if(!rule.legacySet) continue;
+      const stat=classicStatistics(rule), carried=rule.kind==='budget'?classicCheckpoint(rule,cp):null;
+      if(!stat && !carried) continue;
+      const checkpoint=ageRetired(old,cp);
+      let archivedConfig=old.config;
+      if(stat) checkpoint.statistics[id]=stat;
+      if(carried && (checkpoint.budgets[id]?.spent ?? -1)<=carried.budget.spent) {
+        checkpoint.budgets[id]=carried.budget;
+        archivedConfig={...old.config,rules:[carried.rule]};
+      }
+      retired[id]={config:archivedConfig,checkpoint};
+    }
+  }
+  // The live queue owns this mutation, so a simultaneous settings commit
+  // either includes it in its new record or runs before it. Persist it with
+  // the same usage checkpoint as the active Statistics restart.
+  function restartRetiredStatistics(ids,time) {
+    let retired=record.retired;
+    for(const id of ids) {
+      const old=Object.hasOwn(retired,id) && retired[id];
+      if(!old) continue;
+      if(retired===record.retired) retired={...retired};
+      retired[id]={...old,checkpoint:{...old.checkpoint,statistics:{...old.checkpoint.statistics,[id]:{start:time,total:0}}}};
+    }
+    if(retired!==record.retired) record={...record,retired};
   }
   async function commit({actor,base,draft,allowLossy=false,notices,imported=false}) {
     return serial(async()=>{
       if(base!==revision()) fail('A newer version was saved. Review the latest settings before saving your draft.');
-      validate(draft); checkDraft(draft, config());
+      validateCandidate(draft); checkDraft(draft, config());
       const previous=config(),diff=changes(previous,draft);
       if(!diff.length) fail('Nothing to save.');
       // An unreachable saved schedule may be repaired outside its native
@@ -167,6 +209,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       const converted=conversion(draft,cp);
       if(converted.notices.length && !allowLossy) fail(converted.notices.join('\n')+' Confirm how existing usage will carry forward before saving.');
       const retired={...record.retired}, active=new Set(draft.rules.map(r=>r.id));
+      sampleLeavingClassic(draft,cp,retired,active);
       for(const r of previous.rules) if(!active.has(r.id)) {
         const sites=Object.fromEntries(Object.entries(cp.sites).filter(([,s])=>s.repeats?.[r.id]).map(([id,s])=>[id,{repeats:{[r.id]:s.repeats[r.id]}}]));
         const stat=cp.statistics?.[r.id];
@@ -183,15 +226,25 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       const next={...record,workspace,retired,notices:notices ?? record.notices};
       const physical=project(draft,previous,converted.checkpoint);
       await storage.set({...physical,[STATE]:next,[USAGE]:{revision:workspace.revision,checkpoint:converted.checkpoint}});
-      ++epoch; record=next; protectionRecovery=''; applyClassic(draft,physical,actor);
+      ++epoch; record=next; durableRetired=next.retired; protectionRecovery=''; applyClassic(draft,physical,actor);
       return {config:draft,checkpoint:converted.checkpoint};
       });
       return status(actor,true);
     });
   }
-  return {start,status,unlock,forget,authorize,denyAccess,commit,config,revision,
+  return {start,status,unlock,forget,authorize,denyAccess,commit,config,revision,restartRetiredStatistics,
     label:()=>windowState(config().protection,localSecond(clock())).label,
-    inspect(actor,draft){denyAccess(actor);validate(draft);return {notices:conversion(draft,live.checkpoint()).notices};},
-    persist(checkpoint){if(!record) return Promise.resolve();const expected=epoch;return serial(()=>expected===epoch?storage.set({[USAGE]:{revision:revision(),checkpoint}}):undefined);},
+    inspect(actor,draft){denyAccess(actor);validateCandidate(draft);return {notices:conversion(draft,live.checkpoint()).notices};},
+    persist(checkpoint){
+      if(!record) return Promise.resolve();
+      const expected=epoch, snapshot=record;
+      return serial(async()=>{
+        if(expected!==epoch) return;
+        const patch={[USAGE]:{revision:revision(),checkpoint}};
+        if(snapshot.retired!==durableRetired) patch[STATE]=snapshot;
+        await storage.set(patch);
+        durableRetired=snapshot.retired;
+      });
+    },
   };
 }

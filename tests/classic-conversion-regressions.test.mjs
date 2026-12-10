@@ -34,10 +34,10 @@ function convert(config,patch={}) {
 // Execute the real original accounting loop using the resulting Classic
 // options. Only WebExtension startup hooks and the tab observation are faked.
 const scripts=['common.js','background.js'].map(name=>readFileSync(new URL('../'+name,import.meta.url),'utf8')).join('\n');
-function classic(options) {
-  const noop=()=>{}, event={addListener:noop};
-  const context=createContext({Date,browser:{runtime:{getURL:path=>'moz-extension://conversion/'+path,getPlatformInfo:async()=>({os:'win'}),onMessage:event},
-    storage:{local:{}},i18n:{getMessage:()=>''},action:{setPopup:noop},tabs:{onCreated:event,onUpdated:event,onActivated:event,onRemoved:event},
+function classic(options,time=now) {
+  const noop=()=>{}, event={addListener:noop}, removed=[];
+  const context=createContext({Date:class extends Date {static now(){return time;}},removed,browser:{runtime:{getURL:path=>'moz-extension://conversion/'+path,getPlatformInfo:async()=>({os:'win'}),onMessage:event},
+    storage:{local:{}},i18n:{getMessage:()=>''},action:{setPopup:noop},tabs:{onCreated:event,onUpdated:event,onActivated:event,onRemoved:event,remove:id=>removed.push(id)},
     webNavigation:{onBeforeNavigate:event},alarms:{create:noop,onAlarm:event}},window:{setInterval:()=>1}});
   runInContext(scripts,context);
   context.gOptions=structuredClone(options);
@@ -114,6 +114,28 @@ test('hours and conjunction can be edited independently in either editor',()=>{
   assert.equal(result.options.conjMode1,false);
 });
 
+test('removing all hard-block periods from an all-day AND allowance does not close fresh tabs',()=>{
+  const config=profile({times1:'0000-2400',conjMode1:true});
+  Object.assign(config.rules[0],{combine:'or',schedule:[]});
+  const {options,losses}=convert(config);
+  assert.deepEqual(losses,[]);
+  assert.equal(options.times1,'');
+  assert.equal(options.conjMode1,false);
+  const context=classic(options,at(1,10));
+  assert.equal(context.checkTab(2,false,true),false,'with a full allowance there is no hard-block period');
+  assert.deepEqual(context.removed,[]);
+  const data=context.gOptions.timedata1;
+  data[2]=context.getTimePeriodStart(at(1,10)/1000,options.limitPeriod1,options.limitOffset1);
+  data[3]=Number(options.limitMins1)*60;
+  assert.equal(context.checkTab(2,false,true),true,'exhausting the allowance still blocks');
+  assert.deepEqual(context.removed,[2]);
+
+  const explicitHours=convert(config,{times1:'1000-1200'});
+  assert.deepEqual(explicitHours.losses,[]);
+  assert.equal(explicitHours.options.times1,'1000-1200','a simultaneous explicit Classic hours edit takes precedence');
+  assert.equal(explicitHours.options.conjMode1,false);
+});
+
 test('nonuniform website hours warn only when a Classic edit cannot replace or represent them',()=>{
   const config=profile();
   config.rules[0].schedule=[interval([1],'09:00','11:00'),interval([5],'13:00','15:00')];
@@ -181,6 +203,34 @@ test('returning an edited daily reset to midnight produces a valid Classic form 
   assert.equal(reopened.draft.legacy.options.limitOffset1,'');
 });
 
+test('a period edit re-encodes the effective offset unless Classic explicitly edits it',()=>{
+  const config=profile({limitPeriod1:'86400',limitOffset1:'-1'}),rule=config.rules[0];
+  assert.equal(rule.offset,1380);
+  const unchanged=convert(config);
+  assert.deepEqual(unchanged.losses,[]);
+  assert.equal(unchanged.options.limitOffset1,'-1','keep the equivalent archived spelling for a daily period');
+
+  const period=20160;
+  rule.period=period;
+  const {options,losses}=convert(config);
+  assert.deepEqual(losses,[]);
+  assert.equal(options.limitPeriod1,String(period*60));
+  assert.equal(options.limitOffset1,'23');
+  for(const time of [at(1,8),at(4,23),at(6,17)]) {
+    const observed=classic(options,time);
+    observed.updateTimeData(2,60,60,time);
+    assert.equal(observed.gOptions.timedata1[2]*1000,legacyFixedStart(rule,time));
+  }
+  const explicit=convert(config,{limitOffset1:'-2'});
+  assert.deepEqual(explicit.losses,[]);
+  assert.equal(explicit.options.limitOffset1,'-2','an explicit Classic reset edit takes precedence');
+
+  rule.period=1440;
+  const classicPeriod=convert(config,{limitPeriod1:String(period*60)});
+  assert.deepEqual(classicPeriod.losses,[]);
+  assert.equal(classicPeriod.options.limitOffset1,'23','a Classic-side period edit must also carry the effective native reset offset');
+});
+
 test('Classic conversion previews the actual accounting loss from tab activity scope',()=>{
   for(const [scope,basis,focused,mode,charges] of [
     ['active','open',false,'1',60],
@@ -193,12 +243,33 @@ test('Classic conversion previews the actual accounting loss from tab activity s
     const {options,losses}=convert(config);
     assert.equal(options.activeTabMode1,mode,'keep the representable Classic blocking scope');
     assert.equal(usage(options,at(1,10),focused),charges,'measure the difference in the original allowance evaluator');
+    assert.match(losses.join('\n'),/firefox-window focus for tab-scope blocking/i);
     if(charges) assert.match(losses.join('\n'),/tab-scope usage accounting/i);
-    else assert.deepEqual(losses,[],'focused-only active scope does not newly charge background use');
+    else assert.doesNotMatch(losses.join('\n'),/tab-scope usage accounting/i,'focused-only active scope does not newly charge background use');
   }
   const config=profile();
   config.sites[0].tabScope='active';
   const {options,losses}=convert(config,{activeTabMode1:'2'});
   assert.equal(options.activeTabMode1,'2','explicit Classic scope supersedes website scope');
   assert.deepEqual(losses,[]);
+});
+
+test('review discloses that the last active tab can close when Firefox loses window focus',()=>{
+  const config=profile({times1:'0900-1700',conjMode1:false,countFocus1:true});
+  config.sites[0].tabScope='active';
+  const site=config.sites[0].id;
+  const engine=createEngine(config,{start:now});
+  engine.apply({type:'open',site,tab:2,focused:true,url:target});
+  engine.apply({type:'activity',site,tab:2,focused:false});
+  engine.apply({type:'advance',seconds:7200});
+  assert.equal(engine.snapshot()[site].tabs[0].state,'allowed','native excludes the whole unfocused window at the scheduled boundary');
+  const {options,losses}=convert(config);
+  assert.equal(options.activeTabMode1,'1');
+  const context=classic(options,at(1,10));
+  context.gActiveTabId=2;
+  context.gFocusWindowId=-1;
+  assert.equal(context.checkTab(2,false,true),true);
+  assert.deepEqual(context.removed,[2],'the original evaluator closes the last active tab even outside the focused browser window');
+  assert.match(losses.join('\n'),/firefox-window focus for tab-scope blocking/i);
+  assert.doesNotMatch(losses.join('\n'),/tab-scope usage accounting/i);
 });

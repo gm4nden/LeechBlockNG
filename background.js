@@ -234,11 +234,11 @@ async function fetchHostedList(source,time) {
 
 // Resolve source changes before saving any settings. On failure the original
 // source and its matching list remain active, and the same draft can be retried.
-function prepareHostedLists(options,authorize) {
+function prepareHostedLists(options,authorize,refreshIds) {
 	const previous=hostedSources(gOptions);
-	const changed=[...hostedSources(options)].filter(([id,source])=>!sameHostedSource(previous.get(id),source));
+	const changed=[...hostedSources(options)].filter(([id,source])=>refreshIds.includes(id) || !sameHostedSource(previous.get(id),source));
 	if (!changed.length) return null;
-	authorize();
+	authorize(changed.map(([,source])=>source.set));
 	const time=Date.now(),patch={};
 	for (const [id] of changed) gSiteListRequests.delete(id);
 	return Promise.all(changed.map(async ([,source])=>{

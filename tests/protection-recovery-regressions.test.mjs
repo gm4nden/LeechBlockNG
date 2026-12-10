@@ -10,7 +10,7 @@ const everyDay=Array(7).fill(true), monday=[false,true,false,false,false,false,f
 const schedule=(start,end,days=[1])=>({days,start,end});
 const protection=(windows,extra={})=>({enabled:true,surfaces:['sites','groups','general','protection','about:addons'],windows,...extra});
 
-async function fixture({saved={},plan,now=at(9),legacyPolicy,project}) {
+async function fixture({saved={},plan,now=at(9),legacyPolicy,effectiveLegacyOptions,checkDraft,project}) {
   let engine, instant=now, duringTransaction;
   const storage={get:async()=>structuredClone(saved),set:async data=>Object.assign(saved,structuredClone(data))};
   const live={
@@ -23,7 +23,7 @@ async function fixture({saved={},plan,now=at(9),legacyPolicy,project}) {
       engine=engine.reconfigure(result.config,result.checkpoint);
     },
   };
-  const repo=createRepository({storage,live,initial:()=>plan,clock:()=>instant,legacyPolicy,project});
+  const repo=createRepository({storage,live,initial:()=>plan,clock:()=>instant,legacyPolicy,effectiveLegacyOptions,checkDraft,project});
   await repo.start();
   return {repo,saved,live,set:t=>{instant=t;},during:f=>{duringTransaction=f;},
     open:(rule,url)=>engine.apply({type:'open',site:rule.members[0],tab:rule.id,url,focused:true}),
@@ -122,6 +122,50 @@ test('older unreachable settings boot unchanged and permit only an authorized va
   assert.equal(f.live.snapshot()[rule.members[0]].state,'blocked');
   f.set(at(11)); await f.commit(locked);
   assert.equal(f.repo.revision(),2);
+});
+
+test('managed Classic General policy determines reachability without changing the archive or admitting managed edits',async()=>{
+  const {config}=migrateLegacy({numSets:'2',
+    sites1:'blocked.example',times1:'0000-2400',days1:everyDay,activeBlock1:true,
+    sites2:'managed.example',times2:'1000-1020',days2:monday,prevOpts2:true,prevGenOpts2:false},{now:at(9)});
+  config.protection=protection([schedule('10:00','10:20')]);
+  assert.equal(validateConfig(config),config,'the archived policy alone has a reachable opening');
+  const saved=oldProfile(config), before=structuredClone(saved);
+  const managed={prevGenOpts2:true};
+  const effectiveLegacyOptions=cfg=>({...cfg.legacy.options,...managed});
+  const legacyPolicy=(cfg,now)=>({generalLocked:effectiveLegacyOptions(cfg).prevGenOpts2 && now>=at(10) && now<at(10,20)});
+  const checkDraft=(candidate,current)=>{
+    if(candidate.legacy.options.prevGenOpts2!==current.legacy.options.prevGenOpts2) throw Error('This setting is managed by your administrator.');
+  };
+  const project=cfg=>({prevGenOpts2:effectiveLegacyOptions(cfg).prevGenOpts2});
+  const f=await fixture({saved,effectiveLegacyOptions,legacyPolicy,checkDraft,project});
+  assert.deepEqual(saved,before,'the overlay is not written back into the saved user archive');
+  assert.match(f.repo.status(7,true).protectionRecovery,/Classic.*General/);
+  const unreachable=f.draft(); unreachable.protection.windows=[schedule('10:05','10:10')];
+  assert.throws(()=>f.repo.inspect(7,unreachable),/Classic.*General/);
+  await assert.rejects(f.commit(unreachable),/Classic.*General/);
+  const repaired=f.draft(); repaired.protection.windows.push(schedule('11:00','11:10'));
+  f.set(at(10,10));
+  await assert.rejects(f.commit(repaired),/blocking classic set/,'the managed General lock cannot be bypassed');
+  f.set(at(9));
+  const tampered=structuredClone(repaired); tampered.legacy.options.prevGenOpts2=true;
+  await assert.rejects(f.commit(tampered),/managed by your administrator/);
+  const reply=await f.commit(repaired);
+  assert.equal(reply.protectionRecovery,undefined);
+  assert.equal(reply.workspace.config.legacy.options.prevGenOpts2,false);
+  assert.equal(saved.prevGenOpts2,true,'projection still enforces managed policy');
+  f.set(at(10,10));
+  assert.ok(f.repo.status(7,true).lockedSurfaces.includes('protection'));
+
+  // Conversely, an archived lock overridden by managed policy is not active.
+  const archivedClosed=structuredClone(config); archivedClosed.legacy.options.prevGenOpts2=true;
+  assert.throws(()=>validateConfig(archivedClosed),/Classic.*General/);
+  managed.prevGenOpts2=false;
+  const lifted=await fixture({saved:oldProfile(archivedClosed),now:at(10,5),legacyPolicy,effectiveLegacyOptions,checkDraft,project});
+  assert.equal(lifted.repo.status(7,true).protectionRecovery,undefined);
+  const candidate=lifted.draft(); candidate.protection.windows[0].end='10:10';
+  await lifted.commit(candidate);
+  assert.equal(lifted.repo.config().legacy.options.prevGenOpts2,true,'only effective policy informs reachability; the stored value remains intact');
 });
 
 test('restoring deleted converted Classic identities preserves lifetime start, totals, allowance and repeat counters after restart',async()=>{

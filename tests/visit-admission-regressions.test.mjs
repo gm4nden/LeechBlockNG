@@ -218,6 +218,46 @@ test('a shared converted delay admits the physical tab on same-host paths in dif
   assertGateTarget(p.url(1),one);
 });
 
+test('Classic host admission survives exempt departure pages but expires on other blockable schemes',async t=>{
+  const settings=delayConfig('media.example');
+  const p=await liveFixture(t,settings,[tab(1,watch)]);
+  assertGateTarget(p.url(1),watch);
+  await p.step(5);
+  assert.equal(p.url(1),watch);
+
+  for (const exempt of ['about:blank','data:text/html,temporary',root+'blocked.html','https://www.proginosko.com/leechblock/']) {
+    await p.go(1,exempt);await p.flush();
+    await p.go(1,watch);await p.flush();
+    assert.equal(p.url(1),watch,`Classic exempt page ${exempt} must not revoke the admitted host`);
+  }
+  for (const departure of ['about:support','file:///tmp/local.html','moz-extension://other/blocked.html']) {
+    await p.go(1,departure);await p.flush();
+    await p.go(1,watch);await p.flush();
+    assertGateTarget(p.url(1),watch);
+    await p.step(5);
+    assert.equal(p.url(1),watch);
+  }
+});
+
+test('preview uses the same Classic-significant non-HTTP host departures',()=>{
+  const settings=delayConfig('media.example');
+  const id=settings.sites.find(site=>site.patterns.includes('media.example')).id;
+  const engine=createEngine(validateConfig(settings),{start});
+  engine.apply({type:'open',site:id,tab:1,url:watch});
+  engine.advanceTo(start+5000);
+  assert.equal(engine.snapshot()[id].state,'allowed');
+  engine.apply({type:'activity',site:id,tab:1,url:'about:blank'});
+  engine.apply({type:'activity',site:id,tab:1,url:watch});
+  assert.equal(engine.snapshot()[id].state,'allowed');
+  engine.apply({type:'activity',site:id,tab:1,url:'about:support'});
+  engine.apply({type:'activity',site:id,tab:1,url:watch});
+  assert.equal(engine.snapshot()[id].state,'waiting');
+  engine.advanceTo(start+9999);
+  assert.equal(engine.snapshot()[id].state,'waiting');
+  engine.advanceTo(start+10000);
+  assert.equal(engine.snapshot()[id].state,'allowed');
+});
+
 // The fallback must preserve behavior, not just a migration flag. Run the
 // actual Classic background and bridge on both delayed-page modes.
 test('Classic passive delay waits for navigation while immediate scheduled delay still warns',async t=>{

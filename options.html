@@ -409,11 +409,15 @@
 							</p>
 							<hr>
 							<p>
-								<label>Load list of sites from URL:</label>
+								<label for="sitesURL1">Load list of sites from URL:</label>
 							</p>
 							<p>
 								<input id="sitesURL1" type="text" size="60" title="Use $S to pass block set number and $T to pass UTC timestamp in milliseconds">
 								&nbsp;&nbsp;<a href="https://www.proginosko.com/leechblock/faq/load-from-url/" target="_blank">What does this do?</a>
+							</p>
+							<p>
+								<input id="refreshHosted1" type="checkbox">
+								<label for="refreshHosted1">Download this list again when I save</label>
 							</p>
 							<p>
 								<label>Use <a href="https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Regular_Expressions" target="_blank">regular expression</a>
@@ -625,10 +629,6 @@
 								<input id="accessCodeImage" type="checkbox">
 								<label for="accessCodeImage">Display access code as image</label>
 							</p>
-							<p id="syncOpts1">
-								<input id="syncStorage" type="checkbox">
-								<label for="syncStorage">Use sync storage for options (experimental: use at your own risk!)</label>
-							</p>
 							<p class="simplifiable">
 								<input id="allowLBWebsite" type="checkbox">
 								<label for="allowLBWebsite">Always allow access to LeechBlock website</label>
@@ -674,10 +674,7 @@
 								<button id="exportOptionsSync" type="button">Upload saved settings to Sync…</button>
 								<button id="importOptionsSync" type="button">Review settings from Sync…</button>
 							</p>
-							<p>
-								<input id="autoExportSync" type="checkbox">
-								<label for="autoExportSync">Automatically export options to sync storage (as backup) whenever options are saved</label>
-							</p>
+							<p>Saving changes updates this profile only. Use Upload to back up your saved settings to Firefox Sync.</p>
 							</span>
 						</fieldset>
 					</div>

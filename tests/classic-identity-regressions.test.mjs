@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {migrateLegacy,parseImport,validateConfig} from '../website/migration.mjs';
+import {migrateLegacy,parseImport,validateConfig,exportSettings} from '../website/migration.mjs';
 import {classicDraft} from '../website/service.mjs';
 import {createEngine} from '../prototype/simulation.mjs';
 import {NOW,timerId,asLegacyText} from './fixtures/website-legacy.mjs';
@@ -140,6 +140,76 @@ test('renaming an unrelated Classic set leaves website-authored shared membershi
     next.apply({type:'advance',seconds:60});
     assert.equal(balance(next,alphaId,group.id),8);
   }
+});
+
+test('reordering and editing Classic group membership applies only the actual membership delta',()=>{
+  for(const removedByWebsite of [false,true]) {
+    const alpha=budget(1,'alpha.example'), beta=budget(2,'beta.example'), gamma=budget(3,'gamma.example'), delta=budget(4,'delta.example');
+    const shared=budget(5,'beta.example gamma.example',{setName:'Shared allowance',limitMins:'20'});
+    const {config:current}=migrateLegacy(optionsFor([alpha,beta,gamma,delta,shared]),{now:NOW});
+    const [alphaId,betaId,gammaId,deltaId]=[1,2,3,4].map(n=>byId(current,ruleId(n)).members[0]);
+    const group=byId(current,ruleId(5));
+    assert.deepEqual(group.members,[betaId,gammaId]);
+    group.members=removedByWebsite?[betaId,alphaId]:[betaId,gammaId,alphaId];
+    group.amount=18;
+    const engine=createEngine(current,{start:NOW,seeds:{[group.id]:{spent:9}}});
+
+    const reordered=save(current,optionsFor([alpha,gamma,beta,delta,shared]));
+    assert.deepEqual(byId(reordered,group.id).members,group.members,'a slot reorder is not a membership edit');
+    const edited=save(reordered,optionsFor([alpha,gamma,beta,delta,{...shared,sites:'gamma.example delta.example'}]));
+    const members=removedByWebsite?[alphaId,deltaId]:[gammaId,alphaId,deltaId];
+    assert.deepEqual(byId(edited,group.id).members,members,'remove Beta, add Delta, and keep untouched website membership edits');
+    assert.equal(byId(edited,group.id).amount,18);
+    const next=engine.reconfigure(reordered).reconfigure(edited);
+    for(const member of members) assert.equal(balance(next,member,group.id),9);
+    assert.equal(balance(next,betaId,group.id),undefined);
+    if(removedByWebsite) assert.equal(balance(next,gammaId,group.id),undefined);
+    next.apply({type:'open',site:alphaId,url:'https://alpha.example/',focused:true});
+    next.apply({type:'advance',seconds:60});
+    for(const member of members) assert.equal(balance(next,member,group.id),8);
+  }
+});
+
+test('deleted scheduled delay stays deleted across evaluator changes, backups, and reorder',()=>{
+  const delay={setName:'Scheduled delay',sites:'delay.example',timerId:timerId(1),times:'0900-1700',blockURL:'delayed.html?$S&$U',delaySecs:'30'};
+  const unrelated=budget(2,'other.example');
+  const {config:current}=migrateLegacy(optionsFor([delay,unrelated]),{now:NOW});
+  assert.equal(byId(current,ruleId(1)).kind,'entry');
+  current.rules=current.rules.filter(r=>r.id!==ruleId(1));
+
+  const raw={...optionsFor([{...unrelated,setName:'Other renamed'},delay]),warnSecs:'60'};
+  assert.ok(migrateLegacy(raw,{previous:current,now:NOW}).config.legacy.sets.includes(2),'advance warnings would normally return the scheduled delay to Classic');
+  const {draft,losses,notices}=classicDraft(current,current.legacy.options,raw,compile,NOW);
+  assert.deepEqual(losses,[]);
+  assert.ok(!notices.some(notice=>notice.startsWith('Block set 2 (')));
+  validateConfig(draft);
+  for(const candidate of [draft,parseImport(exportSettings(draft),{previous:draft,now:NOW}).config]) {
+    assert.deepEqual(candidate.legacy.sets,[]);
+    assert.deepEqual(candidate.legacy.converted,[1,2]);
+    assert.equal(candidate.legacy.options.timerId2,timerId(1));
+    assert.equal(byId(candidate,ruleId(1)),undefined);
+    assert.equal(byId(candidate,ruleId(2)).name,'Other renamed');
+    assert.ok(!Object.hasOwn(candidate.legacy.reasons,2));
+    assert.ok(!Object.hasOwn(candidate.legacy.members,2));
+
+    const reopened=save(candidate,optionsFor([delay,unrelated]));
+    assert.deepEqual(reopened.legacy.sets,[]);
+    assert.equal(reopened.legacy.options.timerId1,timerId(1));
+    assert.equal(byId(reopened,ruleId(1)),undefined,'the deleted timer must not become native again either');
+    const replacement=save(reopened,optionsFor([{...delay,timerId:timerId(3)},unrelated]));
+    assert.equal(byId(replacement,ruleId(3)).kind,'entry','a genuinely new timer can create a rule');
+    assert.equal(byId(replacement,ruleId(1)),undefined);
+  }
+});
+
+test('an unrelated Classic form save retains archived historical sync preferences',()=>{
+  const {config:current}=migrateLegacy({...optionsFor([budget(1,'alpha.example')]),sync:true,autoExportSync:true},{now:NOW});
+  const renamed=optionsFor([budget(1,'alpha.example',{setName:'Renamed'})]);
+  const physical={...current.legacy.options,sync:false};
+  const next=save(current,renamed,physical);
+  assert.equal(next.legacy.options.sync,true);
+  assert.equal(next.legacy.options.autoExportSync,true);
+  assert.equal(byId(next,ruleId(1)).name,'Renamed');
 });
 
 test('pre-ID copies before and after Original preserve its installed spent counter through picker and raw Classic saves',()=>{

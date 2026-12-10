@@ -51,10 +51,14 @@ async function bootWebsite() {
     const re=getRegExpSites(data['sites'+i],data.matchSubdomains);
     for(const key of ['block','allow','keyword','refer']) data[key+'RE'+i]=re[key];
   }
-  function compat(config,previous,checkpoint) {
+  function effectiveOptions(config) {
     const data={...config.legacy?.options,...managed};
     for(let i=1;i<=+(data.numSets ?? initial.numSets);i++) data['timerId'+i] ??= (gGotOptions?gOptions:initial)['timerId'+i];
     cleanOptions(data);
+    return data;
+  }
+  function compat(config,previous,checkpoint) {
+    const data=effectiveOptions(config);
     // Pre-upgrade keys remain for the classic tools. Local policy is the
     // authority; remote settings are imported through review, never auto-run.
     data.sync=false;
@@ -102,6 +106,10 @@ async function bootWebsite() {
     const td=gOptions['timedata'+n];
     return {start:td[0]*1000,total:td[1]*1000};
   }
+  async function restartStatistics(ids,time) {
+    await restartClassicStatistics(ids,time);
+    gWebsite.repo.restartRetiredStatistics(ids,time);
+  }
   function budget(rule,time) {
     const n=fallbackSet(rule);
     if(n===undefined) return null;
@@ -137,8 +145,8 @@ async function bootWebsite() {
       if(JSON.stringify(old)!==JSON.stringify(draft.rules.filter(r=>r.legacySet===+n)) || current.sites.some(s=>sites.has(s.id) && JSON.stringify(s)!==JSON.stringify(draft.sites.find(d=>d.id===s.id)))) throw Error('This block set is managed by your administrator.');
     }
   }
-  const api=await connectWebsite(browser,{initial:()=>Object.keys(raw).length?initial:{},options,compile,apply,policy,budget,check,project:compat,managedSets,prepareHosted:prepareHostedLists,
-    classicStatistics,statistics,statisticsView,lockdowns,sample:sampleClassicTime,timers:classicTimerRows,refreshAllowance:refreshClassicAllowance,changeAllowance:changeClassicAllowance,restartStatistics:restartClassicStatistics});
+  const api=await connectWebsite(browser,{initial:()=>Object.keys(raw).length?initial:{},options,compile,apply,policy,effectiveOptions,budget,check,project:compat,managedSets,prepareHosted:prepareHostedLists,
+    classicStatistics,statistics,statisticsView,lockdowns,sample:sampleClassicTime,timers:classicTimerRows,refreshAllowance:refreshClassicAllowance,changeAllowance:changeClassicAllowance,restartStatistics});
   gWebsite=api;refreshMenus();loadSiteLists();return api;
 }
 websiteService().catch(()=>{});

@@ -184,6 +184,110 @@ def editor_cases(w):
     print('PASS blank independent wait stays invalid across draft reload; a real duration saves independently.', flush=True)
 
 
+def import_draft_cases(w):
+    w.settings()
+    primary = w.b.current_window_handle
+    preview(w, backup())
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'), 'initial settings not staged')
+    save(w, 1)
+
+    # A different imported archive is not in the current record or History.
+    # Its native edits must survive an explicit comparison with the latest save.
+    preview(w, backup('Beta', 'beta.example'))
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'), 'replacement not staged')
+    nav(w, 'Beta')
+    amount = '[data-editor-key$="-amount"]'
+    fill(w, amount, '37')
+    second = w.tab(w.root+'website/settings.html')
+    until(lambda:w.text('#view-title')=='Alpha', 'other tab did not load saved configuration')
+    fill(w, amount, '32')
+    save(w, 2)
+    w.b.switch_to_window(primary)
+    until(lambda:'Another version was saved' in w.text('#draft-caption'), 'import conflict not displayed')
+    w.click('#save')
+    w.button('Use this draft against the latest version')
+    until(lambda:w.text('#dialog-title')=='Review retained import' and w.css('#confirm').is_displayed(), 'retained import not offered for explicit review')
+    assert 'Beta' in w.text('#dialog-body')
+    w.click('#confirm [value=cancel]')
+    until(lambda:not w.css('#confirm').is_displayed(), 're-review cancel did not close')
+    nav(w, 'Beta')
+    assert w.css(amount).get_property('value')=='37'
+    assert w.op('load')['workspace']['revision']==2
+    w.settings()
+    until(lambda:'Recovered your unsaved draft' in w.text('#notice'), 'retained import did not survive reload')
+    nav(w, 'Beta')
+    assert w.css(amount).get_property('value')=='37'
+    w.click('#save')
+    w.button('Use this draft against the latest version')
+    until(lambda:w.text('#dialog-title')=='Review retained import' and w.css('#confirm').is_displayed(), 'retained import could not reopen')
+    w.click('#dialog-accept')
+    until(lambda:'Your edits were kept' in w.text('#notice'), 'import comparison not acknowledged')
+    nav(w, 'Beta')
+    assert w.css(amount).get_property('value')=='37'
+    config = save(w, 3)
+    assert config['legacy']['options']['sites1']=='beta.example' and config['rules'][0]['amount']==37
+    print('PASS explicit History re-review preserves edits to an unseen Classic archive after concurrent Save.', flush=True)
+
+    w.b.switch_to_window(second)
+    w.commit(lambda c:c.update(protection=dict(enabled=True, surfaces=['general'], windows=[
+        dict(days=list(range(7)), start='10:00', end='10:06'),
+        dict(days=list(range(7)), start='10:10', end='11:00')
+    ])))
+    w.b.switch_to_window(primary)
+    until(lambda:w.op('load')['workspace']['revision']==4 and 'Loaded the latest settings' in w.text('#notice'), 'General protection not loaded')
+    source = json.loads(w.op('export', includePasswords=True))
+    source['config']['rules'][0]['amount'] = 50
+    preview(w, json.dumps(source))
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'), 'website-only import not staged')
+    first_approval = w.op('status')['importApproval']['importId']
+    source['config']['rules'][0]['amount'] = 55
+    preview(w, json.dumps(source))
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'), 'replacement import not staged')
+    assert w.op('status')['importApproval']['importId']!=first_approval
+    nav(w, 'Beta')
+    assert w.css(amount).get_property('value')=='55'
+    w.click('#discard')
+    w.click('#dialog-accept')
+    until(lambda:'Draft discarded' in w.text('#notice'), 'import draft did not discard')
+    assert 'importApproval' not in w.op('status')
+
+    # Only General is protected. A normal website edit following Discard
+    # must not inherit the General authorization required of a staged import.
+    w.clock(CLOCK.replace(minute=6))
+    until(lambda:'Locked' in w.text('#window-status'), 'General window did not close')
+    nav(w, 'Beta')
+    fill(w, amount, '38')
+    assert w.css('#save').is_enabled()
+    config = save(w, 5)
+    assert config['rules'][0]['amount']==38
+    print('PASS discarding an import permits an ordinary website Save after General closes.', flush=True)
+
+    # Restoring a saved version is also a replacement of the imported draft.
+    w.clock(CLOCK.replace(minute=10))
+    until(lambda:'Editing open' in w.text('#window-status'), 'General window did not reopen')
+    source = json.loads(w.op('export', includePasswords=True))
+    source['config']['rules'][0]['amount'] = 60
+    preview(w, json.dumps(source))
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'), 'second website-only import not staged')
+    nav(w, 'Beta')
+    w.button('History')
+    version = w.b.find_element(By.XPATH, "//article[.//h3[text()='Version 4']]")
+    version.find_element(By.XPATH, ".//button[text()='Restore as draft']").click()
+    w.click('#dialog-accept')
+    until(lambda:'Version staged as a draft' in w.text('#notice'), 'history restore did not stage')
+    assert 'importApproval' not in w.op('status')
+    w.clock(CLOCK.replace(hour=11, minute=0))
+    until(lambda:'Locked' in w.text('#window-status'), 'General window did not close again')
+    config = save(w, 6)
+    assert config['rules'][0]['amount']==37
+    print('PASS restoring History replaces the approved import, even when its archive is unchanged.', flush=True)
+
+
 def challenge_cases(w):
     w.settings()
 
@@ -194,7 +298,7 @@ def challenge_cases(w):
         base = w.op('status')['revision']
         candidate = w.op('inspect-import', text=json.dumps(raw))
         w.op('accept-import', candidate=candidate['candidate'])
-        w.op('commit', base=base, draft=candidate['config'])
+        w.op('commit', base=base, draft=candidate['config'], importId=candidate['candidate'])
         w.settings()
         if w.text('#settings-access') == 'Lock settings':
             w.click('#settings-access')
@@ -251,9 +355,15 @@ def challenge_cases(w):
     unlock(field, fixture_password)
     nav(w, 'Beta')
     assert w.css('[data-editor-key$="-amount"]').get_property('value')=='45'
+    assert 'importApproval' not in w.op('status'), 'locking retained an import approval'
+    w.click('#save')
+    w.button('Review retained import')
+    until(lambda:w.text('#dialog-title')=='Review retained import' and w.css('#confirm').is_displayed(), 'unlock did not require import re-review')
+    w.click('#dialog-accept')
+    until(lambda:'Your edits were kept' in w.text('#notice'), 'retained import not reapproved after unlock')
     config = save(w, revision+1)
     assert config['legacy']['options']['sites1']=='beta.example' and config['rules'][0]['amount']==45
-    print('PASS an edited import survives Lock settings, reauthorization and Save.', flush=True)
+    print('PASS an edited import survives Lock settings, but requires re-review after access is reauthorized.', flush=True)
 
     salt = b'fixture-salt-123'
     native_password = 'different-disposable-credential'
@@ -273,7 +383,7 @@ def transfer_cases(w):
                blockURL2='delayed.html?$S&$U', delayFirst2=True, delayFirstMode2='0', delaySecs2='30', activeBlock2=True)
     plan = w.op('inspect-import', text=json.dumps(raw))
     w.op('accept-import', candidate=plan['candidate'])
-    w.op('commit', base=0, draft=plan['config'])
+    w.op('commit', base=0, draft=plan['config'], importId=plan['candidate'])
     config = w.settings()['workspace']['config']
     delay = next(r for r in config['rules'] if r.get('legacyEntry'))
     budget = next(r for r in config['rules'] if r['kind']=='budget')
@@ -298,6 +408,8 @@ def transfer_cases(w):
     until(lambda:w.text('#blockSetName1')=='unsaved Classic name', 'Classic tab title did not settle')
     w.click('#tabGeneral a')
     until(lambda:w.css('#exportOptionsSync').is_displayed(), 'Classic General did not show Sync controls')
+    assert not w.b.find_elements(By.CSS_SELECTOR, '#syncStorage, #autoExportSync')
+    assert 'Saving changes updates this profile only' in w.text('#syncOpts2')
 
     def open_sync(button, title):
         handles = set(w.b.window_handles)
@@ -328,6 +440,37 @@ def transfer_cases(w):
     assert w.css('#setName1').get_property('value')=='unsaved Classic name'
     print('PASS Classic Sync reviews and restores native rules and website-edited allowances without overwriting the Classic draft.', flush=True)
 
+    flat = dict(numSets='1', sites1='old-sync.example', setName1='Recovered Classic list', limitMins1='10', limitPeriod1='3600', sitesURL1='data:text/plain,fetched.example',
+                sites2='removed.example', timedata1=[0, 999], unrelated='keep')
+    w.api('await api.storage.sync.clear(); await api.storage.sync.set(JSON.parse(args[0]));', json.dumps(flat))
+    open_sync('#importOptionsSync', 'Review synced settings')
+    assert 'Recovered Classic list' in w.text('#dialog-body')
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'), 'Old Classic backup was not staged for review')
+    assert w.op('load')['workspace']['revision']==4
+    recovered = save(w, 5)
+    assert recovered['legacy']['options']['sites1']=='old-sync.example'
+    assert 'sites2' not in recovered['legacy']['options']
+    print('PASS installed Classic opens a pre-redesign flat Sync backup and applies it only after Save.', flush=True)
+
+    # A hosted option survives Classic's form reload; a refresh is one-shot.
+    # Use a deterministic Firefox fetch, not an external service.
+    w.b.navigate(w.root+'options.html')
+    until(lambda:w.css('#setName1').is_displayed() and w.css('#setName1').get_property('value')==flat['setName1'], 'Classic did not open the recovered set')
+    def open_hosted_options():
+        if w.css('#fullOpts1').is_displayed():
+            w.click('#fullOpts1')
+        if not w.css('#refreshHosted1').is_displayed():
+            w.click('#showAdvOpts1')
+        until(lambda:w.css('#refreshHosted1').is_displayed(), 'Classic advanced options did not open')
+    open_hosted_options()
+    w.click('#refreshHosted1');w.click('#saveOptions')
+    until(lambda:w.op('classic-read')['options']['sites1']=='fetched.example', 'explicit refresh skipped the unchanged URL')
+    until(lambda:w.css('#sites1').is_displayed() and w.css('#sites1').get_property('value')=='fetched.example', 'Classic did not reload the refreshed list')
+    open_hosted_options()
+    until(lambda:w.css('#refreshHosted1').is_displayed() and not w.css('#refreshHosted1').get_property('checked'), 'refresh choice did not reset')
+    print('PASS Classic refresh button fetched an unchanged source and reset without becoming automatic.', flush=True)
+
 
 def recovery_cases(w, xpi):
     w.settings()
@@ -335,7 +478,7 @@ def recovery_cases(w, xpi):
                times1='1200-1230', days1=127, prevOpts1=True, prevGenOpts1=True, activeBlock1=True)
     candidate = w.op('inspect-import', text=json.dumps(raw))
     w.op('accept-import', candidate=candidate['candidate'])
-    w.op('commit', base=0, draft=candidate['config'])
+    w.op('commit', base=0, draft=candidate['config'], importId=candidate['candidate'])
     # Seed the on-disk representation that the old validator accepted in
     # this disposable profile: the only native window is inside a scheduled
     # Classic General lock. Keep its actual usage record/revision intact.
@@ -398,7 +541,7 @@ def recovery_cases(w, xpi):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firefox', required=True)
-    cases = {'editor': editor_cases, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases}
+    cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases}
     parser.add_argument('--case', choices=[*cases, 'both', 'all'], default='all')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:

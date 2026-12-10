@@ -252,6 +252,29 @@ for(const mode of ['password','code']) test(`hosted list save and close keep ${m
   assert.equal(p.api.repo.status(99).challenge.mode,mode);
 });
 
+for(const mode of ['password','code']) test(`authorized Classic ${mode} session can refresh an unchanged list without a second revision for identical contents`,async t=>{
+  clock(t);
+  const url='https://lists.example/saved',saved=profile({numSets:'1',sites1:'old.example',sitesURL1:url,
+    oa:mode==='password'?'1':'2',password:'fixture-password'});
+  const p=await launch(t,saved,[]);
+  p.requests[0].reply('unattended.example');await p.flushHosted();
+  assert.equal(saved.sites1,'old.example');
+  const refresh=()=>p.send({type:'website-settings',op:'classic-save',base:p.api.repo.revision(),options:p.context.gOptions,refreshIds:[saved.timerId1]},'options.html');
+  await assert.rejects(refresh(),/Unlock website settings/);
+  assert.equal(p.requests.length,1);
+  const auth=await p.send({type:'website-settings',op:'load'},'website/settings.html');
+  await p.send({type:'website-settings',op:'unlock',value:mode==='password'?'fixture-password':auth.challenge.code},'website/settings.html');
+  const base=p.api.repo.revision();
+  for(let i=1;i<=2;i++) {
+    const pending=refresh();await new Promise(setImmediate);
+    assert.equal(p.requests[i].url,url);
+    p.requests[i].reply('refreshed.example');await pending;
+    assert.equal(p.api.repo.revision(),base+1);
+    assert.equal(saved.sites1,'refreshed.example');
+    assert.ok(new RegExp(saved.blockRE1).test('https://refreshed.example/'));
+  }
+});
+
 test('hosted list save rechecks authorization when the protected editor locks during fetch',async t=>{
   clock(t);
   const saved=profile({numSets:'1',sites1:'old.example',sitesURL1:'https://lists.example/a',oa:'1',password:'fixture-password'}),p=await launch(t,saved,[]);

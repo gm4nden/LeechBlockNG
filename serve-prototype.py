@@ -5,6 +5,12 @@ from pathlib import Path
 
 
 class PreviewHandler(SimpleHTTPRequestHandler):
+    def translate_path(self, path):
+        # The installed and standalone editors share Classic's schedule parser.
+        if path.partition('?')[0] == '/common.js':
+            return str(Path(self.directory).parent / 'common.js')
+        return super().translate_path(path)
+
     def send_head(self):
         path, separator, query = self.path.partition('?')
         # Existing tabs may reuse old root-level modules without contacting the server.
@@ -14,7 +20,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             self.send_header('Location', '/settings/' + separator + query)
             self.end_headers()
             return None
-        if not path.startswith('/settings/'):
+        if path != '/common.js' and not path.startswith('/settings/'):
             self.send_error(404)
             return None
         self.path = self.path.removeprefix('/settings')

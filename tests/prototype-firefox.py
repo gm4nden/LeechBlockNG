@@ -5,8 +5,9 @@ The driver creates a disposable profile; the server serves only the prototype.
 import argparse
 import hashlib
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+import runpy
 from threading import Thread
 
 from marionette_driver import By
@@ -15,9 +16,12 @@ from marionette_driver.marionette import Marionette
 from marionette_driver.wait import Wait
 
 
-class QuietHandler(SimpleHTTPRequestHandler):
+PreviewHandler = runpy.run_path(str(Path(__file__).resolve().parents[1]/'serve-prototype.py'))['PreviewHandler']
+
+
+class QuietHandler(PreviewHandler):
     def do_GET(self):
-        if self.path == '/test-blocklist.txt':
+        if self.path == '/settings/test-blocklist.txt':
             body=b'example.test\n+example.test/work/*\n'
             self.send_response(200);self.send_header('Content-Type','text/plain');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
         else:
@@ -641,7 +645,8 @@ def upgraded_history(browser, url):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--firefox',required=True);parser.add_argument('--screenshots',type=Path);args=parser.parse_args()
+    parser.add_argument('--firefox',required=True);parser.add_argument('--screenshots',type=Path)
+    parser.add_argument('--cold-start',action='store_true');args=parser.parse_args()
     root=Path(__file__).resolve().parents[1]/'prototype'
     # Separate HTTP origins keep the planner's saved versions out of the existing revision walkthrough.
     handler=partial(QuietHandler,directory=str(root))
@@ -651,9 +656,18 @@ def main():
         browser=Marionette(bin=args.firefox,port=0,headless=True,gecko_log='-')
         try:
             cap=browser.start_session();print('Firefox',cap['browserVersion']);browser.set_window_rect(width=1280,height=960)
-            planner_walkthrough(browser,f'http://127.0.0.1:{planner_server.server_port}/',args.screenshots)
-            walkthrough(browser,f'http://127.0.0.1:{server.server_port}/',args.screenshots)
-            upgraded_history(browser,f'http://localhost:{server.server_port}/')
+            origin=f'http://127.0.0.1:{server.server_port}/'
+            browser.navigate(origin)
+            Wait(browser, timeout=10).until(lambda _: browser.find_element(By.ID,'view-title').text=='YouTube')
+            assert browser.get_url()==origin+'settings/'
+            assert browser.find_element(By.CSS_SELECTOR,'[data-editor-key=yt-short-amount]').get_property('value')=='40'
+            browser.find_element(By.XPATH,"//nav[@id='sections']/button[text()='History']").click()
+            assert browser.find_element(By.ID,'content').is_displayed()
+            print('PASS cold /settings/ load: selected YouTube, rendered the 40-minute limit, and opened History.',flush=True)
+            if not args.cold_start:
+                planner_walkthrough(browser,f'http://127.0.0.1:{planner_server.server_port}/settings/',args.screenshots)
+                walkthrough(browser,origin+'settings/',args.screenshots)
+                upgraded_history(browser,f'http://localhost:{server.server_port}/settings/')
         finally:
             browser.cleanup();server.shutdown();planner_server.shutdown()
 

@@ -99,7 +99,7 @@ const GENERAL_OPTIONS = {
 	// def: default value, id: form element identifier (see options.html)
 	simplified: { type: "boolean", def: true, id: null }, // default: show simplified options
 	numSets: { type: "string", def: "6", id: "numSets" }, // default: 6 block sets
-	sync: { type: "boolean", def: false, id: "syncStorage" }, // default: use local storage
+	sync: { type: "boolean", def: false, id: null }, // retained for pre-redesign profiles
 	theme: { type: "string", def: "", id: "theme" }, // default: light theme
 	customStyle: { type: "string", def: "", id: "customStyle" }, // default: no custom style
 	oa: { type: "string", def: "0", id: "optionsAccess" }, // default: no password or code
@@ -136,7 +136,7 @@ const GENERAL_OPTIONS = {
 	allowLBWebsite: { type: "boolean", def: true, id: "allowLBWebsite" }, // default: enabled
 	diagMode: { type: "boolean", def: false, id: "diagMode" }, // default: disabled
 	exportPasswords: { type: "boolean", def: false, id: "exportPasswords" }, // default: disabled
-	autoExportSync: { type: "boolean", def: true, id: "autoExportSync" }, // default: enabled
+	autoExportSync: { type: "boolean", def: true, id: null }, // historical backup preference, not an active control
 	lockdownHours: { type: "string", def: "", id: null }, // default: blank
 	lockdownMins: { type: "string", def: "", id: null }, // default: blank
 };

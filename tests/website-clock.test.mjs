@@ -14,12 +14,12 @@ const rule = (id,kind,details) => ({id,name:id,kind,enabled:true,members:[id],sc
 const config = (rules,protection={enabled:false,windows:[],surfaces:[]}) => ({sites:rules.map(r=>site(r.id)),rules,protection});
 const open = (engine,id) => engine.apply({type:'open',site:id,tab:id,url:`https://${id}.example/`,focused:true});
 const gateURL = 'moz-extension://test/website/gate.html';
-function clockFixture(wall,urls) {
+function clockFixture(wall,urls,os='linux') {
   let monotonic = 0;
-  const tabs = new Map(urls.map((url,index) => [index+1,{id:index+1,url,title:'Test page',windowId:1,active:index===0,audible:false,incognito:false,mutedInfo:{muted:false}}]));
+  const tabs = new Map(urls.map((url,index) => [index+1,{id:index+1,url,title:'Test page',windowId:1,active:index===0,audible:false,incognito:false,status:'complete',mutedInfo:{muted:false}}]));
   const handlers = new Set();
   const browser = {
-    runtime:{getURL:path=>`moz-extension://test/${path}`,onMessage:{addListener:fn=>handlers.add(fn),removeListener:fn=>handlers.delete(fn)}},
+    runtime:{getURL:path=>`moz-extension://test/${path}`,getPlatformInfo:async()=>({os}),onMessage:{addListener:fn=>handlers.add(fn),removeListener:fn=>handlers.delete(fn)}},
     tabs:{query:async()=>[...tabs.values()].map(t=>({...t})),update:async(id,change)=>{
       const next={...tabs.get(id),...change}; tabs.set(id,next);return {...next};
     },sendMessage:async()=>undefined,remove:async id=>tabs.delete(id)},
@@ -212,6 +212,30 @@ test('sleep with a paused monotonic clock expires rolling usage and cancels a fo
   assert.equal(live.snapshot().usage.countedMinutes,2/60);
 });
 
+test('Windows uses monotonic elapsed time for a large forward wall correction, but still detects sleep',async t=>{
+  const cfg=config([
+    rule('wait','entry',{seconds:60,requireFocus:true,autoStart:false,autoContinue:true}),
+    rule('usage','budget',{method:'rolling',period:2,amount:1}),
+    rule('schedule','block',{schedule:[{days:[1],start:'11:00',end:'12:00'}]}),
+  ]);
+  const f=clockFixture(time('10:00'),['https://wait.example/','https://usage.example/','https://schedule.example/'],'win');
+  const live=createEnforcement(f.browser,{...f.options,sleepCutoffMs:5000});
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  await f.gateAction(1,'start');
+  f.step(1000);await live.flush();
+  f.step(1000,60*minute);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,58);
+  assert.equal(live.snapshot().usage.budgets[0].spent,2/60);
+  assert.equal(live.snapshot().schedule.state,'blocked','civil schedules still use the corrected clock');
+  assert.equal(live.checkpoint().elapsedTime,time('10:00:02'));
+
+  f.step(60*minute);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).state,'click','Windows monotonic sleep cancels the focused wait');
+  assert.equal(live.snapshot().usage.budgets[0].spent,0);
+  assert.equal(live.snapshot().usage.countedMinutes,2/60);
+});
+
 test('small forward and backward clock corrections retain elapsed usage and correct civil schedules',async t=>{
   const cfg=config([
     rule('wait','entry',{seconds:60,autoStart:true,autoContinue:true,requireFocus:true}),
@@ -257,6 +281,143 @@ test('common gate opening considers replenishment and a website that is not yet 
   assert.equal((await f.gateAction(1,'status')).state,'blocked');
   f.step(1000);await live.flush();
   assert.equal(f.tabs.get(1).url,sharedURL);
+});
+
+for (const sameSite of [false,true]) test(`a common hard-block opening is a lower bound with a pending ${sameSite?'same-site':'overlapping'} entry wait`,async t=>{
+  const cfg=overlapConfig([
+    rule('block','block',{schedule:[band('09:00','10:00')]}),
+    rule('entry','entry',{seconds:60,autoStart:false,autoContinue:true}),
+  ]);
+  if (sameSite) cfg.rules[1].members=['block'];
+  const f=clockFixture(time('09:30'),[sharedURL]),live=createEnforcement(f.browser,f.options);
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const blocked=await f.gateAction(1,'start');
+  assert.equal(blocked.state,'blocked');
+  assert.equal(blocked.nextTime,time('10:00'));
+  assert.equal(blocked.nextTimeIsLowerBound,true);
+  f.step(30*minute);await live.flush();
+  const click=await f.gateAction(1,'status');
+  assert.equal(click.state,'click');
+  assert.equal(click.waitSeconds,60);
+  await f.gateAction(1,'start');
+  f.step(59_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,1);
+  f.step(1000);await live.flush();
+  assert.equal(f.tabs.get(1).url,sharedURL);
+});
+
+test('an overlapping future cosmetic filter does not delay document return after a hard block',async t=>{
+  const cfg=overlapConfig([
+    rule('hard','block',{schedule:[band('09:00','10:00')]}),
+    rule('cosmetic','block',{schedule:[band('09:45','11:00')]}),
+  ]);
+  Object.assign(cfg.sites[1],{blockAction:'filter',filter:'grayscale'});
+  const f=clockFixture(time('09:30'),[sharedURL]);
+  const filters=[];
+  f.browser.tabs.sendMessage=async(_id,message)=>{
+    if(message.type==='website-filter' && message.filter){filters.push(message.filter);return {accepted:true};}
+  };
+  const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const info=await f.gateAction(1,'status');
+  assert.equal(info.nextTime,time('10:00'));
+  assert.equal(info.nextTimeIsLowerBound,false);
+  f.step(30*minute);await live.flush();
+  assert.equal(f.tabs.get(1).url,sharedURL);
+  assert.equal(live.snapshot().cosmetic.state,'blocked');
+  assert.deepEqual(filters,['grayscale']);
+});
+
+test('an unavailable filter that has fallen back to a navigation gate remains in the common-opening forecast',async t=>{
+  const cfg=overlapConfig([
+    rule('hard','block',{schedule:[band('09:15','10:00')]}),
+    rule('cosmetic','block',{schedule:[band('09:00','11:00')]}),
+  ]);
+  cfg.sites[1].blockAction='filter';
+  // One document cannot receive the filter while the other can. Forecasts
+  // must distinguish the physical fallback gate from a cosmetic response.
+  const f=clockFixture(time('09:05'),[sharedURL,sharedURL]);
+  f.browser.tabs.sendMessage=async(id,message)=>id===2 && message.type==='website-filter'?{accepted:true}:undefined;
+  let live=createEnforcement(f.browser,f.options);
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  assert.equal((await f.gateAction(1,'status')).nextTime,time('11:00'));
+  assert.equal(f.tabs.get(2).url,sharedURL);
+  const gate=f.tabs.get(1).url, checkpoint=live.checkpoint();
+  await live.stop();
+  live=createEnforcement(f.browser,f.options);
+  await live.configure(cfg,{checkpoint});await live.start();
+  assert.equal(f.tabs.get(1).url,gate,'a restored fallback gate does not reopen an unfilterable page');
+  assert.equal((await f.gateAction(1,'status')).nextTime,time('11:00'));
+  f.step(10*minute);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).nextTime,time('11:00'));
+  assert.equal((await f.gateAction(2,'status')).nextTime,time('10:00'));
+  f.step(45*minute);await live.flush();
+  assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
+  assert.equal(f.tabs.get(2).url,sharedURL);
+  f.step(60*minute);await live.flush();
+  assert.equal(f.tabs.get(1).url,sharedURL);
+});
+
+for (const lateTab of [false,true]) test(`an automatic wait ${lateTab?'pauses for a newly opened matching tab':'starts only after every matching tab is gated'}`,async t=>{
+  const cfg=overlapConfig([
+    rule('wait','entry',{seconds:60,autoStart:true,autoContinue:true}),
+    rule('keyword','block'),
+  ]);
+  Object.assign(cfg.sites[1],{keywords:['forbidden'],keywordScope:'text'});
+  const f=clockFixture(time('09:30'),lateTab?[sharedURL]:[sharedURL,sharedURL]);
+  const loadingTab={...f.tabs.get(1),id:2,active:false,status:'loading'};
+  if(!lateTab) f.tabs.set(2,loadingTab);
+  f.browser.tabs.sendMessage=async(id,message)=>{
+    const raw=f.tabs.get(id);
+    if(message.type==='website-page-info') return {url:raw.url,documentId:String(id),referrer:'',
+      ...(raw.status==='complete'?{title:raw.title,text:'Ordinary article'}:{})};
+  };
+  const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
+  if(lateTab){
+    f.step(10_000);await live.flush();
+    f.tabs.set(2,loadingTab);await live.flush();
+  }
+  const remaining=lateTab?50:60;
+  assert.equal(f.tabs.get(2).url,sharedURL);
+  assert.equal(live.snapshot().wait.waitSeconds,remaining);
+  f.step(120_000);await live.flush();
+  assert.equal(f.tabs.get(2).url,sharedURL,'body evidence is still being collected');
+  assert.equal(live.snapshot().wait.waitSeconds,remaining,'visible access is not credited as waiting');
+  f.tabs.get(2).status='complete';await live.flush();
+  assert.ok(f.tabs.get(2).url.startsWith(gateURL+'#'));
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,remaining);
+  f.step(remaining*1000-1000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,1);
+  f.step(1000);await live.flush();
+  assert.equal(f.tabs.get(1).url,sharedURL);
+  assert.equal(f.tabs.get(2).url,sharedURL);
+});
+
+for (const legacyEntry of [false,true]) test(`${legacyEntry?'converted Classic':'native'} automatic waits cannot count an unfinished gate navigation`,async t=>{
+  const cfg=config([rule('wait','entry',{legacyEntry,seconds:60,autoStart:true,autoContinue:true})]);
+  const target='https://wait.example/';
+  const f=clockFixture(time('09:30'),[target]);
+  const update=f.browser.tabs.update;
+  f.browser.tabs.update=async(id,patch)=>{
+    // The browser only interrupts access once tabs.update succeeds. The
+    // event that requested it can have a much earlier timestamp.
+    if(patch.url?.startsWith(gateURL+'#')) f.step(120_000);
+    return update(id,patch);
+  };
+  const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
+  const info=await f.gateAction(1,'status');
+  assert.equal(info.state,'waiting');
+  assert.equal(info.waitSeconds,60);
+  f.step(59_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,1);
+  f.step(1000);await live.flush();
+  assert.equal(f.tabs.get(1).url,target);
 });
 
 test('the gate reports unknown access if the combined schedules have no common opening',async t=>{

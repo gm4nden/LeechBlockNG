@@ -63,6 +63,20 @@ function optionDefinition(key) {
   return null;
 }
 
+// Classic Firefox Sync stored each option separately. Old saves merged keys,
+// so a reduced set count can leave stale numbered slots in the same storage.
+export function classicSyncBackup(items) {
+  if (!own(items,'numSets') || !own(items,'sites1')) return null;
+  const keys=Object.keys(items).filter(key=>optionDefinition(key)).sort();
+  const options={};
+  for (const key of keys) {
+    const index=/\d+$/.exec(key);
+    if (timeKey(key) || index && (+index[0]>Number(items.numSets) || DERIVED.includes(key.slice(0,index.index)))) continue;
+    options[key]=items[key];
+  }
+  return {keys,text:JSON.stringify(options)};
+}
+
 function optionValue(value, key, definition, source) {
   const type = definition.type;
   if (type === 'array') {
@@ -130,7 +144,7 @@ function priorSet(options, set, previous, used, exact, namedOnly) {
     if (UUID.test(id ?? '') && !used.has(id.toLowerCase()) && fingerprint(previous, old, exact) === key) matches.push(old);
   }
   const name = options[`setName${set}`] ?? '';
-  const named = name ? matches.filter(old => previous[`setName${old}`] === name) : [];
+  const named = matches.filter(old => (previous[`setName${old}`] ?? '') === name);
   if (named.length === 1) return named[0];
   if (namedOnly) return null;
   if (matches.length === 1) return matches[0];
@@ -193,8 +207,8 @@ function normalizeLegacy(input, source, previous, notices) {
     }
     ids.add(id.toLowerCase());
   }
-  // Match named originals across the entire backup before assigning
-  // anonymous matches. A copy appearing first must not inherit their usage.
+  // Match unique names (including the default empty name) across the entire
+  // backup before using an unnamed positional match.
   for (const [exact,namedOnly] of [[true,true],[false,true],[true,false]]) {
     for (let set = 1; set <= count; set++) {
       const key = `timerId${set}`;
@@ -285,7 +299,17 @@ function getTimedata(input, set, now, options, source) {
   if (result[8] < current) result[8] = 0;
   return result;
 }
-function projection(options, set, timedata, now) {
+// Compare only the controls that changed the conversion decision between
+// format-v1 writers. Unrelated Classic edits must not discard already
+// installed website edits; a new change to these controls is reviewed afresh.
+function earlierDelayPolicy(options, set) {
+  if (!/^(?:\w+\/)?delayed\.html\?\$S&\$U$/.test(options[`blockURL${set}`])) return null;
+  const active = options[`activeBlock${set}`], warning = Number(options.warnSecs || 0);
+  const times = cleanTimePeriods(options[`times${set}`]), days = options[`days${set}`];
+  if (active && !(warning > 0 && (times !== ALL_DAY || !days.every(Boolean)))) return null;
+  return JSON.stringify([active,warning,options.warnImmediate,times,days]);
+}
+function projection(options, set, timedata, now, previousDelays = false) {
   const get = key => options[`${key}${set}`];
   const tokens = get('sites').trim().split(/\s+/).filter(token => token && !token.startsWith('#'));
   const patterns = [...new Set(tokens.filter(token => !/^[+>~]/.test(token)))];
@@ -313,10 +337,10 @@ function projection(options, set, timedata, now) {
   if (get('applyFilter') || get('closeTab') || get('minBlock') || get('reloadSecs') || get('addHistory') || get('customMsg') || get('allowOverride') || get('passwordRequire') !== '0' || get('passwordSetSpec') || (!block && !delay)) return reason('Custom block actions, password admission or override behavior are retained in the original engine.');
   if (!days.length || get('conjMode') && (!times || !hasLimit) || !times && !hasLimit || !!get('limitMins') !== !!get('limitPeriod')) return reason('Incomplete or inactive blocking conditions are retained without enabling a restriction.');
   if (delay && (hasLimit || !get('delayFirst') || get('delayFirstMode') !== '0' || get('delayAllowMins'))) return reason('Per-page, per-set, limited-time or budget-triggered delay requires the original delay evaluator.');
-  if (!get('activeBlock')) return reason('Navigation-only (non-immediate) blocking is retained in the original engine.');
+  if (!get('activeBlock') && (!previousDelays || !delay)) return reason('Navigation-only (non-immediate) blocking is retained in the original engine.');
   const warningSeconds = Number(options.warnSecs || 0);
   if (warningSeconds > 86400 && (!options.warnImmediate || get('activeBlock'))) return reason('Advance warning exceeds the website editor range.');
-  if (delay && warningSeconds > 0 && (times !== '0000-2400' || days.length !== 7)) return reason('Advance warnings for scheduled delay are retained in the original evaluator.');
+  if (!previousDelays && delay && warningSeconds > 0 && (times !== '0000-2400' || days.length !== 7)) return reason('Advance warnings for scheduled delay are retained in the original evaluator.');
   const siteBasis = basis(options,set);
   const site = {patterns,exceptions,basis:siteBasis,legacyMatch:true,matchSubdomains:options.matchSubdomains,ignoreHash:get('ignoreHash'),legacyAllowLBWebsite:options.allowLBWebsite};
   if (warningSeconds > 0 && warningSeconds <= 86400 && (!options.warnImmediate || get('activeBlock'))) site.warningSeconds = warningSeconds;
@@ -550,16 +574,31 @@ function usageSeed(rule, data, options, now) {
 
 /** A pure, retryable projection. Only profile migration supplies usage seeds. */
 export function migrateLegacy(input, {source='profile',now=Date.now(),previous}={}) {
+  return projectLegacy(input,{source,now,previous});
+}
+
+function projectLegacy(input, {source,now,previous}, previousProjection = false) {
   if (source === 'options' || source === 'import') source = 'options-only';
   if (!['profile','options-only','normalized'].includes(source) || !Number.isFinite(now)) error('Invalid migration source or time.');
   const notices = [];
   const options = normalizeLegacy(input,source,previous,notices);
   const config = initialConfig();
   const seeds = {}, reasons = {}, candidates = [], meaningful = [];
+  // Already installed website rules keep their projection across unrelated
+  // Classic saves. Their archive supplies the original delay policy to the
+  // native evaluator, without replacing any website-authored values.
+  const old = previousConfig(previous), grandfathered = new Map();
+  if (source === 'profile' && old?.legacy?.options) for (const rule of old.rules) {
+    if (!rule.legacySet) continue;
+    const policy = earlierDelayPolicy(old.legacy.options,rule.legacySet);
+    if (policy !== null) grandfathered.set(rule.id,policy);
+  }
   const count = Number(options.numSets || 0);
   for (let set = 1; set <= count; set++) {
     const data = getTimedata(input,set,now,options,source);
-    const candidate = projection(options,set,data,now);
+    const oldPolicy = grandfathered.get(`legacy-rule-${options[`timerId${set}`].toLowerCase()}`);
+    const previousDelay = previousProjection || oldPolicy !== undefined && oldPolicy === earlierDelayPolicy(options,set);
+    const candidate = projection(options,set,data,now,previousDelay);
     if (candidate.empty) continue;
     meaningful.push(set);
     if (candidate.reason) reasons[set] = candidate.reason;
@@ -735,7 +774,19 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false}={}
     const original = migrateLegacy(config.legacy.options,{source:'normalized',previous,now});
     const eligible = new Set(original.config.legacy.converted);
     const converted = new Set(config.legacy.converted);
-    if (converted.size !== config.legacy.converted.length || [...converted].some(set => !eligible.has(set))) error('Invalid legacy conversion identity.');
+    // Format v1 was also written by a build that converted navigation-only
+    // entry delays and scheduled entry delays with advance warnings. Validate
+    // those identities against its actual projection, not just the new one.
+    const earlier = [...converted].some(set => !eligible.has(set))
+      ? new Set(projectLegacy(config.legacy.options,{source:'normalized',previous,now},true).config.legacy.converted)
+      : new Set();
+    const active = new Set(config.rules.filter(rule => own(rule,'legacySet')).map(rule => rule.legacySet));
+    const count = Number(original.config.legacy.options.numSets || 0);
+    if (converted.size !== config.legacy.converted.length || [...converted].some(set =>
+      !Number.isInteger(set) || set < 1 || set > count ||
+      !eligible.has(set) && !earlier.has(set) &&
+      (active.has(set) || !Array.isArray(config.legacy.sets) || !record(config.legacy.reasons) || !record(config.legacy.members) ||
+        config.legacy.sets.includes(set) || own(config.legacy.reasons,set) || own(config.legacy.members,set)))) error('Invalid legacy conversion identity.');
     const seen = new Set();
     for (const rule of config.rules) if (own(rule,'legacySet')) {
       const set = rule.legacySet;
@@ -743,9 +794,10 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false}={}
       if (!converted.has(set) || seen.has(set) || rule.id !== `legacy-rule-${timer?.toLowerCase()}` || rule.timer?.id.toLowerCase() !== timer?.toLowerCase()) error('Invalid migrated rule identity.');
       seen.add(set);
     }
+    for (const set of active) if (!eligible.has(set) && earlier.has(set))
+      notices.push(`Block set ${set}: Existing website restriction retained with its original delay behavior.`);
     legacySets = [...new Set([...original.legacySets,...eligible].filter(set => !converted.has(set)))].sort((a,b) => a-b);
-    const reasons = {...original.config.legacy.reasons};
-    for (const set of legacySets) reasons[set] ??= 'This set remains in the original engine.';
+    const reasons = Object.fromEntries(legacySets.map(set => [set,original.config.legacy.reasons[set] ?? 'This set remains in the original engine.']));
     const members = associateLegacySets(original.config.legacy.options,config,legacySets);
     config.legacy = {options:original.config.legacy.options,sets:legacySets,converted:[...converted],order:config.rules.filter(rule => own(rule,'legacySet')).map(rule => rule.id),reasons,members};
     for (const set of legacySets) notices.push(`Block set ${set}: ${reasons[set]}`);

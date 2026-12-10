@@ -340,6 +340,26 @@ test('a duplicate from an older file gets independent identity rather than reusi
   assert.deepEqual(seeds,{});
 });
 
+test('a uniquely unnamed pre-ID set keeps its own usage even when it moves into a named duplicate slot', () => {
+  const fields = {sites:'media.example',limitMins:'20',limitPeriod:'1800'};
+  const previous = migration(optionsFor(2,[
+    {...fields,setName:'Copy',timerId:timerId(1)},
+    {...fields,timerId:timerId(2)},
+  ])).config;
+  const copy = bySet(previous,1), unnamed = bySet(previous,2);
+  const engine = createEngine(previous,{start:NOW,seeds:{[copy.id]:{spent:12},[unnamed.id]:{spent:7}}});
+  for (const name of [undefined,'']) {
+    const input = optionsFor(1,[{...fields,...(name === undefined ? {} : {setName:name})}]);
+    for (const backup of [asLegacyText(input),JSON.stringify(asLegacyExport(input))]) {
+      const {config,seeds} = parseImport(backup,{previous,now:NOW});
+      assert.deepEqual(seeds,{});
+      assert.equal(bySet(config,1).id,unnamed.id);
+      assert.equal(bySet(config,1).timer.id,unnamed.timer.id);
+      assert.equal(engine.reconfigure(config).seeds()[unnamed.id].spent,7);
+    }
+  }
+});
+
 test('Classic saves retain spent identities for old backups resolved against actual local options', () => {
   const input = optionsFor(1,[{setName:'Media',sites:'media.example',limitMins:'10',limitPeriod:'1800',timerId:timerId(1)}]);
   const current = migration(input).config;

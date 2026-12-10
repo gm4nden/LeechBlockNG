@@ -8,13 +8,19 @@ import {createSyncTransfer} from '../website/sync.mjs';
 import {migrateLegacy,parseImport,exportSettings} from '../website/migration.mjs';
 
 const at=(h,m=0,s=0)=>new Date(2026,11,7,h,m,s).getTime();
-async function profile(seed=sampleConfig(),saved={},classicBudget){
+async function profile(seed=sampleConfig(),saved={},classicBudget,{classicStatistics,seeds={'yt-short':{spent:35}}}={}){
   let instant=at(10,5),engine,refuse=false,delay=null;
   const storage={get:async()=>structuredClone(saved),set:async patch=>{if(refuse) throw Error('Disk full');Object.assign(saved,structuredClone(patch));}};
   const live={configure(c,{checkpoint}){engine=createEngine(c,{start:Math.max(instant,checkpoint.time),checkpoint});},snapshot:()=>engine.snapshot(),checkpoint:()=>engine.checkpoint(),seeds:()=>engine.seeds(),async transaction(work){engine.advanceTo(Math.max(instant,engine.time));if(delay) await delay();const next=await work(engine.checkpoint());engine=engine.reconfigure(next.config,next.checkpoint);}};
-  const repo=createRepository({storage,live,classicBudget,initial:()=>({config:seed,seeds:{'yt-short':{spent:35}}}),clock:()=>instant});
+  const repo=createRepository({storage,live,classicBudget,classicStatistics,initial:()=>({config:seed,seeds}),clock:()=>instant});
   await repo.start();
   const api={repo,saved,set:t=>instant=t,error:v=>refuse=v,wait:f=>delay=f,draft:()=>structuredClone(repo.config()),save:(draft,extra)=>repo.commit({actor:7,base:repo.revision(),draft,...extra})};
+  api.checkpoint=()=>engine.checkpoint();
+  api.restartStatistics=async ids=>{
+    engine.advanceTo(Math.max(instant,engine.time));
+    engine.restartStatistics(ids);repo.restartRetiredStatistics(ids,instant);
+    await repo.persist(engine.checkpoint());
+  };
   return api;
 }
 function change(p,amount) {const c=p.draft();c.rules.find(r=>r.id==='yt-short').amount=amount;return c;}
@@ -68,6 +74,74 @@ test('newly representable classic budgets retain profile counters, without repla
   assert.ok(data.liveSites[copy.members[0]].budgets.some(b=>b.id===copy.id));assert.ok(!('tabs' in data.liveSites[copy.members[0]]));
 });
 
+test('deleting a formerly native budget while Classic owns it archives the last sampled usage by timer identity',async()=>{
+  const start=at(10,5), days=Array(7).fill(true);
+  const {config}=migrateLegacy({numSets:'2',
+    sites1:'other.example',times1:'0000-2400',days1:days,activeBlock1:true,
+    sites2:'budget.example',activeBlock2:true,days2:days,limitMins2:'40',limitPeriod2:'7200',rollover2:true},{now:start});
+  const rule=config.rules.find(r=>r.legacySet===2);
+  const initialStat={start:start-86_400_000,total:600_000};
+  const seeds={[rule.id]:{spent:10,carry:2,statistics:initialStat}};
+  let sample;
+  const classicBudget=r=>sample && r.id===rule.id ? {rule:{...r,amount:40,period:120,method:'fixed',legacyPeriod:true,rollover:true},seed:sample.seed}:null;
+  const classicStatistics=r=>sample && r.id===rule.id ? sample.stat:null;
+  const p=await profile(config,{},classicBudget,{classicStatistics,seeds});
+  const demoted=migrateLegacy({...config.legacy.options,countAllowed2:true},{previous:config,now:start}).config;
+  assert.ok(demoted.legacy.sets.includes(2),'the original evaluator takes over this budget');
+  await p.save(demoted);
+  sample={seed:{spent:16,carry:2},stat:{...initialStat,total:960_000}};
+  const moved=migrateLegacy({numSets:'1',timerId1:rule.timer.id,
+    sites1:'budget.example',activeBlock1:true,days1:days,limitMins1:'40',limitPeriod1:'7200',rollover1:true,countAllowed1:true},{previous:demoted,now:start}).config;
+  assert.deepEqual(moved.legacy.sets,[1]);
+  await p.save(moved);
+
+  // The live transaction samples old ownership immediately before the
+  // numbered slot disappears, rather than trusting an earlier preview.
+  p.set(at(10,6));
+  const last={seed:{spent:17,carry:2,trackedCarry:23},stat:{...initialStat,total:1_020_000}};
+  p.wait(()=>{sample=last;});
+  await p.save(migrateLegacy({}).config);
+  sample=null; // the Classic numbered slot is no longer available
+  const restarted=await profile(config,p.saved,classicBudget,{classicStatistics,seeds});
+  restarted.set(at(10,7));
+  const historical=withCurrentAccess(restarted.repo.status(7,true).workspace.versions[0].config,restarted.repo.config());
+  await restarted.save(historical);
+  const restored=restarted.checkpoint();
+  assert.deepEqual(restored.statistics[rule.id],last.stat);
+  assert.equal(restored.budgets[rule.id].spent,17*60_000);
+  assert.equal(restored.budgets[rule.id].carry,2*60_000);
+  assert.equal(restored.budgets[rule.id].legacyTrackedCarry,23*60_000);
+});
+
+test('restarting one retired Statistics row is durable and leaves both allowances untouched',async()=>{
+  const start=at(10,5), days=Array(7).fill(true);
+  const {config}=migrateLegacy({numSets:'2',
+    sites1:'one.example',activeBlock1:true,days1:days,limitMins1:'40',limitPeriod1:'7200',
+    sites2:'two.example',activeBlock2:true,days2:days,limitMins2:'40',limitPeriod2:'7200'},{now:start});
+  const [one,two]=config.rules;
+  const seeds={
+    [one.id]:{spent:10,statistics:{start:start-86_400_000,total:620_000}},
+    [two.id]:{spent:15,statistics:{start:start-172_800_000,total:930_000}},
+  };
+  const p=await profile(config,{},undefined,{seeds});
+  const removed=p.draft(); removed.rules=[];
+  await p.save(removed);
+  assert.equal(p.repo.config().legacy.options.numSets,'2','the numbered Statistics rows still exist');
+  const resetAt=at(10,6);
+  p.set(resetAt);
+  await p.restartStatistics([one.id]);
+
+  const restarted=await profile(config,p.saved,undefined,{seeds});
+  restarted.set(at(10,7));
+  const restored=withCurrentAccess(restarted.repo.status(7,true).workspace.versions[0].config,restarted.repo.config());
+  await restarted.save(restored);
+  const checkpoint=restarted.checkpoint();
+  assert.deepEqual(checkpoint.statistics[one.id],{start:resetAt,total:0});
+  assert.deepEqual(checkpoint.statistics[two.id],seeds[two.id].statistics);
+  assert.equal(checkpoint.budgets[one.id].spent,10*60_000);
+  assert.equal(checkpoint.budgets[two.id].spent,15*60_000);
+});
+
 test('one tab completing a challenge does not authorize a second tab, a context menu, or a locked surface',async()=>{
   const c=sampleConfig();c.protection.accessMode='code';const p=await profile(c);
   const locked=p.repo.status(7,true);assert.equal(locked.workspace,null);await assert.rejects(p.repo.unlock(7,'bad'),/did not match/);
@@ -118,6 +192,30 @@ test('sync stages complete documents and refuses unreviewed replacements',async(
   await b.write(7,two,()=>{});await assert.rejects(a.write(1,one,()=>{}),/Review/);assert.equal(await a.read(1),two);
   assert.equal(Object.keys(records).length,2,'only the head and the one live chunk remain');
   await assert.rejects(a.write(1,'blocked',()=>{throw Error('Locked');}),/Locked/);assert.equal(await b.read(7),two);
+});
+
+test('flat Classic Sync backups are reviewable settings, not usage or stale numbered slots',async()=>{
+  const records={numSets:'1',sites1:'restored.example',setName1:'Reading',activeBlock1:true,limitMins1:'20',limitPeriod1:'3600',
+    sites2:'removed.example',passwordSetSpec2:'retired-password',blockRE1:'obsolete',timedata1:[0,999],unrelated:'keep'};
+  const area=syncArea(records), transfer=createSyncTransfer(area);
+  await assert.rejects(transfer.write(7,'replacement',()=>{}),/Review/);
+  const text=await transfer.read(7), staged=parseImport(text);
+  assert.ok(staged.config.sites.some(s=>s.patterns.includes('restored.example')));
+  assert.doesNotMatch(text,/obsolete|timedata|retired-password|removed\.example|unrelated/);
+  await assert.rejects(transfer.write(8,'replacement',()=>{}),/Review/);
+  records.sites1='updated.example';
+  await assert.rejects(transfer.write(7,'replacement',()=>{}),/Review/);
+  assert.match(await transfer.read(7),/updated\.example/);
+  const original=structuredClone(records), set=area.set;
+  area.set=async()=>{throw Error('quota');};
+  await assert.rejects(transfer.write(7,'replacement',()=>{}),/quota/);
+  assert.deepEqual(records,original);
+  area.set=set;
+  await transfer.write(7,'replacement',()=>{});
+  assert.equal(await transfer.read(3),'replacement');
+  assert.equal(records.unrelated,'keep');
+  assert.equal(Object.keys(records).length,3);
+  await assert.rejects(createSyncTransfer(syncArea({sites5:'not a backup'})).read(3),/No website settings/);
 });
 
 test('shrinking an old sync document removes retired data only after the replacement succeeds',async()=>{

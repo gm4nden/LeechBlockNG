@@ -9,6 +9,8 @@ const now = () => new Date(2026,11,10,14,10).getTime();
 const gateURL = 'moz-extension://test/website/gate.html';
 const yt = 'https://www.youtube.com/watch?v=one';
 const other = 'https://www.youtube.com/watch?v=two';
+const thirdRoute = 'https://www.youtube.com/watch?v=three';
+const gateSessionKey = 'website-gate-match-v1';
 const tab = (id,url,options={}) => ({id,url,title:'Test page',windowId:1,active:id===1,audible:false,incognito:false,mutedInfo:{muted:false},...options});
 const gate = url => JSON.parse(decodeURIComponent(url.slice(gateURL.length+1)));
 const fixture = () => {
@@ -73,7 +75,7 @@ function browserFixture(initial) {
       async remove(id) { tabs.delete(id); sessionValues.delete(id); documentIds.delete(id); api.tabs.onRemoved.emit(id,{}); },
       async sendMessage(id,message) {
         const t = tabs.get(id);
-        if (!t || t.url.startsWith(gateURL)) throw Error('no receiver');
+        if (!t || t.url.startsWith(gateURL) || t.url.startsWith('about:reader?')) throw Error('no receiver');
         messages.push({id,...structuredClone(message)});
         if (message.type==='website-pause-media' && t.url===message.url) return [{kind:'video',index:0,seconds:id*37,playing:t.audible}];
         if (message.type==='website-resume-media' || message.type==='website-filter') return {accepted:true};
@@ -81,11 +83,16 @@ function browserFixture(initial) {
       },
     },
     windows:{onFocusChanged:signal(),async getLastFocused() { return {id:1,focused:api.focused}; }},
-    webNavigation:{onBeforeNavigate:signal(),onCommitted:signal(),onHistoryStateUpdated:signal(),onReferenceFragmentUpdated:signal()},
+    webNavigation:{onBeforeNavigate:signal(),onCommitted:signal(),onHistoryStateUpdated:signal(),onReferenceFragmentUpdated:signal(),
+      async getFrame({tabId,frameId}) {
+        if (frameId!==0 || !tabs.has(tabId)) throw Error('no frame');
+        return {url:tabs.get(tabId).url,tabId,...(api.noFrameDocumentId ? {} : {documentId:'frame-'+documentIds.get(tabId)})};
+      },
+    },
     action:{async setTitle(){},async setBadgeText({text,tabId}){badge.set(tabId,text);}},
     focused:true,refuseReopen:false,loadingNavigation:false,tabsById:tabs,sessionValues,updates,messages,badge,
-    change(id,patch) {
-      if (patch.url && patch.url!==tabs.get(id).url) documentIds.set(id,String(++documentSequence));
+    change(id,patch,newDocument=patch.url && patch.url!==tabs.get(id).url) {
+      if (newDocument) documentIds.set(id,String(++documentSequence));
       const t = {...tabs.get(id),...patch}; tabs.set(id,t);
       api.tabs.onUpdated.emit(id,patch,structuredClone(t));
     },
@@ -492,6 +499,50 @@ test('a referrer-only gate restores its decision from the owning tab session and
   assert.equal(api.sessionValues.get(1).size,0);
 });
 
+for (const invalid of [null,'gate fingerprint','selector key','restored destination']) test(`a legacy two-field gate proof survives a restore placeholder${invalid ? ' but not a different '+invalid : ''}`,async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{patterns:[],referrers:['referrer.invalid'],basis:'open'});
+  config.rules=[{id:'referrer-block',kind:'block',name:'Referrer block',enabled:true,members:['youtube'],schedule:config.rules[0].schedule}];
+  const target='https://article.invalid/read';
+  const api=browserFixture([tab(1,target,{referrer:'https://referrer.invalid/start',title:'Private article title',text:'Private article body'})]);
+  const first=await setup(t,config,api);
+  const original=api.tabsById.get(1).url;
+  assert.equal((await api.gateAction(1,'status')).state,'blocked');
+  await first.live.stop();
+  const values=api.sessionValues.get(1);
+  const old=structuredClone(values.get(gateSessionKey));
+  old.matches=old.matches.filter(entry=>entry[2]===true).map(entry=>entry.slice(0,2));
+  assert.equal(old.matches.length,1);
+  if (invalid==='gate fingerprint') old.gateKey='a different gate';
+  if (invalid==='selector key') old.matches[0][1]='a different selector';
+  values.set(gateSessionKey,old);
+  Object.assign(api.tabsById.get(1),{url:'about:blank',referrer:'',status:'loading'});
+  const second=await setup(t,config,api,{checkpoint:first.live.checkpoint()});
+  assert.deepEqual(values.get(gateSessionKey),old);
+  assert.equal(api.tabsById.get(1).url,'about:blank');
+  api.change(1,{url:invalid==='restored destination' ? other : original,status:'complete'});
+  await second.flush();
+  if (invalid) {
+    assert.equal(api.tabsById.get(1).url,invalid==='restored destination' ? other : target);
+    assert.equal(second.live.snapshot().youtube.matchedTabCount,0);
+    assert.equal(values.size,0);
+  } else {
+    assert.equal(api.tabsById.get(1).url,original);
+    assert.equal((await api.gateAction(1,'status')).state,'blocked');
+    assert.deepEqual(values.get(gateSessionKey).matches[0].slice(2),[true,true]);
+    const storage=JSON.stringify([...values]);
+    for (const raw of [target,'referrer.invalid','Private article title','Private article body']) assert(!storage.includes(raw));
+    const updated=structuredClone(config);
+    updated.rules=fixture().rules.filter(rule=>rule.id==='yt-short');
+    await second.live.configure(updated);
+    await second.flush();
+    assert.equal(api.tabsById.get(1).url,target);
+    assert.equal(second.live.snapshot().youtube.matchedTabCount,1);
+    await second.step(30);
+    assert.equal(second.live.snapshot().youtube.budgets[0].balance,39.5);
+  }
+});
+
 test('the underlying article counts in Firefox Reader View and the gate returns to Reader View',async t=>{
   const config=fixture();
   config.sites[0].basis='open';
@@ -652,16 +703,61 @@ test('an overlapping referrer exemption survives a gate and restart, but not a n
   assert.equal(api.tabsById.get(1).url,yt);
   assert.equal(api.tabsById.get(1).referrer,'');
   assert.equal(second.live.snapshot().exempt.tabCount,0);
+  api.navigate(1,other,true);
+  api.navigate(1,thirdRoute,true);
+  await second.flush();
+  assert.equal(api.tabsById.get(1).url,thirdRoute);
+  assert.equal(second.live.snapshot().exempt.tabCount,0);
   const updated=structuredClone(config);
   updated.rules.find(rule=>rule.kind==='entry').enabled=false;
   await second.live.configure(updated);
   await second.live.stop();
   const third=await setup(t,updated,api,{start:second.clock(),checkpoint:second.live.checkpoint()});
-  assert.equal(api.tabsById.get(1).url,yt);
+  assert.equal(api.tabsById.get(1).url,thirdRoute);
   assert.equal(third.live.snapshot().exempt.tabCount,0);
-  api.navigate(1,yt); await third.flush();
+  api.navigate(1,thirdRoute); await third.flush();
   assert.equal((await api.gateAction(1,'status')).state,'blocked');
   assert.equal(third.live.snapshot().exempt.tabCount,1);
+});
+
+for (const ordering of ['late old reply','early new reply','loading without before notification']) test(`a same-address reload accepts the new body metadata and rejects the replaced document (${ordering})`,async t=>{
+  const early=ordering!=='late old reply';
+  const config=fixture();
+  Object.assign(config.sites[0],{keywords:['matchphrase'],keywordScope:'text',basis:'open'});
+  config.rules=config.rules.filter(rule=>rule.id==='yt-short');
+  const api=browserFixture([tab(1,yt,{status:'complete',title:'Original',text:'not selected'})]);
+  const {live,flush,step}=await setup(t,config,api);
+  const send=api.tabs.sendMessage;
+  const old=await send(1,{type:'website-page-info',url:yt,text:true});
+  let replyOld=!early;
+  api.tabs.sendMessage=(id,message)=>replyOld&&message.type==='website-page-info' ? old : send(id,message);
+  assert.equal(live.snapshot().youtube.matchedTabCount,0);
+  const detail={tabId:1,frameId:0,url:yt};
+  if (ordering!=='loading without before notification') api.webNavigation.onBeforeNavigate.emit(detail);
+  api.change(1,{status:'loading',title:'Loading'},true);
+  // The new receiver is already ready when the queued loading notification
+  // requests metadata, even though the commit callback has not run yet.
+  Object.assign(api.tabsById.get(1),{status:'complete',title:'Replacement',text:'matchphrase'});
+  if (early) {
+    await flush();
+    assert.equal(live.snapshot().youtube.matchedTabCount,1);
+  }
+  api.webNavigation.onCommitted.emit(detail);
+  await flush();
+  assert.equal(live.snapshot().youtube.matchedTabCount,early?1:0);
+  replyOld=false;
+  api.change(1,{status:'complete'});
+  await flush();
+  assert.equal(live.snapshot().youtube.matchedTabCount,1);
+  replyOld=true;
+  await flush();
+  assert.equal(live.snapshot().youtube.matchedTabCount,1);
+  replyOld=false;
+  await step(30);
+  assert.equal(live.snapshot().youtube.budgets[0].balance,39.5);
+  api.change(1,{text:'different content',title:'Changed'});
+  await flush();
+  assert.equal(live.snapshot().youtube.matchedTabCount,0);
 });
 
 for (const reloadWhileStopped of [false,true]) test(`a returned referrer match retains its budget after restart and expires on ${reloadWhileStopped?'an offline':'a live'} same-URL reload`,async t=>{
@@ -676,7 +772,11 @@ for (const reloadWhileStopped of [false,true]) test(`a returned referrer match r
   await first.step(60); await first.flush();
   assert.equal(api.tabsById.get(1).url,yt);
   assert.equal(api.tabsById.get(1).referrer,'');
-  api.navigate(1,other,true); await first.flush();
+  // The first reply already describes the second route, so the token must
+  // stay pending until a reply matches the latest address.
+  api.navigate(1,other,true);
+  api.navigate(1,thirdRoute,true);
+  await first.flush();
   assert.equal(first.live.snapshot().youtube.matchedTabCount,1);
   await first.live.stop();
   const second=await setup(t,config,api,{start:first.clock(),checkpoint:first.live.checkpoint()});
@@ -684,23 +784,23 @@ for (const reloadWhileStopped of [false,true]) test(`a returned referrer match r
   await second.step(30);
   assert.equal(second.live.snapshot().youtube.budgets[0].balance,39.5);
   if (reloadWhileStopped) await second.live.stop();
-  api.navigate(1,other);
+  api.navigate(1,thirdRoute);
   const third=reloadWhileStopped
     ? await setup(t,config,api,{start:second.clock(),checkpoint:second.live.checkpoint()})
     : second;
   await third.flush();
   assert.equal(third.live.snapshot().youtube.matchedTabCount,0);
-  assert.equal(api.tabsById.get(1).url,other);
+  assert.equal(api.tabsById.get(1).url,thirdRoute);
   assert.equal(api.sessionValues.get(1).size,0);
   if (!reloadWhileStopped) {
     // Firefox can still answer from the replaced document at the same URL
     // while the new content script starts. Do not cache that stale sample.
     const send=api.tabs.sendMessage;
-    const stale=await send(1,{type:'website-page-info',url:other,text:false});
+    const stale=await send(1,{type:'website-page-info',url:thirdRoute,text:false});
     let switching=true;
     api.tabs.sendMessage=(id,message)=>switching&&message.type==='website-page-info' ? stale : send(id,message);
     api.tabsById.get(1).referrer='https://referrer.invalid/new';
-    api.navigate(1,other); await third.flush();
+    api.navigate(1,thirdRoute); await third.flush();
     assert.equal(third.live.snapshot().youtube.matchedTabCount,0);
     switching=false;
     api.change(1,{status:'complete'}); await third.flush();
@@ -719,8 +819,7 @@ test('Firefox Reader View supplied title works on cold start independently of un
   for (const id of ['body','referrer']) config.rules.push({id:id+'-block',kind:'block',name:'Unknown '+id,enabled:true,members:[id],schedule:config.rules[0].schedule});
   const reader='about:reader?url='+encodeURIComponent(yt);
   const api=browserFixture([tab(1,reader,{status:'complete',title:'An article'})]);
-  const send=api.tabs.sendMessage;
-  api.tabs.sendMessage=(id,message)=>api.tabsById.get(id).url===reader ? undefined : send(id,message);
+  // The fixture supplies no content-script receiver inside Reader View.
   const {live,step}=await setup(t,config,api);
   assert.equal(live.snapshot().youtube.matchedTabCount,1);
   assert.equal(live.snapshot().body.matchedTabCount,0);
@@ -729,6 +828,88 @@ test('Firefox Reader View supplied title works on cold start independently of un
   assert.equal(live.snapshot().youtube.budgets[0].balance,.5);
   await step(30);
   assert.equal(gate(api.tabsById.get(1).url).url,reader);
+});
+
+for (const [status,label] of [['loading','New Tab'],['complete',yt],['complete',yt.replace(/^https?:\/\//,'')],['complete','']]) test(`a cold Reader ${status} label ${JSON.stringify(label)} cannot override a title exemption`,async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{keywords:['article'],keywordMode:'allow',keywordScope:'title'});
+  config.rules=[{id:'keyword-block',kind:'block',name:'Non-articles',enabled:true,members:['youtube'],schedule:config.rules[0].schedule}];
+  const reader='about:reader?url='+encodeURIComponent(yt);
+  const api=browserFixture([tab(1,reader,{status,title:label})]);
+  const {live,flush}=await setup(t,config,api);
+  assert.equal(api.tabsById.get(1).url,reader);
+  assert.equal(live.snapshot().youtube.matchedTabCount,0);
+  api.change(1,{status:'complete',title:'An article'});
+  await flush();
+  assert.equal(api.tabsById.get(1).url,reader);
+  api.change(1,{title:'Different subject'});
+  await flush();
+  assert.equal((await api.gateAction(1,'status')).state,'blocked');
+});
+
+for (const identity of ['document ID','legacy Firefox','pending toggle']) test(`returned Reader referrer decisions survive restart using ${identity}`,async t=>{
+  const config=fixture();
+  const [site]=config.sites;
+  config.sites.push({...site,id:'except',name:'Referral exemption',basis:'open',referrers:['referrer.invalid'],referrerMode:'allow'});
+  Object.assign(site,{patterns:[],referrers:['referrer.invalid'],basis:'open'});
+  config.rules=config.rules.filter(rule=>rule.id==='yt-short');
+  Object.assign(config.rules[0],{amount:1,period:2});
+  config.rules.push({...config.rules[0],id:'except-budget',members:['except'],amount:40});
+  const reader='about:reader?url='+encodeURIComponent(yt);
+  const api=browserFixture([tab(1,yt,{status:'complete',isArticle:true,title:'Private article',text:'Private body',referrer:'https://referrer.invalid/private'})]);
+  api.noFrameDocumentId=identity==='legacy Firefox';
+  const first=await setup(t,config,api);
+  api.navigate(1,reader);
+  await first.flush();
+  assert.equal(first.live.snapshot().youtube.matchedTabCount,1);
+  assert.equal(first.live.snapshot().except.matchedTabCount,0);
+  await first.step(60);
+  assert.equal(gate(api.tabsById.get(1).url).url,reader);
+  api.loadingNavigation=true;
+  await first.step(60);
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.equal(api.tabsById.get(1).referrer,'');
+  api.change(1,{status:'complete',isArticle:true});
+  // Stop before any Reader observation if the asynchronous toggle was the
+  // last effect. The saved handoff must not silently drop the restriction.
+  if (identity!=='pending toggle') await first.flush();
+  await first.live.stop();
+  assert.equal(api.tabsById.get(1).url,reader);
+  const values=api.sessionValues.get(1);
+  const proof=values.get(gateSessionKey);
+  assert(proof.readerKey);
+  assert.equal(Boolean(proof.readerDocumentId),identity==='document ID');
+  assert.equal(Boolean(proof.documentId),identity==='pending toggle');
+  const storage=JSON.stringify([...values]);
+  for (const raw of [reader,yt,'referrer.invalid','Private article','Private body']) assert(!storage.includes(raw));
+  // An identical Reader URL in a different tab does not confer its proof.
+  api.open(tab(2,reader,{status:'complete',title:'Private article'}));
+  const second=await setup(t,config,api,{start:first.clock(),checkpoint:first.live.checkpoint()});
+  assert.deepEqual(second.live.snapshot().youtube.tabs.map(t=>t.id),[1]);
+  assert.equal(second.live.snapshot().except.matchedTabCount,identity==='document ID'?0:1);
+  await second.step(30);
+  assert.equal(second.live.snapshot().youtube.budgets[0].balance,.5);
+  if (identity==='document ID') {
+    // A same-address replacement while the background is stopped has a
+    // different browser document identity. Do not reuse that prior proof.
+    await second.live.stop();
+    api.navigate(1,reader);
+    const third=await setup(t,config,api,{start:second.clock(),checkpoint:second.live.checkpoint()});
+    assert.equal(third.live.snapshot().youtube.matchedTabCount,0);
+    assert.equal(values.size,0);
+  } else if (identity==='legacy Firefox') {
+    // On old Firefox, the live navigation event is the only definitive
+    // same-address replacement signal.
+    api.navigate(1,reader);
+    await second.flush();
+    assert.equal(second.live.snapshot().youtube.matchedTabCount,0);
+    assert.equal(values.size,0);
+  } else {
+    api.navigate(1,'about:reader?url='+encodeURIComponent(other));
+    await second.flush();
+    assert.equal(second.live.snapshot().youtube.matchedTabCount,0);
+    assert.equal(values.size,0);
+  }
 });
 
 for (const admission of ['entry','password']) test(`${admission} admission survives unresolved metadata only until a confirmed exit`,async t=>{

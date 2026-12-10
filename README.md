@@ -18,9 +18,13 @@ The private package uses the UI assets from the [official LeechBlock NG 1.8 rele
 
 A fresh install has no website restrictions and no scheduled editing lock. An in-place update keeps the same add-on ID, compatible set and timer identities, counters and explicit protection choices. A delay brought over from Classic still applies separately to each tab and host; a new website entry delay covers the whole visit. Sets that need the original evaluator remain available in **Advanced / Classic settings**.
 
+If Firefox cannot identify an open Reader View article after a restart, LeechBlock keeps its referrer-based restrictions but does not assume a saved exemption still applies. Reopen the article from its referring page to re-establish that exemption.
+
 Settings backups contain rules, not browsing time. Importing a matching rule keeps the time already spent in this profile; it cannot recover time from another profile. Previewing a second backup does not replace an import you have already added to the draft.
 
-Firefox Sync uses the same full settings review in both editors. Opening it from Classic leaves any unsaved Classic edits in their tab. Review the synced version before replacing it; downloading a backup never changes the active rules until you save.
+Firefox Sync backups are manual. **Review settings from Sync** can open an older Classic backup or a full website-settings backup without applying it. **Upload saved settings to Sync** backs up the current profile, not unsaved edits. Review an existing remote backup before replacing it.
+
+To update a hosted list without changing its URL, open its block set in **Advanced / Classic settings**. Choose **Show Full Options** if needed, then **Show Advanced Options → Download this list again when I save**. If the download fails or editing is locked, the last saved list stays active.
 
 Protection applies only to the selected settings and Firefox tabs. It does not make the add-on uninstall-proof. Firefox controls whether an extension can reopen a privileged page or resume media playback; use the supplied reopen or resume instructions when needed.
 

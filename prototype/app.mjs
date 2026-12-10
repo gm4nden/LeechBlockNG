@@ -20,11 +20,15 @@ let liveChallenge, liveReadReason, liveLabel, liveProtectionRecovery, liveNotice
 let updateViewClock, heldDraft, domainReview, credentialWrites=0;
 let store, workspace, draft, base, clock = live ? 0 : initialClock, route = live ? {type:'site',id:null,view:'Rules'} : {type:'site',id:'youtube',view:'Rules'}, saving = false, navKey;
 let bus, unlockedWith = null, lockedRuleIds = new Set();
+let importId=null, liveImportApproval=null, importReviewing=false;
 const saved = () => current(workspace);
 const origin = () => base === workspace.revision ? saved() : withCurrentAccess(workspace.versions.find(v => v.revision === base).config,saved());
 const challengeLocked = () => live ? !workspace : settingsKey(saved().protection) !== null && unlockedWith !== settingsKey(saved().protection);
 const access = () => ({unlockedWith:live && workspace ? settingsKey(saved().protection) : unlockedWith,lockedRuleIds});
 const lockReason = diff => live && diff.some(d=>d.surfaces.some(s=>liveLockedSurfaces.has(s)) || d.entity==='sites' && liveLockedSites.has(d.id)) ? 'These settings are protected now.' : changeLockReason(saved(),clock,liveProtectionRecovery && diff.every(d=>d.entity==='protection') ? [] : diff,access());
+const importDiff=diff=>[{entity:'general',surfaces:['general']},...diff];
+const draftLockReason=diff=>lockReason(importId ? importDiff(diff) : diff);
+const needsImportReview=()=>!!importId && (liveImportApproval?.importId!==importId || liveImportApproval.base!==base);
 const locked = surface => challengeLocked() || liveLockedSurfaces.has(surface) || !(surface==='protection' && liveProtectionRecovery) && !windowState(saved().protection,clock).open && saved().protection.surfaces.includes(surface);
 const siteLocked = id => liveLockedSites.has(id) || saved().rules.some(r=>lockedRuleIds.has(r.id) && r.members.includes(id));
 function refreshRuleLocks() {
@@ -32,18 +36,24 @@ function refreshRuleLocks() {
 }
 function message(text, error = false) { $('notice').textContent=text; $('notice').dataset.error=String(error); }
 function visibleError(e) { message(e.message || String(e),true); }
+function clearImportDraft() {
+	const id=importId;
+	importId=liveImportApproval=null;
+	if(id) return request('discard-import',{importId:id});
+}
 function remember() {
 	if (!workspace) return;
 	try {
-		if (changes(origin(),draft).length) sessionStorage.setItem(sessionKey,JSON.stringify({format:2,base,draft})); else sessionStorage.removeItem(sessionKey);
+		if (changes(origin(),draft).length) sessionStorage.setItem(sessionKey,JSON.stringify({format:2,base,draft,importId}));
+		else {clearImportDraft()?.catch(visibleError); sessionStorage.removeItem(sessionKey);}
 	} catch { message('This tab cannot keep a draft across reload. Keep the tab open until you save.',true); }
 }
 function updateStatus() {
 	if(challengeLocked()) { $('draft-bar').hidden=true; return; }
 	const diff = changes(origin(),draft), modified = diff.length > 0, conflict = base !== workspace.revision;
-	const blocked = modified && lockReason(changes(saved(),draft));
+	const blocked = modified && draftLockReason(changes(saved(),draft));
 	$('draft-status').textContent = modified ? `Unsaved draft · ${diff.length} ${diff.length === 1 ? 'change' : 'changes'}` : '';
-	$('draft-caption').textContent = conflict ? 'Another version was saved. Review the differences in History.' : connectionError ? 'Settings status unavailable. Saving requires a connection to the extension.' : blocked ? `${blocked} Draft retained; nothing auto-applies.` : '';
+	$('draft-caption').textContent = conflict ? 'Another version was saved. Review the differences in History.' : connectionError ? 'Settings status unavailable. Saving requires a connection to the extension.' : blocked ? `${blocked} Draft retained; nothing auto-applies.` : needsImportReview() ? 'Review the retained import in History before saving.' : '';
 	$('draft-bar').hidden = !modified;
 	$('discard').disabled = !modified || saving || liveBusy; $('save').disabled = !modified || !!blocked || !!connectionError || saving || preparingSave || liveBusy || credentialWrites>0;
 }
@@ -147,7 +157,7 @@ function recoverDraft() {
 	try {
 		const local=heldDraft || JSON.parse(sessionStorage.getItem(sessionKey)); heldDraft=null;
 		if(local && workspace.versions.some(v=>v.revision===local.base)) {
-			draft=local.format===2 ? local.draft : withCurrentAccess(local.draft,saved()); base=local.base; remember();
+			draft=local.format===2 ? local.draft : withCurrentAccess(local.draft,saved()); base=local.base; importId=live?local.importId ?? null:null; remember();
 			message(local.format===2 ? 'Recovered your unsaved draft. Review it before saving.' : 'Recovered your draft with current credentials. Re-enter any intended password change before saving.');
 		}
 	} catch {message('The tab draft could not be recovered; your saved version is intact.',true);}
@@ -163,9 +173,10 @@ function applyLiveLoad(reply) {
 	liveLockedSites=new Set(reply.lockedSiteIds);
 	liveNotices=reply.notices ?? [];
 	connectionError='';
+	liveImportApproval=reply.importApproval ?? null;
 	if(!reply.workspace) {
 		remember();
-		if(workspace && changes(origin(),draft).length) heldDraft={format:2,base,draft};
+		if(workspace && changes(origin(),draft).length) heldDraft={format:2,base,draft,importId};
 		workspace=draft=base=liveSnapshot=null;
 		return;
 	}
@@ -174,6 +185,7 @@ function applyLiveLoad(reply) {
 	liveSnapshot={capturedAt:reply.checkpoint?.time ?? reply.capturedAt,seeds:reply.seeds,checkpoint:reply.checkpoint,sites:reply.liveSites};
 	if(!previous || !wasDirty) {
 		base=workspace.revision;
+		importId=null;
 		draft=structuredClone(saved());
 		if(!previous) recoverDraft();
 	}
@@ -190,6 +202,19 @@ async function executeLive(op,fields) {
 		render();
 		return true;
 	} finally {liveBusy=false; liveEpoch++; clockRefresh(); updateStatus();}
+}
+async function withStableDraft(action) {
+	liveBusy=true; liveEpoch++; updateStatus(); clockRefresh(); $('workspace').inert=$('sidebar').inert=true;
+	try {return await action();}
+	finally {liveBusy=false; liveEpoch++; $('workspace').inert=$('sidebar').inert=false; updateStatus(); clockRefresh();}
+}
+async function replaceDraft(config,revision) {
+	if(saving || preparingSave || liveBusy) throw Error('Finish the current settings review before replacing the draft.');
+	await withStableDraft(async()=>{
+		if(importId) await request('discard-import',{importId});
+		importId=liveImportApproval=null;
+		draft=structuredClone(config); base=revision; remember(); render();
+	});
 }
 async function refreshLive() {
 	if(refreshing || saving || liveBusy) return;
@@ -215,13 +240,15 @@ async function refreshLive() {
 		liveProtectionRecovery=status.protectionRecovery;
 		liveLockedSurfaces=new Set(status.lockedSurfaces);
 		liveLockedSites=new Set(status.lockedSiteIds);
+		const approvalChanged=liveImportApproval?.importId!==status.importApproval?.importId || liveImportApproval?.base!==status.importApproval?.base;
+		liveImportApproval=status.importApproval ?? null;
 		liveLabel=status.label; lockedRuleIds=new Set(status.lockedRuleIds);
 		connectionError='';
 		const windowChanged=workspace && windowWasOpen!==windowState(saved().protection,clock).open;
 		const rulesChanged=wasLocked.size!==lockedRuleIds.size || [...wasLocked].some(id=>!lockedRuleIds.has(id));
 		const surfacesChanged=priorSurfaces.size!==liveLockedSurfaces.size || [...priorSurfaces].some(surface=>!liveLockedSurfaces.has(surface));
 		const sitesChanged=priorSites.size!==liveLockedSites.size || [...priorSites].some(site=>!liveLockedSites.has(site));
-		if(windowChanged || rulesChanged || surfacesChanged || sitesChanged || priorReadReason!==liveReadReason || priorRecovery!==liveProtectionRecovery || JSON.stringify(priorChallenge)!==JSON.stringify(liveChallenge)) {
+		if(windowChanged || rulesChanged || surfacesChanged || sitesChanged || approvalChanged || priorReadReason!==liveReadReason || priorRecovery!==liveProtectionRecovery || JSON.stringify(priorChallenge)!==JSON.stringify(liveChallenge)) {
 			cancelReview(); render();
 			message('Editing permissions changed. Your draft is retained; nothing auto-applies.');
 		} else {
@@ -242,6 +269,35 @@ async function reloadPreviewSnapshot() {
 	try {if(await executeLive('load')) message('Usage snapshot updated. Nothing was applied.');}
 	catch(e) {visibleError(e);}
 }
+async function reviewImport(op,fields,title,retained=false) {
+	if(importReviewing || locked('general') || !workspace || liveBusy || saving || preparingSave) return;
+	importReviewing=true;
+	const revision=workspace.revision, original=structuredClone(draft), originalImportId=importId;
+	const unchanged=()=>workspace && workspace.revision===revision && importId===originalImportId && !saving && !preparingSave && !liveBusy && !changes(original,draft).length;
+	let candidate, accepted=false;
+	try {
+		const preview=await request(op,fields);
+		({candidate}=preview);
+		if(!unchanged()) throw Error('Settings or draft changed during import. Review the import again.');
+		const {config,notices}=preview, diff=changes(saved(),config), box=el('div');
+		box.append(el('p',retained ? 'Review your edited import against the saved settings. Your draft edits will be kept; nothing is saved yet.' : 'Review how this file differs from the saved settings. Applying it replaces your current draft; nothing is saved yet.'));
+		if(notices.length) box.append(list(notices));
+		box.append(diff.length ? list(diff.map(d=>d.text)) : el('p','No changes from the saved settings.'));
+		if(!await dialog(title,box,retained?'Keep edited draft':'Use as draft')) return;
+		if(!unchanged() || locked('general')) throw Error('Settings or editing permissions changed. Review the import again.');
+		const reason=lockReason(importDiff(diff)); if(reason) throw Error(reason);
+		await withStableDraft(async()=>{
+			liveImportApproval=await request('accept-import',{candidate});
+			accepted=true; importId=liveImportApproval.importId;
+			draft=structuredClone(config); base=revision; remember(); render();
+		});
+		message(retained?'Import comparison acknowledged. Your edits were kept; review and save explicitly.':'Settings staged as a draft. Review and save explicitly.');
+	} catch(e) {visibleError(e);}
+	finally {
+		importReviewing=false;
+		if(candidate && !accepted) request('cancel-import',{candidate}).catch(visibleError);
+	}
+}
 function renderGeneral(root) {
 	const readOnly=locked('general'), legacy=draft.legacy;
 	if(readOnly) root.append(el('p','General settings are protected now. You can inspect saved settings but cannot apply changes.','ed-locked'));
@@ -256,30 +312,6 @@ function renderGeneral(root) {
 	const fileLabel=el('label','Choose a settings file'); fileLabel.append(input);
 	const text=el('textarea'); text.rows=4; text.placeholder='Paste website settings JSON or a classic LeechBlock export'; text.disabled=readOnly;
 	const textLabel=el('label','Or paste settings'); textLabel.append(text);
-	let busy=false;
-	async function reviewImport(op, fields, title) {
-		if(busy || readOnly || locked('general') || !workspace || saving || preparingSave) return;
-		busy=true;
-		const revision=workspace.revision, original=structuredClone(draft);
-		try {
-			const {candidate,config,notices}=await request(op,fields);
-			if(!workspace || workspace.revision!==revision || changes(original,draft).length) throw Error('Settings or draft changed during import. Review the import again.');
-			const diff=changes(saved(),config), box=el('div');
-			box.append(el('p','Review how this file differs from the saved settings. Applying it replaces your current draft; nothing is saved yet.'));
-			if(notices.length) box.append(list(notices));
-			box.append(diff.length ? list(diff.map(d=>d.text)) : el('p','No changes from the saved settings.'));
-			if(!await dialog(title,box,'Use as draft')) return;
-			if(!workspace || workspace.revision!==revision || changes(original,draft).length || locked('general')) throw Error('Settings or editing permissions changed. Review the import again.');
-			const reason=lockReason(diff); if(reason) throw Error(reason);
-			// Accepting a preview changes the background's approved import plan.
-			// Keep this tab's draft stable until the matching plan is acknowledged.
-			liveBusy=true; liveEpoch++; updateStatus(); clockRefresh(); $('workspace').inert=$('sidebar').inert=true;
-			try {await request('accept-import',{candidate});}
-			finally {liveBusy=false; liveEpoch++; $('workspace').inert=$('sidebar').inert=false; updateStatus(); clockRefresh();}
-			draft=structuredClone(config); base=revision; remember(); render(); message('Settings staged as a draft. Review and save explicitly.');
-		} catch(e) {visibleError(e);}
-		finally {busy=false;}
-	}
 	const inspect=button('Review import',async()=>{
 		try {
 			const content=input.files[0] ? await input.files[0].text() : text.value;
@@ -506,9 +538,21 @@ async function addGroup() {
 }
 function renderHistory(root) {
 	const info=el('details',undefined,'context-note'); info.append(el('summary','What does History keep?'),el('p','Restore keeps the current settings challenge and existing website passwords. Versions do not store passwords, usage, visited URLs or clock changes. Nothing changes until you save.')); root.append(info);
-	if (base !== workspace.revision) {
-		const rebased=withCurrentAccess(draft,saved()), card=el('section',undefined,'card'), diff=changes(saved(),rebased);
-		card.append(el('h3',`Review draft against version ${workspace.revision}`),el('p','The current settings challenge and passwords will be kept. Re-enter any intended password change after review.'),list(diff.map(d => d.text)),button('Use this draft against the latest version',() => {draft=structuredClone(rebased); base=workspace.revision; remember(); render(); message('Comparison acknowledged. Review and save the draft explicitly.');}));root.append(card);
+	if (base !== workspace.revision || needsImportReview()) {
+		const revision=workspace.revision, conflict=base!==revision;
+		const rebased=conflict?withCurrentAccess(draft,saved()):draft, card=el('section',undefined,'card'), diff=changes(saved(),rebased);
+		const acknowledge=button(conflict?'Use this draft against the latest version':'Review retained import',async()=>{
+			if(importId) {
+				await reviewImport('review-retained-import',{importId,base:revision,draft:rebased},'Review retained import',true);
+			} else {
+				draft=structuredClone(rebased); base=revision; remember(); render(); message('Comparison acknowledged. Review and save the draft explicitly.');
+			}
+		});
+		acknowledge.disabled=!!importId && !!lockReason(importDiff(diff));
+		card.append(el('h3',`Review draft against version ${revision}`));
+		if(conflict) card.append(el('p','The current settings challenge and passwords will be kept. Re-enter any intended password change after review.'));
+		if(importId) card.append(el('p','Review this retained import to approve it for the current version without losing your edits.'));
+		card.append(list(diff.map(d=>d.text)),acknowledge); root.append(card);
 	}
 	for (let i=workspace.versions.length-1;i>=0;i--) {
 		const v=workspace.versions[i], revision=workspace.revision, target=withCurrentAccess(v.config,saved());
@@ -520,7 +564,7 @@ function renderHistory(root) {
 			if(!await dialog(`Restore version ${v.revision} as a draft?`,list(diff.map(d => d.text)),'Restore draft')) return;
 			if(!workspace || workspace.revision!==revision) {message('A newer version was saved or settings are locked. Review the restore again.',true);return;}
 			const reason=lockReason(diff); if(reason) {message(`Restore is locked. ${reason}`,true); return;}
-			draft=structuredClone(target); base=revision; remember(); render(); message('Version staged as a draft. Nothing changes until you save.');
+			try {await replaceDraft(target,revision); message('Version staged as a draft. Nothing changes until you save.');} catch(e) {visibleError(e);}
 		}); restore.disabled=!diff.length || !!lockReason(diff); card.append(restore); root.append(card);
 	}
 }
@@ -538,13 +582,13 @@ async function save() {
 	if(challengeLocked()) { message('Unlock settings before saving.',true); return; }
 	if(connectionError) {message('Settings status is unavailable. Wait for the extension connection to recover before saving.',true);return;}
 	const diff=changes(origin(),draft); if (!diff.length) return;
-	if (base!==workspace.revision) {route.view='History'; render(); message('Review the newer version before saving.',true); return;}
+	if (base!==workspace.revision || needsImportReview()) {route.view='History'; render(); message(importId?'Review the retained import against the current version before saving.':'Review the newer version before saving.',true); return;}
 	const proposed=structuredClone(draft), expected=base;
 	preparingSave=true; updateStatus();
 	try {
 		const issues=[...protectionErrors(proposed.protection,{legacyOptions:proposed.legacy?.options}),...validateRules(proposed)]; if(issues.length) throw Error(issues.join('\n'));
 		refreshRuleLocks();
-		const reason=lockReason(diff); if(reason) throw Error(`${reason} Your draft is retained.`);
+		const reason=draftLockReason(diff); if(reason) throw Error(`${reason} Your draft is retained.`);
 		const others=diff.reduce((count,d)=>count+Number(!d.surfaces.includes('protection')),0);
 		if(others!==diff.length && !await confirmProtection(saved().protection,proposed.protection,others)) return;
 		let allowLossy=false;
@@ -560,16 +604,16 @@ async function save() {
 		}
 		if(!workspace || expected!==workspace.revision || changes(proposed,draft).length) throw Error('Settings changed during review. Compare the current draft before saving again.');
 		if(credentialWrites>0) throw Error('Wait for the password change to be staged, then review and save again.');
-		const currentReason=lockReason(diff); if(currentReason) throw Error(`${currentReason} Your draft is retained.`);
+		const currentReason=draftLockReason(diff); if(currentReason) throw Error(`${currentReason} Your draft is retained.`);
 		saving=true;
 		for(const id of ['content','sidebar','sections']) $(id).inert=true;
 		for(const id of ['domains','settings-access']) $(id).disabled=true;
 		updateStatus();
 		if(live) {
 			liveEpoch++;
-			const reply=await request('commit',{base:expected,draft:proposed,allowLossy});
+			const reply=await request('commit',{base:expected,draft:proposed,allowLossy,importId});
 			try {sessionStorage.removeItem(sessionKey);} catch {/* The commit has already succeeded. */}
-			heldDraft=null;
+			heldDraft=null; importId=liveImportApproval=null;
 			workspace=null; draft=null; base=null;
 			applyLiveLoad(reply);
 		} else {
@@ -600,7 +644,10 @@ async function start() {
 	$('browse').onclick=() => $('browse').setAttribute('aria-expanded',String($('browse').getAttribute('aria-expanded') !== 'true'));
 	$('domains').onclick=editDomains;
 	$('settings-access').onclick=()=>toggleAccess().catch(visibleError);
-	$('discard').onclick=async()=>{if(!await dialog('Discard your unsaved changes?',el('p','This returns the draft to the latest saved version. Saved versions are kept.'),'Discard draft') || !workspace) return; base=workspace.revision;draft=structuredClone(saved()); remember();render();message('Draft discarded.');};
+	$('discard').onclick=async()=>{
+		if(!await dialog('Discard your unsaved changes?',el('p','This returns the draft to the latest saved version. Saved versions are kept.'),'Discard draft') || !workspace) return;
+		try {await replaceDraft(saved(),workspace.revision); message('Draft discarded.');} catch(e) {visibleError(e);}
+	};
 	$('save').onclick=save; $('confirm').querySelector('button[value=cancel]').formNoValidate=true;
 	document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault(); if(!$('confirm').open)save();}});
 	if(live) setInterval(()=>refreshLive().catch(visibleError),1000);
