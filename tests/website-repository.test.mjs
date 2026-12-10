@@ -30,6 +30,20 @@ test('authorization uses the saved schedule at the instant of commit, not the op
   assert.equal(p.repo.revision(),3);
 });
 
+test('an accepted import still requires General permission when its edited draft commits',async()=>{
+  const config=sampleConfig();
+  config.protection.surfaces=['general'];
+  const p=await profile(config),draft=change(p,50);
+  p.set(at(10,19,59));
+  p.wait(()=>p.set(at(10,20)));
+  await assert.rejects(p.save(draft,{imported:true}),/Locked/);
+  assert.equal(p.repo.revision(),0);
+  p.wait(null);
+  p.set(at(12));
+  await p.save(draft,{imported:true});
+  assert.equal(p.repo.config().rules.find(rule=>rule.id==='yt-short').amount,50);
+});
+
 test('concurrent edits conflict; failed writes do not publish a version or reset accounting on retry/restart',async()=>{
   const p=await profile(),draft=change(p,50),responses=await Promise.allSettled([p.save(draft,{base:0}),p.save(change(p,55),{base:0})]);
   assert.deepEqual(responses.map(r=>r.status),['fulfilled','rejected']);assert.match(responses[1].reason.message,/newer version/);
@@ -69,9 +83,11 @@ test('history omits classic and native credentials; restorations retain active s
   const restored=withCurrentAccess(h,b);assert.equal(restored.legacy.options.password,'current-settings');assert.equal(restored.legacy.options.passwordSetSpec1,'current-site');
 });
 
-test('fresh-install history restores settings but keeps current Classic access, without inventing sets',async()=>{
-  for(const access of [{},{oa:'1',password:'sample-credential',prevPastePassword:true},{oa:'2',accessCodeImage:false}]) {
-    const p=await profile(migrateLegacy({}).config);
+test('history with an absent or empty archive preserves current Classic access without restoring sets',async()=>{
+  for(const absent of [true,false]) for(const access of [{},{oa:'1',password:'sample-credential',prevPastePassword:true},{oa:'2',accessCodeImage:false}]) {
+    const baseline=migrateLegacy({}).config;
+    if(absent) delete baseline.legacy;
+    const p=await profile(baseline);
     await p.save(migrateLegacy({numSets:'1',setName1:'Later set',sites1:'example.org',times1:'0000-2400',...access}).config);
     if(access.password) await p.repo.unlock(7,access.password);
     if(access.oa==='2') await p.repo.unlock(7,p.repo.status(7).challenge.code);
@@ -131,4 +147,22 @@ test('late sync cleanup cannot erase a later, longer publication',async()=>{
   await old.write(1,'short',()=>{});
   assert.equal(await old.read(1),'b'.repeat(3500));
   assert.equal(Object.keys(records).length,5);
+});
+
+test('a later Sync upload retires both independently published branches after Firefox merges their records',async()=>{
+  const prior={};
+  await createSyncTransfer(syncArea(prior)).write(1,'common head',()=>{});
+  const left=structuredClone(prior), right=structuredClone(prior);
+  for(const [records,text] of [[left,'removed.example '.repeat(180)],[right,'winning.example']]) {
+    const transfer=createSyncTransfer(syncArea(records));
+    await transfer.read(2);
+    await transfer.write(2,text,()=>{});
+  }
+  const merged={...left,...right,unrelated:'keep'}, transfer=createSyncTransfer(syncArea(merged));
+  assert.equal(await transfer.read(3),'winning.example');
+  await transfer.write(3,'clean.example',()=>{});
+  assert.equal(await transfer.read(3),'clean.example');
+  assert.equal(merged.unrelated,'keep');
+  assert.doesNotMatch(JSON.stringify(merged),/removed\.example|winning\.example/);
+  assert.equal(Object.keys(merged).length,3);
 });

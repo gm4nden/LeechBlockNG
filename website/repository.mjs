@@ -1,4 +1,4 @@
-import {changes,changeLockReason,settingsKey,windowState,withCurrentAccess} from '../prototype/workspace.mjs';
+import {changes,changeLockReason,settingsKey,windowState,withCurrentAccess,protectionErrors} from '../prototype/workspace.mjs';
 import {validateConfig as validate} from './migration.mjs';
 import {passwordProofs,randomAccessCode} from '../prototype/demo-credentials.mjs';
 import {createEngine,convertCheckpoint} from '../prototype/simulation.mjs';
@@ -14,8 +14,8 @@ const fail=message=>{throw Error(message);};
 // Writes from all extension surfaces (including live usage) go through one queue.
 // The local record, current usage and classic compatibility fields change in one
 // storage.local.set. Remote sync is never read as the running configuration.
-export function createRepository({storage,live,initial,clock=Date.now,legacyPolicy=()=>({}),classicBudget=()=>null,project=()=>({}),applyClassic=()=>{},checkDraft=()=>{}}) {
-  let record, loading, tail=Promise.resolve(), epoch=0;
+export function createRepository({storage,live,initial,clock=Date.now,legacyPolicy=()=>({}),classicBudget=()=>null,classicStatistics=()=>null,project=()=>({}),applyClassic=()=>{},checkDraft=()=>{}}) {
+  let record, loading, tail=Promise.resolve(), epoch=0, protectionRecovery='';
   const sessions=new Map(), challenges=new Map();
   const serial=fn=>{const task=tail.then(fn); tail=task.catch(()=>{}); return task;};
   const config=()=>record.workspace.config;
@@ -52,10 +52,10 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     for (const site of Object.values(live.snapshot())) for (const binding of site.protectionBindings ?? []) if(lockable.has(binding.id)) bindings.add(binding.id);
     return bindings;
   }
-  function authorize(actor,diff) {
+  function authorize(actor,diff,{protectionRepair=false}={}) {
     denyAccess(actor);
     const current=config(), p=policy(), locked=lockedRules();
-    const reason=changeLockReason(current,localSecond(clock()),diff,{unlockedWith:settingsKey(current.protection),lockedRuleIds:locked});
+    const reason=changeLockReason(current,localSecond(clock()),protectionRepair?diff.filter(d=>d.entity!=='protection'):diff,{unlockedWith:settingsKey(current.protection),lockedRuleIds:locked});
     if(reason) fail(reason+' Your draft is retained.');
     if(diff.some(d=>p.generalLocked && (d.surfaces.includes('general') || d.surfaces.includes('protection')) || d.entity==='legacy' && p.lockedSets?.size && (d.id===null || p.lockedSets.has(+d.id)))) fail('A blocking classic set protects these settings. Your draft is retained.');
     if(diff.some(d=>d.entity==='sites' && [...p.lockedSets ?? []].some(n=>current.legacy?.members?.[n]?.includes(d.id)))) fail('This website belongs to a protected classic block set.');
@@ -68,6 +68,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     res.lockedSiteIds=blocked || restriction?[]:[...new Set([...(p.lockedSets ?? [])].flatMap(n=>config().legacy?.members?.[n] ?? []))];
     if(!blocked && restriction) res.challenge=restriction;
     if(blocked) res.readReason=blocked;
+    if(!blocked && !restriction && protectionRecovery) res.protectionRecovery=protectionRecovery;
     if(includeData) {
       res.workspace=restriction || blocked ? null : record.workspace;
       if(res.workspace) {
@@ -82,7 +83,13 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     let saved=existing[STATE], usage=existing[USAGE];
     if(saved) {
       if(saved.schema!==1 || !saved.workspace || usage?.revision!==saved.workspace.revision || !usage.checkpoint) fail('Settings and usage do not match. Your stored data was left untouched.');
-      validate(saved.workspace.config);
+      // Older installed records can have valid structures but no overlap
+      // between their native Protection windows and Classic editing access.
+      // Keep the saved blocking configuration running; only new saves must
+      // pass the stricter reachability check.
+      validate(saved.workspace.config,{allowUnreachable:true});
+      const cfg=saved.workspace.config;
+      protectionRecovery=protectionErrors(cfg.protection,{legacyOptions:cfg.legacy?.options})[0] || '';
     } else {
       if(usage) fail('Usage exists without its settings record. Stored data was left untouched.');
       const plan=await initial(), now=clock(); validate(plan.config);
@@ -112,14 +119,27 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       const aged=createEngine(old.config,{start:cp.civilHighWater ?? cp.time,startElapsed:cp.elapsedTime ?? cp.time,checkpoint:old.checkpoint}).checkpoint();
       if(restored===cp) restored=structuredClone(cp);
       if(aged.budgets[rule.id]) restored.budgets[rule.id]=aged.budgets[rule.id];
+      if(aged.statistics?.[rule.id]) {
+        restored.statistics ??= {};
+        restored.statistics[rule.id]=aged.statistics[rule.id];
+      }
       for(const [id,s] of Object.entries(aged.sites)) if(s.repeats?.[rule.id]) {
         restored.sites[id] ??= {repeats:{}}; restored.sites[id].repeats[rule.id]=s.repeats[rule.id];
       }
     }
-    // A formerly classic budget can become representable through an edit,
-    // import or restore. Read its current profile counter, never imported
-    // timedata. Convert the old accounting identity through the same review.
+    // A formerly Classic set can become representable through an edit,
+    // import or restore. Current profile counters take precedence over its
+    // retired lifetime statistics (including an explicit tracking reset).
+    // Never take usage from the imported settings.
     for(const rule of draft.rules) {
+      if(!cp.statistics?.[rule.id]) {
+        const stat=classicStatistics(rule);
+        if(stat) {
+          if(restored===cp) restored=structuredClone(cp);
+          restored.statistics ??= {};
+          restored.statistics[rule.id]=stat;
+        }
+      }
       if(rule.kind!=='budget' || cp.budgets[rule.id]) continue;
       const old=classicBudget(rule,cp.time);if(!old) continue;
       const elapsed=cp.elapsedTime ?? cp.time;
@@ -130,33 +150,40 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     }
     return convertCheckpoint(restored,draft);
   }
-  async function commit({actor,base,draft,allowLossy=false,notices}) {
+  async function commit({actor,base,draft,allowLossy=false,notices,imported=false}) {
     return serial(async()=>{
       if(base!==revision()) fail('A newer version was saved. Review the latest settings before saving your draft.');
       validate(draft); checkDraft(draft, config());
       const previous=config(),diff=changes(previous,draft);
       if(!diff.length) fail('Nothing to save.');
-      authorize(actor,diff);
+      // An unreachable saved schedule may be repaired outside its native
+      // window, but never alongside other changes or a challenge change.
+      // Both authorization checks still honor the actual Classic policy.
+      const protectionRepair=!!protectionRecovery && !imported && diff.every(d=>d.entity==='protection') &&
+        previous.protection.accessMode===draft.protection.accessMode && previous.protection.accessPassword===draft.protection.accessPassword;
+      const authDiff=imported?[{entity:'general',surfaces:['general']},...diff]:diff;
+      authorize(actor,authDiff,{protectionRepair});
       await live.transaction(async cp=>{
       const converted=conversion(draft,cp);
       if(converted.notices.length && !allowLossy) fail(converted.notices.join('\n')+' Confirm how existing usage will carry forward before saving.');
       const retired={...record.retired}, active=new Set(draft.rules.map(r=>r.id));
       for(const r of previous.rules) if(!active.has(r.id)) {
         const sites=Object.fromEntries(Object.entries(cp.sites).filter(([,s])=>s.repeats?.[r.id]).map(([id,s])=>[id,{repeats:{[r.id]:s.repeats[r.id]}}]));
-        if(cp.budgets[r.id] || Object.keys(sites).length) retired[r.id]={
+        const stat=cp.statistics?.[r.id];
+        if(cp.budgets[r.id] || stat || Object.keys(sites).length) retired[r.id]={
           config:{sites:previous.sites.filter(s=>r.members.includes(s.id)).map(({id,basis})=>({id,basis})),rules:[r]},
-          checkpoint:{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:cp.budgets[r.id]?{[r.id]:cp.budgets[r.id]}:{},sites}
+          checkpoint:{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:cp.budgets[r.id]?{[r.id]:cp.budgets[r.id]}:{},statistics:stat?{[r.id]:stat}:{},sites}
         };
       }
       for(const id of active) delete retired[id];
       // Recheck saved policy after async reconciliation, never the draft's schedule.
-      authorize(actor,diff);
+      authorize(actor,authDiff,{protectionRepair});
       const version={revision:base+1,date:new Date(clock()).toISOString(),summary:diff.map(d=>d.text),config:withCurrentAccess(draft)};
       const workspace={format:2,revision:version.revision,config:draft,versions:[...record.workspace.versions,version]};
       const next={...record,workspace,retired,notices:notices ?? record.notices};
-      const physical=project(draft,previous,cp);
+      const physical=project(draft,previous,converted.checkpoint);
       await storage.set({...physical,[STATE]:next,[USAGE]:{revision:workspace.revision,checkpoint:converted.checkpoint}});
-      ++epoch; record=next; applyClassic(draft,physical,actor);
+      ++epoch; record=next; protectionRecovery=''; applyClassic(draft,physical,actor);
       return {config:draft,checkpoint:converted.checkpoint};
       });
       return status(actor,true);

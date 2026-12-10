@@ -19,7 +19,7 @@ function detail(id, label, locked) {
 	const body = element('fieldset',undefined,'ed-detail-body'); body.disabled=locked; body.setAttribute('aria-labelledby',name.id);
 	disclosure.append(summary,body); return {disclosure,body,value};
 }
-export function renderProtection(root, {draft,clock,savedWindow,locked,changed,live = false,savedProtection,isCurrent=()=>true,pendingCredential=()=>{}}) {
+export function renderProtection(root, {draft,clock,savedWindow,locked,changed,live = false,savedProtection,isCurrent=()=>true,pendingCredential=()=>{},recoveryReason}) {
 	const p = draft.protection;
 	const section = element('div',undefined,'ed-root');
 	const setting = element('div',undefined,'stack');
@@ -40,7 +40,7 @@ export function renderProtection(root, {draft,clock,savedWindow,locked,changed,l
 	}
 	surfaces.body.append(choices,element('p',live?'Selected Firefox management pages will be restricted when Firefox permits it. This cannot make an extension uninstall-proof.':'Simulation only. This preview cannot block Firefox pages or prevent uninstalling an extension.','setting-help'));
 
-	const access=detail('protection-access','Unlock settings with',locked);
+	const access=detail('protection-access','Unlock settings with',locked || !!recoveryReason);
 	const modeLabel=element('label','Settings challenge','ed-field'), select=element('select'), wrapper=element('span');
 	wrapper.dataset.slot='native-select-wrapper'; select.id='settings-access-mode'; wrapper.append(select); modeLabel.append(wrapper);
 	for (const [value,label] of [['none','No challenge'],['code','Random access code'],['password',live?'Settings password':'Sample password']]) {
@@ -77,7 +77,7 @@ export function renderProtection(root, {draft,clock,savedWindow,locked,changed,l
 		const selected=Object.keys(SURFACES).filter(key=>p.surfaces.includes(key));
 		surfaces.value.textContent=selected.length===Object.keys(SURFACES).length ? 'All settings (including browser pages)' :
 			selected.map(key=>SURFACES[key]).join(', ') || 'None';
-		const problems = protectionErrors(p); errors.textContent = problems.join(' ');
+		const problems = protectionErrors(p,{legacyOptions:draft.legacy?.options}); errors.textContent = problems.join(' ');
 		const state=problems.length ? null : windowState(p,clock);
 		outcome.textContent=state && state.label!==savedWindow.label ? `After saving: ${state.label}.` : '';
 		if(state && !state.open && savedWindow.open) outcome.textContent+=' Saving will lock the selected settings now.';
@@ -86,6 +86,7 @@ export function renderProtection(root, {draft,clock,savedWindow,locked,changed,l
 	function update() { summarize(); changed(); }
 	function membership(items,key,on) { const i = items.indexOf(key); if (on && i < 0) items.push(key); else if (!on && i >= 0) items.splice(i,1); }
 
+	if (recoveryReason) section.append(element('p',`${recoveryReason} Repair the editing windows or their protected settings, then save Protection separately. The settings challenge and all website restrictions remain in force.`,'setting-help'));
 	if (locked) section.append(element('p','Read-only. Unlock settings or return during an editing window to make changes.','ed-locked'));
 	section.append(setting,windows,surfaces.disclosure,access.disclosure,errors); root.replaceChildren(section); summarize();
 	return nextClock=>{clock=nextClock; if(savedProtection) savedWindow=windowState(savedProtection,clock); summarize();};

@@ -1,5 +1,5 @@
 """Installed editor review regressions in disposable Firefox profiles.
-Run: python tests/website-editor-firefox.py --firefox <binary> [--case editor|challenge|both]
+Run: python tests/website-editor-firefox.py --firefox <binary> [--case <scenario>]
 """
 import argparse
 import hashlib
@@ -237,6 +237,24 @@ def challenge_cases(w):
     _, field = prompt('password', paste=True)
     unlock(field, fixture_password)
 
+    replacement = json.loads(backup('Beta', 'beta.example'))
+    replacement.update(oa='1', password=fixture_password, hpp=False, prevPastePassword=True)
+    revision = w.op('status')['revision']
+    preview(w, json.dumps(replacement))
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'), 'replacement not staged')
+    nav(w, 'Beta')
+    fill(w, '[data-editor-key$="-amount"]', '45')
+    w.click('#settings-access')
+    until(lambda:w.text('#view-title')=='Settings locked', 'draft did not lock')
+    _, field = prompt('password', paste=True)
+    unlock(field, fixture_password)
+    nav(w, 'Beta')
+    assert w.css('[data-editor-key$="-amount"]').get_property('value')=='45'
+    config = save(w, revision+1)
+    assert config['legacy']['options']['sites1']=='beta.example' and config['rules'][0]['amount']==45
+    print('PASS an edited import survives Lock settings, reauthorization and Save.', flush=True)
+
     salt = b'fixture-salt-123'
     native_password = 'different-disposable-credential'
     digest = hashlib.pbkdf2_hmac('sha256', native_password.encode(), salt, 600000)
@@ -248,22 +266,155 @@ def challenge_cases(w):
     print('PASS active Classic challenge honors image, text, concealment and paste preferences; native password uses its own presentation.', flush=True)
 
 
+def transfer_cases(w):
+    w.settings()
+    raw = json.loads(backup())
+    raw.update(numSets='2', setName2='Read first', sites2='alpha.example', times2='0000-2400',
+               blockURL2='delayed.html?$S&$U', delayFirst2=True, delayFirstMode2='0', delaySecs2='30', activeBlock2=True)
+    plan = w.op('inspect-import', text=json.dumps(raw))
+    w.op('accept-import', candidate=plan['candidate'])
+    w.op('commit', base=0, draft=plan['config'])
+    config = w.settings()['workspace']['config']
+    delay = next(r for r in config['rules'] if r.get('legacyEntry'))
+    budget = next(r for r in config['rules'] if r['kind']=='budget')
+    editor = w.b.current_window_handle
+    nav(w, 'Alpha')
+    fill(w, f'[data-editor-key="{budget["id"]}-amount"]', '50')
+    w.click(f'[data-editor-key="{delay["id"]}-options"]')
+    w.click(f'[data-editor-detail="{delay["id"]}-manage"] > summary')
+    w.button('Duplicate restriction')
+    config = save(w, 2)
+    copy = next(r for r in config['rules'] if r['name']=='Read first (copy)')
+    assert copy['seconds']==30 and 'legacySet' not in copy and 'legacyEntry' not in copy
+    assert copy['timer']['id']!=delay['timer']['id']
+    print('PASS Duplicate → Save produces an independent native delay and keeps the Classic original.', flush=True)
+
+    classic = w.tab(w.root+'options.html')
+    until(lambda:w.css('#setName1').get_property('value')==raw['setName1'] and w.css('#setName1').is_displayed(), 'Classic settings did not load the saved set')
+    fill(w, '#setName1', 'unsaved Classic name')
+    # Commit the input's blur before clicking the tab strip: the first tab
+    # changes width when it takes the new name.
+    w.css('#setName1').send_keys(Keys.TAB)
+    until(lambda:w.text('#blockSetName1')=='unsaved Classic name', 'Classic tab title did not settle')
+    w.click('#tabGeneral a')
+    until(lambda:w.css('#exportOptionsSync').is_displayed(), 'Classic General did not show Sync controls')
+
+    def open_sync(button, title):
+        handles = set(w.b.window_handles)
+        w.click(button)
+        handle = until(lambda:next(iter(set(w.b.window_handles)-handles),None), 'Sync did not open website settings')
+        w.b.switch_to_window(handle)
+        until(lambda:w.css('#confirm').is_displayed() and w.text('#dialog-title')==title, 'Sync review did not open')
+
+    open_sync('#exportOptionsSync', 'Upload saved settings to browser sync?')
+    w.click('#dialog-accept')
+    until(lambda:'uploaded' in w.text('#notice'), 'saved settings were not uploaded')
+    w.b.switch_to_window(editor)
+
+    def edit(config):
+        next(r for r in config['rules'] if r['id']==budget['id'])['amount']=55
+        config['rules']=[r for r in config['rules'] if r['id']!=copy['id']]
+    w.commit(edit)
+    w.b.switch_to_window(classic)
+    open_sync('#importOptionsSync', 'Review synced settings')
+    assert copy['name'] in w.text('#dialog-body')
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'), 'Sync import not staged')
+    assert w.op('load')['workspace']['revision']==3
+    restored = save(w, 4)
+    assert next(r for r in restored['rules'] if r['id']==budget['id'])['amount']==50
+    assert next(r for r in restored['rules'] if r['id']==copy['id'])==copy
+    w.b.switch_to_window(classic)
+    assert w.css('#setName1').get_property('value')=='unsaved Classic name'
+    print('PASS Classic Sync reviews and restores native rules and website-edited allowances without overwriting the Classic draft.', flush=True)
+
+
+def recovery_cases(w, xpi):
+    w.settings()
+    raw = dict(numSets='1', oa='0', setName1='Classic schedule', sites1='classic.example',
+               times1='1200-1230', days1=127, prevOpts1=True, prevGenOpts1=True, activeBlock1=True)
+    candidate = w.op('inspect-import', text=json.dumps(raw))
+    w.op('accept-import', candidate=candidate['candidate'])
+    w.op('commit', base=0, draft=candidate['config'])
+    # Seed the on-disk representation that the old validator accepted in
+    # this disposable profile: the only native window is inside a scheduled
+    # Classic General lock. Keep its actual usage record/revision intact.
+    protected = dict(enabled=True, surfaces=['sites','groups','general','protection','about:addons'],
+                     windows=[{'days':list(range(7)), 'start':'12:00', 'end':'12:30'}])
+    assert w.api('''
+        const {websiteSettingsV1: record}=await api.storage.local.get('websiteSettingsV1');
+        const protection=JSON.parse(args[0]);
+        record.workspace.config.protection=protection;
+        record.workspace.versions.at(-1).config.protection=protection;
+        await api.storage.local.set({websiteSettingsV1:record});
+        return record.workspace.revision;
+    ''', json.dumps(protected))==1
+    w.b.navigate('about:blank')
+    replacement = xpi.with_name('recovery-reload.xpi')
+    replacement.write_bytes(xpi.read_bytes())
+    w.install(replacement)
+    restored = w.settings()
+    assert restored['workspace']['config']['protection']==protected
+    assert restored['protectionRecovery']
+    assert 'Locked' in w.text('#window-status')
+    assert w.css('.addlink').get_property('disabled')
+
+    # Native enforcement is running, not just the editor, after replacement.
+    before = {tab['id'] for tab in w.physical()}
+    handle = w.tab('about:blank')
+    w.edit()
+    created = next(tab['id'] for tab in w.physical() if tab['id'] not in before)
+    w.b.switch_to_window(handle)
+    try: w.b.navigate('about:addons')
+    except Exception: pass  # Firefox may redirect or close the tab during navigation
+    w.edit()
+    w.wait_gate(created, True)
+
+    nav(w, 'Protection')
+    assert 'Repair the editing windows' in w.text('#content')
+    assert not w.css('#protection-add-window').get_property('disabled')
+    assert w.css('#protection-access fieldset').get_property('disabled')
+    w.reach(CLOCK.replace(hour=12, minute=5))
+    until(lambda: w.css('#protection-add-window').get_property('disabled'), 'Classic General lock did not lock the repair editor')
+    w.reach(CLOCK.replace(hour=12, minute=30))
+    until(lambda: not w.css('#protection-add-window').get_property('disabled'), 'Repair editor did not reopen outside Classic lock')
+
+    w.click('#protection-add-window')
+    assert not w.css('#save').get_property('disabled')
+    w.click('#save')
+    until(lambda: w.css('#confirm').is_displayed(), 'repair review did not open')
+    w.click('#dialog-accept')
+    until(lambda: 'Saved version 2' in w.text('#notice'), 'reachable editing windows did not save')
+    repaired = w.op('load')
+    assert not repaired.get('protectionRecovery')
+    saved_protection = repaired['workspace']['config']['protection']
+    assert saved_protection['enabled'] and saved_protection['surfaces']==protected['surfaces']
+    assert {'days':list(range(7)), 'start':'12:30', 'end':'13:00'} in saved_protection['windows']
+    w.reach(CLOCK.replace(hour=13, minute=0))
+    until(lambda: w.css('#protection-add-window').get_property('disabled'), 'ordinary native lock did not resume after recovery')
+    print('PASS previously accepted unreachable editing windows keep enforcement running and permit a reviewed repair only outside the Classic General lock.', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firefox', required=True)
-    parser.add_argument('--case', choices=['editor', 'challenge', 'both'], default='both')
+    cases = {'editor': editor_cases, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases}
+    parser.add_argument('--case', choices=[*cases, 'both', 'all'], default='all')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         xpi = Path(temp)/'website.xpi'
         package(xpi)
-        for case in (['editor', 'challenge'] if args.case=='both' else [args.case]):
+        for case in (cases if args.case=='all' else ['editor', 'challenge'] if args.case=='both' else [args.case]):
             browser = Marionette(bin=args.firefox, port=0, headless=True, app_args=['--remote-allow-system-access'], gecko_log='-')
             try:
                 browser.start_session()
                 browser.set_window_rect(width=1280,height=960)
                 w = Walk(browser, None)
                 w.install(xpi)
-                (editor_cases if case=='editor' else challenge_cases)(w)
+                if case=='recovery':
+                    cases[case](w, xpi)
+                else:
+                    cases[case](w)
             finally:
                 browser.cleanup()
 

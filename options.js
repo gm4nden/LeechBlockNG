@@ -31,6 +31,7 @@ var gClockTimeOpts;
 var gStorageArea;
 var gStoredTimerIds = {};
 var gWebsiteBase;
+var gSavingOptions = false;
 
 // Initialize form (with specified number of block sets)
 //
@@ -80,8 +81,8 @@ function initForm(numSets) {
 	$("#exportOptions").click(exportOptions);
 	$("#importOptions").click(importOptions);
 	$("#exportOptionsJSON").click(exportOptionsJSON);
-	$("#exportOptionsSync").click(exportOptionsSync);
-	$("#importOptionsSync").click(importOptionsSync);
+	$("#exportOptionsSync").click(() => browser.tabs.create({url:browser.runtime.getURL("website/settings.html#upload-sync")}));
+	$("#importOptionsSync").click(() => browser.tabs.create({url:browser.runtime.getURL("website/settings.html#review-sync")}));
 	$("#openDiagnostics").click(openDiagnostics);
 	$("#saveOptions").button();
 	$("#saveOptions").click({ closeOptions: false }, saveOptions);
@@ -429,6 +430,7 @@ function updatePasswordPageOptions(set) {
 //
 function saveOptions(event) {
 	//log("saveOptions");
+	if (gSavingOptions) return false;
 
 	// Check format for text fields in block sets
 	for (let set = 1; set <= gNumSets; set++) {
@@ -671,16 +673,40 @@ function saveOptions(event) {
 		browser.permissions.request({ permissions: ["history"] });
 	}
 
-	let complete = event.data.closeOptions ? closeOptions : retrieveOptions;
-
-	const request={type:"website-settings",base:gWebsiteBase,options};
-	browser.runtime.sendMessage({...request,op:"classic-plan"}).then(async ({notices})=>{
-		if(notices.length && !window.confirm(notices.join("\n\n")+"\n\nSave with this carry-forward?")) return;
-		await browser.runtime.sendMessage({...request,op:"classic-save",allowLossy:notices.length>0});
-		$("#form").hide({effect:"fade",complete});
-	}).catch(error=>window.alert(error.message));
+	commitClassicOptions(options,event.data.closeOptions);
 
 	return true;
+}
+
+// Keep the draft and its editor session open until the entire save, including
+// any hosted lists, has committed. A failed fetch can be retried as-is.
+async function commitClassicOptions(options,close) {
+	if (gSavingOptions) return;
+	gSavingOptions=true;
+	const form=getElement("form"),buttons=$("#saveOptions, #saveOptionsClose");
+	form.inert=true;
+	buttons.button("disable");
+	const finish=()=>{
+		gSavingOptions=false;
+		form.inert=false;
+		buttons.button("enable");
+	};
+	let saved=false;
+	try {
+		const request={type:"website-settings",base:gWebsiteBase,options};
+		const {notices}=await browser.runtime.sendMessage({...request,op:"classic-plan"});
+		if(notices.length && !window.confirm(notices.join("\n\n")+"\n\nSave with this carry-forward?")) return;
+		await browser.runtime.sendMessage({...request,op:"classic-save",allowLossy:notices.length>0});
+		saved=true;
+		$("#form").hide({effect:"fade",complete:()=>{
+			finish();
+			if(close) closeOptions(); else retrieveOptions();
+		}});
+	} catch(error) {
+		window.alert(error.message);
+	} finally {
+		if(!saved) finish();
+	}
 }
 
 // Close options tab
@@ -1100,47 +1126,6 @@ function exportOptionsJSON() {
 	downloadBlobFile(blob, filename);
 
 	$("#alertExportSuccess").dialog("open");
-}
-
-// Export options to sync storage
-//
-function exportOptionsSync(event, options) {
-	browser.runtime.sendMessage({type:"website-settings",op:"classic-sync"}).then(onSuccess,onError);
-
-	function onSuccess() {
-		if (event) {
-			$("#alertExportSuccess").dialog("open");
-		}
-	}
-
-	function onError(error) {
-		warn("Cannot export options to sync storage: " + error);
-		if (event) {
-			$("#alertExportSyncError").dialog("open");
-		}
-	};
-}
-
-// Import options from sync storage
-//
-function importOptionsSync(event) {
-	browser.runtime.sendMessage({type:"website-settings",op:"classic-sync-read"}).then(onGot,onError);
-
-	function onGot(options) {
-		applyImportOptions(options);
-
-		if (event) {
-			$("#tabs").tabs("option", "active", gNumSets);
-			$("#alertImportSuccess").dialog("open");
-		}
-	}
-
-	function onError(error) {
-		warn("Cannot import options from sync storage: " + error);
-		if (event) {
-			$("#alertImportSyncError").dialog("open");
-		}
-	}
 }
 
 // Open diagnostics page

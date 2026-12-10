@@ -1,3 +1,4 @@
+import '../common.js';
 import { allowanceUnit, durationText, refillText } from './refill.mjs';
 import { methods, kinds, bases, awayBases } from './rule-choices.mjs';
 import { clockLabel, dayLabel, scheduleLabel } from './schedule-labels.mjs';
@@ -34,34 +35,45 @@ function ranges(windows) {
 		return out;
 	}, []);
 }
-export function protectionErrors(p, {blocked = [], offset = 0} = {}) {
+function classicReachable(openings, options) {
+	const {getMinPeriods} = globalThis.LeechBlockLegacy;
+	const closed = [], shift = (Number(options.clockOffset || 0) % 10080) * 60;
+	function add(periods, days) {
+		for (const {start,end} of getMinPeriods(periods)) for (let d = 0; d < 7; d++) {
+			if (days && !days[d]) continue;
+			const a = ((d * DAY + start * 60 - shift) % WEEK + WEEK) % WEEK, b = a + (end - start) * 60;
+			closed.push([a,b]);
+			if (b > WEEK) closed.push([a-WEEK,b-WEEK]);
+		}
+	}
+	add(options.apt);
+	for (let n = 1; n <= Number(options.numSets); n++) {
+		// Only General protection also locks the native Protection surface.
+		// Conjunctive allowance locks depend on future usage, not the schedule alone.
+		if (!options[`disable${n}`] && options[`prevGenOpts${n}`] && !options[`conjMode${n}`]) add(options[`times${n}`],options[`days${n}`]);
+	}
+	closed.sort((a,b) => a[0] - b[0]);
+	return openings.some(([start,end]) => {
+		let cursor = Math.max(0,start);
+		end = Math.min(end,WEEK);
+		if (cursor >= end) return false;
+		for (const [a,b] of closed) {
+			if (b <= cursor) continue;
+			if (a > cursor) return true;
+			cursor = b;
+			if (cursor >= end) return false;
+		}
+		return cursor < end;
+	});
+}
+export function protectionErrors(p, {legacyOptions} = {}) {
 	if (!['none','code','password'].includes(p.accessMode ?? 'none')) return ['Choose a settings access method.'];
 	if (p.accessMode === 'password' && !isPasswordVerifier(p.accessPassword)) return ['Set a sample settings password before saving.'];
 	try {
 		const openings = ranges(p.windows);
 		if (!openings.length && p.enabled) return ['Add a reachable editing window before enabling protection.'];
-		if (p.enabled && p.surfaces.includes('protection') && blocked.length) {
-			// Classic tests minute periods on an offset-adjusted local clock.
-			// Compare recurring windows on an unshifted weekly clock, including
-			// the carry from an offset that crosses midnight.
-			const shift = ((offset % 1440) + 1440) % 1440 * 60;
-			const closed = blocked.flatMap(({start,end}) => Array.from({length:8}, (_,d) => [
-				d * DAY + start * 60 - shift, d * DAY + end * 60 - shift,
-			])).sort((a,b) => a[0] - b[0]);
-			const reachable = openings.some(([start,end]) => {
-				let cursor = Math.max(0,start);
-				end = Math.min(end,WEEK);
-				if (cursor >= end) return false;
-				for (const [a,b] of closed) {
-					if (b <= cursor) continue;
-					if (a > cursor) return true;
-					cursor = b;
-					if (cursor >= end) return false;
-				}
-				return cursor < end;
-			});
-			if (!reachable) return ['Add an editing window outside Classic access prevention before protecting Protection itself.'];
-		}
+		if (p.enabled && p.surfaces.includes('protection') && legacyOptions && !classicReachable(openings,legacyOptions))
+			return ['Add an editing window outside Classic access prevention and scheduled Classic General locks before protecting Protection itself.'];
 	} catch (e) { return [e.message]; }
 	if (p.enabled && !p.surfaces.length) return ['Choose at least one surface to protect, or disable protection.'];
 	return [];
@@ -191,8 +203,10 @@ export function withCurrentAccess(config, active) {
 		if (password !== undefined) settings.blockPassword = password;
 		return settings;
 	});
-	if (config.legacy?.options) {
-		const options={...config.legacy.options}, live=active?.legacy?.options ?? {};
+	const live=active?.legacy?.options ?? {};
+	if (config.legacy || classicAccessFields.some(key=>Object.hasOwn(live,key))) {
+		const legacy=config.legacy ?? {sets:[],converted:[],order:[],reasons:{},members:{}};
+		const options={...legacy.options};
 		for (const key of classicAccessFields) {
 			delete options[key];
 			if (Object.hasOwn(live,key)) options[key]=live[key];
@@ -201,7 +215,7 @@ export function withCurrentAccess(config, active) {
 		for (const [k,id] of Object.entries(live)) if (/^timerId\d+$/.test(k) && id && live['passwordSetSpec'+k.slice(7)] !== undefined) byTimer.set(id,live['passwordSetSpec'+k.slice(7)]);
 		for (const k of Object.keys(options)) if (/^passwordSetSpec\d+$/.test(k)) delete options[k];
 		for (const [k,id] of Object.entries(options)) if (/^timerId\d+$/.test(k) && byTimer.has(id)) options['passwordSetSpec'+k.slice(7)]=byTimer.get(id);
-		config={...config,legacy:{...config.legacy,options}};
+		config={...config,legacy:{...legacy,options}};
 	}
 	return {...config, sites, protection};
 }

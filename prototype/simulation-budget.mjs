@@ -253,9 +253,10 @@ export class Budget {
   // holds the discarded balance for one window, without inventing a visit or
   // changing the release timing of earlier consumption.
   discard(time) {
+    const amount = this.balance(time);
+    if (amount <= 0) return false;
     if (this.method === 'rolling') {
-      const amount = this.balance(time);
-      if (amount > 0) this.discarded.push({amount,until:time + this.period});
+      this.discarded.push({amount,until:time + this.period});
     } else if (this.method === 'scheduled' || this.method === 'regen') {
       this.stock = Math.min(0,this.stock);
     } else {
@@ -267,6 +268,7 @@ export class Budget {
         this.legacyRolloverEnd = this.legacyStart + this.period;
       }
     }
+    return true;
   }
 
   resetRollover() {

@@ -83,31 +83,27 @@ async function bootWebsite() {
     }
     return data;
   }
-  function apply(config,physical,actor=null) {
-    const sources=new Map();
-    for(let n=1;n<=gNumSets;n++) if(gLegacySets?.has(n) && gOptions['sitesURL'+n]) sources.set(gOptions['timerId'+n],{n,url:gOptions['sitesURL'+n]});
+  function apply(config,physical) {
     gOptions=physical ?? compat(config);gStorage=browser.storage.local;gNumSets=+gOptions.numSets;
     gLegacySets=new Set([...(config.legacy?.sets ?? []),...managedSets]);
     gGotOptions=true;gDiagMode=gOptions.diagMode;gClockOffset=+gOptions.clockOffset;gIgnoreJumpSecs=+gOptions.ignoreJumpSecs;gAllFocused=gOptions.allFocused;gUseDocFocus=gOptions.useDocFocus;
     createRegExps();refreshMenus();refreshTicker();updateIcon();
     for(let n=1;n<=gNumSets;n++) gSavedTimeData[n]=gOptions['timedata'+n].toString();
-    if(gWebsite) {
-      const changed=[], current=new Set();
-      for(const n of gLegacySets) {
-        const id=gOptions['timerId'+n], url=gOptions['sitesURL'+n];
-        if(!url) continue;
-        current.add(id);
-        const old=sources.get(id);
-        if(old?.url!==url || url.includes('$S') && old.n!==n) changed.push(n);
-      }
-      for(const id of sources.keys()) if(!current.has(id)) gSiteListRequests.delete(id);
-      if(changed.length) loadSiteLists(changed,actor);
-      processTabs(false);
-    }
+    invalidateHostedLists(gOptions);
+    if(gWebsite) processTabs(false);
+  }
+  function fallbackSet(rule) {
+    if(!rule.legacySet || !gGotOptions) return;
+    for(const n of gLegacySets) if('legacy-rule-'+gOptions['timerId'+n]?.toLowerCase()===rule.id) return n;
+  }
+  function classicStatistics(rule) {
+    const n=fallbackSet(rule);
+    if(n===undefined) return null;
+    const td=gOptions['timedata'+n];
+    return {start:td[0]*1000,total:td[1]*1000};
   }
   function budget(rule,time) {
-    if(!rule.legacySet || !gGotOptions) return null;
-    const n=[...gLegacySets].find(n=>'legacy-rule-'+gOptions['timerId'+n]?.toLowerCase()===rule.id);
+    const n=fallbackSet(rule);
     if(n===undefined) return null;
     const amount=Number(gOptions['limitMins'+n]),seconds=Number(gOptions['limitPeriod'+n]);
     if(!(amount>0 && seconds>0)) return null;
@@ -141,8 +137,8 @@ async function bootWebsite() {
       if(JSON.stringify(old)!==JSON.stringify(draft.rules.filter(r=>r.legacySet===+n)) || current.sites.some(s=>sites.has(s.id) && JSON.stringify(s)!==JSON.stringify(draft.sites.find(d=>d.id===s.id)))) throw Error('This block set is managed by your administrator.');
     }
   }
-  const api=await connectWebsite(browser,{initial:()=>Object.keys(raw).length?initial:{},options,compile,apply,policy,budget,check,project:compat,managedSets,
-    statistics,statisticsView,lockdowns,sample:sampleClassicTime,timers:classicTimerRows,refreshAllowance:refreshClassicAllowance,changeAllowance:changeClassicAllowance,restartStatistics:restartClassicStatistics});
+  const api=await connectWebsite(browser,{initial:()=>Object.keys(raw).length?initial:{},options,compile,apply,policy,budget,check,project:compat,managedSets,prepareHosted:prepareHostedLists,
+    classicStatistics,statistics,statisticsView,lockdowns,sample:sampleClassicTime,timers:classicTimerRows,refreshAllowance:refreshClassicAllowance,changeAllowance:changeClassicAllowance,restartStatistics:restartClassicStatistics});
   gWebsite=api;refreshMenus();loadSiteLists();return api;
 }
 websiteService().catch(()=>{});

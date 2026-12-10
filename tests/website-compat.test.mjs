@@ -49,7 +49,7 @@ async function launch(t,saved,tabs=[tab()]) {
     commands:{onCommand:signal()}, alarms:{create(){},onAlarm:signal()},
   };
   const context=createContext({browser,Date,crypto:webcrypto,console:{log(){},warn(...args){warnings.push(args.join(' '));}},window:{setInterval(){return 1;},clearInterval(){}},
-    fetch:url=>new Promise(resolve=>requests.push({url,reply:text=>resolve({status:200,async text(){return text;}})}))});
+    fetch:url=>new Promise(resolve=>requests.push({url,reply:(text,status=200)=>resolve({status,async text(){return text;}})}))});
   runInContext(scripts,context,{importModuleDynamically:constants.USE_MAIN_CONTEXT_DEFAULT_LOADER});
   const api=await context.websiteService();
   t.after(()=>api.live.stop());
@@ -130,6 +130,21 @@ test('native lifetime and current balance survive reconfigure, background restar
   assert.equal(view.options.timedata1[1],1209);assert.equal(view.options.timedata1[3],609);
   await p.classicSave({closeTab1:false});
   view=await p.stats();assert.equal(view.options.timedata1[1],1209);assert.equal(view.native[1].balance,2691);
+
+  // A reset while the same identity runs in Classic is authoritative even
+  // when the retired native checkpoint has a larger lifetime total.
+  await p.classicSave({closeTab1:true});
+  const trackingStart=time.now()/1000;
+  await p.send({type:'restart',set:1},'stats.html');
+  time.advance(2);await p.tickClassic();
+  view=await p.stats();
+  assert.equal(view.options.timedata1[0],trackingStart);
+  assert.equal(view.options.timedata1[1],2);
+  await p.classicSave({closeTab1:false});
+  view=await p.stats();
+  assert.equal(view.options.timedata1[0],trackingStart);
+  assert.equal(view.options.timedata1[1],2,'reset Classic statistics supersede the retired native total');
+  assert.equal(view.native[1].balance,2689,'resetting statistics is independent of allowance consumption');
 });
 
 test('lockdown uses the longest enabled overlapping expiry, ignoring a disabled converted set',async t=>{
@@ -146,25 +161,126 @@ test('lockdown uses the longest enabled overlapping expiry, ignoring a disabled 
   await p.send({type:'lockdown',set:3,endTime:0},'lockdown.html');await p.api.live.flush();
   assert.equal(p.api.live.snapshot()[site].lockdownUntil,time.now()+60_000);
   assert.match(p.records.get(1).url,/website\/gate\.html/);
+  // Native settings can enable a rule whose archived Classic set is disabled.
+  // Its existing expiry, and subsequent Classic lockdowns, must now apply.
+  const draft=structuredClone(p.api.repo.config());
+  draft.rules.find(r=>r.id===ruleId(2)).enabled=true;
+  await p.send({type:'website-settings',op:'commit',base:p.api.repo.revision(),draft},'website/settings.html');
+  assert.equal(p.api.live.snapshot()[site].lockdownUntil,time.now()+300_000);
+  await p.send({type:'lockdown',set:2,endTime:time.now()/1000+360},'lockdown.html');await p.api.live.flush();
+  assert.equal(p.api.live.snapshot()[site].lockdownUntil,time.now()+360_000);
+  await p.send({type:'lockdown',set:2,endTime:0},'lockdown.html');await p.api.live.flush();
+  assert.equal(p.api.live.snapshot()[site].lockdownUntil,time.now()+60_000);
 });
 
-test('hosted source changes refresh under the saving actor, ignore stale generations, and do not fetch on content commits',async t=>{
+function optionsEditor(p) {
+  const form={inert:false},state={hidden:0,disabled:false},alerts=[];
+  const context=createContext({
+    document:{getElementById:()=>form,addEventListener(){}},
+    window:{confirm:()=>true,alert:message=>alerts.push(message),addEventListener(){}},
+    browser:{runtime:{sendMessage:message=>p.send(message,'options.html'),getPlatformInfo:async()=>({os:'win'})},storage:{onChanged:signal()}},
+    $:()=>({html:()=>'',dialog(){},button(action){state.disabled=action==='disable';},hide({complete}){state.hidden++;complete();}})
+  });
+  runInContext(readFileSync(new URL('../options.js',import.meta.url),'utf8'),context);
+  context.gWebsiteBase=p.api.repo.revision();
+  let reload;
+  context.retrieveOptions=()=>{reload=p.send({type:'website-settings',op:'classic-read'},'options.html').then(reply=>{context.gWebsiteBase=reply.base;return reply;});};
+  return {context,form,state,alerts,getReload:()=>reload};
+}
+
+for(const mode of ['password','code']) test(`hosted list save and close keep ${mode} authorization until the atomic save finishes, with retry on failure`,async t=>{
+  clock(t);
+  const saved=profile({numSets:'1',sites1:'old.example',sitesURL1:'https://lists.example/a',
+    oa:mode==='password'?'1':'2',password:'fixture-password'});
+  const editorTab={...tab(99),url:root+'options.html',active:true};
+  const p=await launch(t,saved,[editorTab]);
+  const auth=await p.send({type:'website-settings',op:'load'},'website/settings.html');
+  await p.send({type:'website-settings',op:'unlock',value:mode==='password'?'fixture-password':auth.challenge.code},'website/settings.html');
+  await p.classicSave({setName1:'Renamed'});
+  assert.equal(p.requests.length,1,'unrelated saves do not fetch the hosted list');
+  const editor=optionsEditor(p),base=p.api.repo.revision();
+  const options={...p.context.gOptions,sitesURL1:'https://lists.example/b'};
+  let pending=editor.context.commitClassicOptions(options,true);
+  await new Promise(setImmediate);
+  assert.deepEqual(p.requests.map(r=>r.url),['https://lists.example/a','https://lists.example/b']);
+  assert.equal(editor.form.inert,true);
+  assert.equal(editor.state.disabled,true);
+  assert.equal(saved.sitesURL1,'https://lists.example/a');
+  assert.equal(saved.sites1,'old.example');
+  assert.equal(p.records.has(99),true,'Save & Close has not closed while fetching');
+  // Another click (or shortcut) cannot start a second save while pending.
+  await editor.context.commitClassicOptions(options,false);
+  assert.equal(p.requests.length,2);
+  p.requests[1].reply('',503);await pending;
+  assert.match(editor.alerts[0],/HTTP 503.*Options were not saved.*Retry/);
+  assert.equal(editor.form.inert,false);
+  assert.equal(editor.state.disabled,false);
+  assert.equal(editor.state.hidden,0);
+  assert.equal(p.records.has(99),true);
+  assert.equal(p.api.repo.revision(),base);
+  assert.equal(saved.sitesURL1,'https://lists.example/a');
+  assert.equal(saved.sites1,'old.example');
+
+  // Retry the very same editor draft; no stale source commit or new unlock.
+  pending=editor.context.commitClassicOptions(options,false);
+  await new Promise(setImmediate);
+  assert.equal(p.requests[2].url,'https://lists.example/b');
+  p.requests[0].reply('stale.example');await p.flushHosted();
+  assert.equal(saved.sites1,'old.example','stale startup response cannot replace the draft');
+  p.requests[2].reply('fresh.example');await pending;
+  const reload=await editor.getReload();
+  assert.equal(reload.options.sitesURL1,'https://lists.example/b');
+  assert.equal(reload.options.sites1,'fresh.example');
+  assert.equal(saved.sites1,'fresh.example');
+  assert.equal(p.api.repo.revision(),base+1,'source and contents have one settings revision');
+  assert.equal(p.records.has(99),true,'Save leaves the editor open');
+  assert.equal(new RegExp(saved.blockRE1,'i').test('https://fresh.example/'),true);
+  assert.equal(new RegExp(saved.blockRE1,'i').test('https://old.example/'),false);
+  assert.equal(p.requests.length,3,'committing the new list does not fetch it again');
+
+  // Save & Close also waits for a successful empty response, then releases
+  // the authorization by closing the actual tab.
+  pending=editor.context.commitClassicOptions({...reload.options,sitesURL1:'https://lists.example/empty'},true);
+  await new Promise(setImmediate);
+  assert.equal(p.records.has(99),true);
+  p.requests[3].reply('  ');await pending;
+  assert.equal(saved.sitesURL1,'https://lists.example/empty');
+  assert.equal(saved.sites1,'');
+  assert.equal(saved.blockRE1,'');
+  assert.equal(p.api.repo.revision(),base+2);
+  assert.equal(p.records.has(99),false);
+  assert.equal(p.api.repo.status(99).challenge.mode,mode);
+});
+
+test('hosted list save rechecks authorization when the protected editor locks during fetch',async t=>{
   clock(t);
   const saved=profile({numSets:'1',sites1:'old.example',sitesURL1:'https://lists.example/a',oa:'1',password:'fixture-password'}),p=await launch(t,saved,[]);
   await p.send({type:'website-settings',op:'unlock',value:'fixture-password'},'website/settings.html');
-  await p.classicSave({sitesURL1:'https://lists.example/b'});
-  await p.classicSave({sitesURL1:'https://lists.example/c'});
-  await p.classicSave({sitesURL1:'https://lists.example/b'});
-  assert.deepEqual(p.requests.map(r=>r.url),['https://lists.example/a','https://lists.example/b','https://lists.example/c','https://lists.example/b']);
-  p.requests[1].reply('stale.example');p.requests[3].reply('fresh.example');p.requests[0].reply('old-stale.example');p.requests[2].reply('other-stale.example');
-  await p.flushHosted();
-  assert.equal(saved.sites1,'fresh.example');assert.equal(p.context.gOptions.sites1,'fresh.example');assert.equal(p.requests.length,4);
-  await p.classicSave({sitesURL1:'https://lists.example/empty'});p.requests[4].reply('  ');await p.flushHosted();
-  assert.equal(saved.sites1,'');assert.equal(p.requests.length,5);
-  await p.classicSave({sitesURL1:'https://lists.example/protected'});
+  await assert.rejects(p.classicSave({sitesURL1:'https://lists.example/protected'},100),/Unlock website settings/);
+  assert.equal(p.requests.length,1,'a locked editor cannot start a list fetch');
+  const pending=p.classicSave({sitesURL1:'https://lists.example/protected'});
+  const rejected=assert.rejects(pending,/Unlock website settings/);
+  await new Promise(setImmediate);
   await p.send({type:'website-settings',op:'lock'},'website/settings.html');
-  p.requests[5].reply('unauthorized.example');await p.flushHosted();
-  assert.equal(saved.sites1,'','the deferred write must recheck access at commit time');
+  p.requests[1].reply('unauthorized.example');await rejected;
+  assert.equal(saved.sitesURL1,'https://lists.example/a');
+  assert.equal(saved.sites1,'old.example');
+});
+
+test('a newly hosted list replaces native-edited scope even when it matches the archived list',async t=>{
+  clock(t);
+  const saved=profile({numSets:'1'}),p=await launch(t,saved,[]);
+  const draft=structuredClone(p.api.repo.config());
+  const site=draft.sites.find(s=>draft.rules[0].members.includes(s.id));
+  site.patterns=['native-edit.example'];
+  await p.send({type:'website-settings',op:'commit',base:p.api.repo.revision(),draft},'website/settings.html');
+  const pending=p.classicSave({sitesURL1:'https://lists.example/remote'});
+  await new Promise(setImmediate);
+  p.requests[0].reply('limits.example');await pending;
+  assert.equal(saved.sitesURL1,'https://lists.example/remote');
+  assert.equal(saved.sites1,'limits.example');
+  assert.equal(new RegExp(saved.blockRE1,'i').test('https://limits.example/'),true);
+  assert.equal(new RegExp(saved.blockRE1,'i').test('https://native-edit.example/'),false);
 });
 
 test('rolling discard preserves earlier release instants and does not fabricate use history',()=>{

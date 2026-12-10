@@ -544,6 +544,7 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     const duplicate = () => {
       const copy=structuredClone(rule); copy.id=crypto.randomUUID(); copy.name=`${rule.name} (copy)`;
       delete copy.legacySet;
+      delete copy.legacyEntry;
       if(copy.timer) copy.timer.id=crypto.randomUUID();
       expandedRules.add(copy.id);
       update(()=>draft.rules.splice(draft.rules.indexOf(rule)+1,0,copy),true);

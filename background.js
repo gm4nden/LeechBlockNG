@@ -203,36 +203,80 @@ function refreshTicker() {
 	}
 }
 
-// Load lists of sites if URLs specified
-//
-function loadSiteLists(sets = Array.from({length:gNumSets},(_,i)=>i+1), actor = null) {
-	const time = Date.now();
-	for (const set of sets) {
-		if (gLegacySets && !gLegacySets.has(set)) continue;
-		const source = gOptions[`sitesURL${set}`], id = gOptions[`timerId${set}`];
-		if (!source) continue;
-		const request = {};
-		gSiteListRequests.set(id,request);
-		const url = source.replace(/\$S/,set).replace(/\$T/,time);
-		fetch(url).then(response => {
-			if (response.status !== 200) throw Error("HTTP " + response.status);
-			return response.text();
-		}).then(text => {
-			// Two hosted sets may finish together. Read the latest revision and
-			// resolve the stable set identity only when this update gets its turn.
-			gSiteListUpdates = gSiteListUpdates.then(async () => {
-				if (gSiteListRequests.get(id) !== request || !gWebsite) return;
-				const n = Array.from({length:gNumSets},(_,i)=>i+1).find(n=>gOptions[`timerId${n}`]===id);
-				if (!n || !gLegacySets.has(n) || gOptions[`sitesURL${n}`] !== source || (source.includes("$S") && n !== set)) return;
-				const sites = cleanSites(text);
-				if (sites === gOptions[`sites${n}`]) return;
-				const regexps = getRegExpSites(sites,gOptions.matchSubdomains);
-				await gWebsite.classicSave(actor,gWebsite.repo.revision(),{
+// Hosted lists are keyed by stable set identity, not by the editor's slot.
+function hostedSources(options) {
+	const sources = new Map();
+	for (let set=1;set<=+options.numSets;set++) {
+		const url=options[`sitesURL${set}`];
+		if (url) sources.set(options[`timerId${set}`],{set,url,sites:options[`sites${set}`]});
+	}
+	return sources;
+}
+
+function sameHostedSource(a,b) {
+	return a && b && a.url===b.url && (!a.url.includes("$S") || a.set===b.set);
+}
+
+function invalidateHostedLists(options) {
+	if (!gSiteListRequests.size) return;
+	const sources=hostedSources(options);
+	for (const [id,request] of gSiteListRequests) {
+		const current=sources.get(id);
+		if (!sameHostedSource(request,current) || request.sites!==current.sites) gSiteListRequests.delete(id);
+	}
+}
+
+async function fetchHostedList(source,time) {
+	const response=await fetch(source.url.replace(/\$S/,source.set).replace(/\$T/,time));
+	if (response.status!==200) throw Error("HTTP "+response.status);
+	return cleanSites(await response.text());
+}
+
+// Resolve source changes before saving any settings. On failure the original
+// source and its matching list remain active, and the same draft can be retried.
+function prepareHostedLists(options,authorize) {
+	const previous=hostedSources(gOptions);
+	const changed=[...hostedSources(options)].filter(([id,source])=>!sameHostedSource(previous.get(id),source));
+	if (!changed.length) return null;
+	authorize();
+	const time=Date.now(),patch={};
+	for (const [id] of changed) gSiteListRequests.delete(id);
+	return Promise.all(changed.map(async ([,source])=>{
+		try {
+			const {set}=source,sites=await fetchHostedList(source,time);
+			const regexps=getRegExpSites(sites,options.matchSubdomains);
+			Object.assign(patch,{[`sites${set}`]:sites,[`blockRE${set}`]:regexps.block,[`allowRE${set}`]:regexps.allow,
+				[`referRE${set}`]:regexps.refer,[`keywordRE${set}`]:regexps.keyword});
+		} catch (error) {
+			throw Error(`Cannot load hosted list for Block Set ${source.set}: ${error.message}. Options were not saved. Retry saving when the list is reachable.`);
+		}
+	})).then(()=>patch);
+}
+
+// Refresh existing hosted sources at startup; these background writes never
+// borrow an editor's authorization or replace a source which has since changed.
+function loadSiteLists() {
+	const time=Date.now();
+	for (const [id,source] of hostedSources(gOptions)) {
+		if (!gLegacySets.has(source.set)) continue;
+		gSiteListRequests.set(id,source);
+		fetchHostedList(source,time).then(sites=>{
+			gSiteListUpdates=gSiteListUpdates.then(async ()=>{
+				if (gSiteListRequests.get(id)!==source || !gWebsite) return;
+				const current=hostedSources(gOptions).get(id);
+				if (!sameHostedSource(source,current) || source.sites!==current.sites || sites===current.sites) return;
+				const n=current.set;
+				if (!gLegacySets.has(n)) return;
+				const regexps=getRegExpSites(sites,gOptions.matchSubdomains);
+				await gWebsite.classicSave(null,gWebsite.repo.revision(),{
 					...gOptions,[`sites${n}`]:sites,[`blockRE${n}`]:regexps.block,[`allowRE${n}`]:regexps.allow,
 					[`referRE${n}`]:regexps.refer,[`keywordRE${n}`]:regexps.keyword
 				});
 			}).catch(error=>warn("Hosted list unchanged: "+error.message));
-		}).catch(error=>warn("Cannot load sites from URL: "+url+" ("+error.message+")"));
+			return gSiteListUpdates;
+		}).catch(error=>warn(`Cannot load hosted list for Block Set ${source.set}: ${error.message}`)).finally(()=>{
+			if (gSiteListRequests.get(id)===source) gSiteListRequests.delete(id);
+		});
 	}
 }
 
@@ -1435,7 +1479,7 @@ function classicLockdownExpiries(config,instant=Date.now(),options=gOptions,lega
 	const expiries=new Map(), offset=(+options.clockOffset || 0)*60;
 	for(const rule of config.rules) {
 		const set=rule.legacySet;
-		if(!rule.enabled || !set || legacy.has(set) || options["disable"+set]) continue;
+		if(!rule.enabled || !set || legacy.has(set)) continue;
 		const until=((options["timedata"+set]?.[4] ?? 0)-offset)*1000;
 		if(until<=instant) continue;
 		for(const site of rule.members) if(until>(expiries.get(site) ?? 0)) expiries.set(site,until);

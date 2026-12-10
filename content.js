@@ -15,6 +15,10 @@ var gTimerLayoutFrame = null;
 var gAlert;
 var gAlertSource;
 var gMediaRestore;
+// The background can restart while this document is still open. A token
+// scoped to this content-script instance identifies that document without
+// putting a referrer, URL or page text in extension session storage.
+const gWebsiteDocumentId = crypto.getRandomValues(new Uint32Array(4)).join("-");
 
 // Notify background script that page has loaded
 //
@@ -730,10 +734,13 @@ function handleMessage(message, sender, sendResponse) {
 			break;
 
 		case "website-page-info":
-			if (message.url === document.URL && document.readyState !== "loading") sendResponse({
-				url: document.URL, title: document.title, referrer: document.referrer,
-				text: message.text ? document.body?.innerText ?? "" : ""
-			});
+			if (message.url === document.URL) {
+				const ready = document.readyState !== "loading";
+				sendResponse({
+					url: document.URL, documentId: gWebsiteDocumentId, referrer: document.referrer,
+					...(ready ? { title: document.title, text: message.text ? document.body?.innerText ?? "" : "" } : {})
+				});
+			}
 			break;
 
 		case "website-pause-media":

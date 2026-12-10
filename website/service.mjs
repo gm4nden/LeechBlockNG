@@ -16,40 +16,72 @@ function mergeClassic(before,after,current) {
     const out={...c};for(const k of new Set([...Object.keys(a),...Object.keys(b)])) if(!same(a[k],b[k])) {if(k in b) out[k]=merge(a[k],b[k],c[k]);else delete out[k];}
     return out;
   };
+  // Both projections can become convertible when a temporary lockdown or
+  // minimum block expires. That alone is not an edit of the installed set.
+  // Keep the real evaluator until a Classic edit changes that set; distinguish
+  // these sets from converted rules deliberately deleted in website settings.
+  const classic=new Map((current.legacy?.sets ?? []).map(n=>['legacy-rule-'+current.legacy.options['timerId'+n].toLowerCase(),n]));
+  const setValues=(options,n)=>Object.fromEntries(Object.entries(options).flatMap(([key,value])=>{
+    const match=/^(.*?)(\d+)$/.exec(key);
+    return match && Number(match[2])===n?[[match[1],value]]:[];
+  }));
+  const unchanged=(a,b)=>Object.keys(a).length===Object.keys(b).length && Object.keys(a).every(key=>same(a[key],b[key]));
+  const retained=after.rules.filter(rule=>{
+    if(!classic.has(rule.id)) return false;
+    const old=before.rules.find(r=>r.id===rule.id);
+    return old && unchanged(setValues(before.legacy.options,old.legacySet),setValues(after.legacy.options,rule.legacySet));
+  });
+  if(retained.length) {
+    const legacy={...after.legacy,sets:[...after.legacy.sets],reasons:{...after.legacy.reasons},members:{...after.legacy.members}};
+    const ids=new Set(retained.map(rule=>rule.id)), sets=new Set(retained.map(rule=>rule.legacySet));
+    for(const rule of retained) {
+      legacy.sets.push(rule.legacySet);
+      legacy.reasons[rule.legacySet]='Existing Classic set retained in the original evaluator; edit its settings to review migration.';
+      legacy.members[rule.legacySet]=rule.members;
+    }
+    legacy.sets.sort((a,b)=>a-b);
+    legacy.converted=legacy.converted.filter(n=>!sets.has(n));
+    legacy.order=legacy.order.filter(id=>!ids.has(id));
+    after={...after,legacy,rules:after.rules.filter(rule=>!ids.has(rule.id))};
+  }
   const config={...current,legacy:after.legacy};
   for(const k of ['rules','sites']) {
     const old=new Map(before[k].map(item=>[item.id,item])),next=new Map(after[k].map(item=>[item.id,item])),existing=new Map(current[k].map(item=>[item.id,item]));
-    const remaining=current[k].filter(item=>next.has(item.id) || (k==='rules'?!item.legacySet:!old.has(item.id))).map(item=>{
+    const referenced=id=>config.rules.some(r=>r.members.includes(id));
+    const remaining=current[k].filter(item=>next.has(item.id) || (k==='rules'?!item.legacySet:!old.has(item.id) || referenced(item.id))).map(item=>{
       if(!next.has(item.id)) return item;
-      if(k==='sites' && !after.rules.some(r=>r.members.includes(item.id)) && current.rules.some(r=>!r.legacySet && r.members.includes(item.id))) return item;
+      if(k==='sites' && !after.rules.some(r=>r.members.includes(item.id)) && referenced(item.id)) return item;
       return merge(old.get(item.id),next.get(item.id),item);
     });
-    const added=after[k].filter(item=>!existing.has(item.id) && (!old.has(item.id) || k==='sites' && config.rules.some(r=>r.members.includes(item.id))));
+    const added=after[k].filter(item=>!existing.has(item.id) && (!old.has(item.id) || (k==='rules'?classic.has(item.id):referenced(item.id))));
     config[k]=[...remaining,...added];
     if(k==='rules' && !same(before.legacy?.order,after.legacy?.order)) {
       const byId=new Map(config.rules.map(r=>[r.id,r]));
       const ordered=after.rules.filter(r=>byId.has(r.id)).map(r=>byId.get(r.id));
       config.rules=config.rules.map(r=>next.has(r.id)?ordered.shift():r);
     }
-    if(k==='sites') for(const site of current.sites) if(!config.sites.some(s=>s.id===site.id) && current.rules.some(r=>!r.legacySet && r.members.includes(site.id))) config.sites.push(site);
   }
   return config;
 }
 
 const clockText=minutes=>`${String(Math.floor(minutes/60)).padStart(2,'0')}${String(minutes%60).padStart(2,'0')}`;
-const CLASSIC_PERIODS=new Set([5,10,15,20,30,60,90,120,180,240,360,480,720,1440,2880,4320,5760,10080]);
-function classicSchedule(rule) {
+const CLASSIC_PERIODS=new Set([5,10,15,20,30,60,90,120,180,240,360,480,720,1440,2880,4320,5760,10080,20160,43200,86400,129600]);
+function classicSchedule(rule,selected) {
+  if(!rule) return {};
   const days=Array.from({length:7},()=>[]);
   for(const [from,to] of compileSchedule(rule.schedule)) {
-    if(from%MINUTE || to%MINUTE) return null;
     for(let d=Math.floor(from/DAY);d<7 && d*DAY<to;d++) days[d].push([Math.max(from-d*DAY,0)/MINUTE,Math.min(to-d*DAY,DAY)/MINUTE]);
   }
-  const periods=days.find(day=>day.length);
-  if(!periods) return rule.kind==='budget' && rule.combine==='or'?{times:'',days:Array(7).fill(true),conjMode:false}:null;
-  if(days.some(day=>day.length && !same(day,periods))) return null;
-  const allDay=same(periods,[[0,1440]]);
-  return {times:rule.kind==='budget' && allDay && rule.combine!=='or'?'':periods.map(([a,b])=>`${clockText(a)}-${clockText(b)}`).join(','),
-    days:days.map(day=>day.length>0),conjMode:rule.kind==='budget' && !allDay && rule.combine!=='or'};
+  const or=rule.kind==='budget' && rule.combine==='or';
+  if(!days.some(day=>day.length)) return {times:or?'':null,days:Array(7).fill(or),conjMode:false};
+  // An explicit Classic day edit supersedes the website's day selection.
+  // Where it leaves just one daily pattern, its hours can still be carried.
+  const active=days.filter(day=>day.length), retained=selected && days.filter((day,d)=>selected[d] && day.length);
+  const patterns=retained?.length?retained:active, periods=patterns[0];
+  const uniform=patterns.every(day=>same(day,periods)) && periods.every(([a,b])=>Number.isInteger(a) && Number.isInteger(b));
+  const allDay=uniform && same(periods,[[0,1440]]);
+  return {times:!uniform?null:rule.kind==='budget' && allDay && !or?'':periods.map(([a,b])=>`${clockText(a)}-${clockText(b)}`).join(','),
+    days:days.map(day=>day.length>0),conjMode:rule.kind==='budget' && !allDay && !or,allDay};
 }
 
 // Classic still shows the archived projection. When a change puts a rule
@@ -77,12 +109,21 @@ function carryClassicValues(before,after,current,options,compile) {
     const field=(label,key,value,base,encoded=value)=>carry(label,[key],value,base,{[key]:encoded});
     field('Name','setName',rule.name,old?.name);
     field('Enabled state','disable',rule.enabled,old?.enabled,!rule.enabled);
-    const scheduleValue=r=>r && [r.schedule,r.kind,r.combine];
-    carry('Schedule',['times','days','conjMode'],scheduleValue(rule),scheduleValue(old),rule.kind==='repeat'?null:classicSchedule(rule));
+    if(rule.kind!=='repeat') {
+      const schedule=classicSchedule(rule,unchanged(['days'])?undefined:options['days'+n]), previous=classicSchedule(old);
+      // The three Classic controls are separate edits. Compare their projected
+      // values separately instead of treating any edit as replacing all three.
+      const times=schedule.times==='' && schedule.allDay && !unchanged(['conjMode'])?'0000-2400':schedule.times;
+      carry('Schedule hours',['times'],schedule.times,previous.times,times===null?null:{times});
+      field('Schedule days','days',schedule.days,previous.days);
+      const intersection=r=>r?.kind==='budget' && r.combine!=='or';
+      carry('Schedule conjunction',['conjMode'],[schedule.conjMode,intersection(rule)],[previous.conjMode,intersection(old)],
+        {conjMode:Boolean(options['times'+n] && intersection(rule))});
+    }
     if(rule.kind==='budget') {
       field('Allowance','limitMins',rule.amount,old?.amount,String(rule.amount));
       carry('Allowance period',['limitPeriod'],rule.period,old?.period,CLASSIC_PERIODS.has(rule.period)?{limitPeriod:String(rule.period*60)}:null);
-      carry('Reset offset',['limitOffset'],rule.offset??0,old?.offset??0,(rule.offset??0)%60===0?{limitOffset:String((rule.offset??0)/60)}:null);
+      carry('Reset offset',['limitOffset'],rule.offset??0,old?.offset??0,(rule.offset??0)%60===0?{limitOffset:rule.offset?String(rule.offset/60):''}:null);
       field('Rollover','rollover',Boolean(rule.rollover),Boolean(old?.rollover));
       if(rule.method!=='fixed' || Boolean(rule.legacyPeriod)!==Boolean(old?.legacyPeriod) || rule.grants?.length) lost.add('Replenishment method and grants');
     } else if(old?.kind==='budget' && rule.kind!=='repeat') {
@@ -107,7 +148,7 @@ function carryClassicValues(before,after,current,options,compile) {
     const exceptions=uniform(sites,s=>[...s.exceptions].sort());
     const patterns=list(sites,'patterns');
     const representable=exceptions && [...patterns,...exceptions].every(s=>!s.includes('://'));
-    carry('Website scope',['sites'],scope(sites),scope(prior),representable?{sites:[...patterns,...exceptions.map(s=>'+'+s)].join(' ')}:null);
+    carry('Website scope',['sites','sitesURL'],scope(sites),scope(prior),representable?{sites:[...patterns,...exceptions.map(s=>'+'+s)].join(' ')}:null);
     const readBasis=(r,ss)=>r?.basis ?? uniform(ss,s=>s.basis);
     const basis=readBasis(rule,sites);
     carry('Usage basis',['countFocus','countAudio'],basis,readBasis(old,prior),basis?{countFocus:basis.includes('focused'),countAudio:basis.includes('audio')}:null);
@@ -116,7 +157,14 @@ function carryClassicValues(before,after,current,options,compile) {
       carry(label,[legacy],sites.map(read),prior.map(read),value===undefined?null:{[legacy]:encode(value)});
     };
     siteField('Browser windows','incogMode',s=>s.privacy??'any',v=>({any:'0',normal:'1',private:'2'})[v]);
-    siteField('Tab activity','activeTabMode',s=>s.tabScope??'any',v=>({any:'0',active:'1',background:'2'})[v]);
+    const tabScope=s=>s.tabScope??'any', tabMode={any:'0',active:'1',background:'2'};
+    siteField('Tab activity','activeTabMode',tabScope,v=>tabMode[v]);
+    const scopeMode=uniform(sites,tabScope);
+    // Classic filters blocking by activeTabMode, but charges usage regardless
+    // of that setting. Report the accounting difference even when the scope
+    // itself was representable (unless the Classic editor replaced it).
+    if(tabMode[scopeMode]===options['activeTabMode'+n] &&
+      (scopeMode==='background' || scopeMode==='active' && (!options['countFocus'+n] || options.allFocused))) lost.add('Tab-scope usage accounting');
     siteField('Hash matching','ignoreHash',s=>s.ignoreHash??false);
     for(const [label,legacy,key] of [['Block expression','regexpBlock','regexBlock'],['Allow expression','regexpAllow','regexAllow']]) {
       const read=s=>s[key]??'';
@@ -172,20 +220,20 @@ export async function connectWebsite(browser,classic) {
     const draft={...current,rules:current.rules.map(r=>r===target?{...r,timer:{...r.timer,...placement}}:r)};
     try{await repo.commit({actor,draft,base:repo.revision()});return {saved:true};}catch{return {saved:false};}
   }});
-  repo=createRepository({storage:browser.storage.local,live,initial:async()=>migrateLegacy(await classic.initial(),{source:'profile'}),project:classic.project,applyClassic:classic.apply,legacyPolicy:classic.policy,classicBudget:classic.budget,checkDraft:classic.check});
+  repo=createRepository({storage:browser.storage.local,live,initial:async()=>migrateLegacy(await classic.initial(),{source:'profile'}),project:classic.project,applyClassic:classic.apply,legacyPolicy:classic.policy,classicBudget:classic.budget,classicStatistics:classic.classicStatistics,checkDraft:classic.check});
   await repo.start();await live.start();
   const sync=createSyncTransfer(browser.storage.sync), imported=new Map(), previews=new Map();
   const root=browser.runtime.getURL(''), settings=root+'website/settings.html', advanced=root+'options.html';
   function actorOf(sender){return sender?.tab?.id ?? null;}
-  function forget(id){repo.forget(id);sync.forget(id);imported.delete(id);previews.delete(id);}
+  function lock(id){repo.forget(id);sync.forget(id);previews.delete(id);}
+  function forget(id){lock(id);imported.delete(id);}
   browser.tabs.onRemoved.addListener(forget);
   browser.tabs.onUpdated.addListener((id,change)=>{if(change.url && ![settings,advanced].includes(change.url.split(/[?#]/)[0])) forget(id);});
-  async function inspectImport(actor,text,preview=true){
+  async function inspectImport(actor,text){
     repo.denyAccess(actor);
     const base=repo.revision(), plan=await parseImport(text,{previous:repo.config(),now:Date.now()});
     if(base!==repo.revision()) throw Error('Settings changed during import. Review the import again.');
     repo.denyAccess(actor);
-    if(!preview) return plan;
     const candidate=crypto.randomUUID();
     previews.set(actor,{candidate,base,notices:plan.notices,config:plan.config});
     return {candidate,config:plan.config,notices:plan.notices};
@@ -196,12 +244,25 @@ export async function connectWebsite(browser,classic) {
     repo.authorize(actor,[{entity:'general',surfaces:['general']},...changes(repo.config(),plan.config)]);
     imported.set(actor,plan); previews.delete(actor);
   }
-  async function classicSave(actor,base,raw,{inspect=false,allowLossy=false}={}) {
+  async function classicSave(actor,base,raw,{inspect=false,allowLossy=false,refreshHosted=false}={}) {
     repo.denyAccess(actor);
-    if(base!==repo.revision()) throw Error('Settings changed in another editor. Reopen Classic settings to review them.');
-    const {draft,losses,notices}=classicDraft(repo.config(),classic.options(),raw,classic.compile,Date.now());
-    if(inspect) return {notices:[...losses,...repo.inspect(actor,draft).notices]};
-    if(losses.length && !allowLossy) throw Error(losses.join('\n')+'\nConfirm this conversion before saving.');
+    const reviewBase=()=>{if(base!==repo.revision()) throw Error('Settings changed in another editor. Reopen Classic settings to review them.');};
+    reviewBase();
+    let plan=classicDraft(repo.config(),classic.options(),raw,classic.compile,Date.now());
+    if(inspect) return {notices:[...plan.losses,...repo.inspect(actor,plan.draft).notices]};
+    const reviewLosses=()=>{if(plan.losses.length && !allowLossy) throw Error(plan.losses.join('\n')+'\nConfirm this conversion before saving.');};
+    reviewLosses();
+    if(refreshHosted) {
+      const pending=classic.prepareHosted?.(plan.draft.legacy.options,()=>repo.authorize(actor,changes(repo.config(),plan.draft)));
+      if(pending) {
+        const patch=await pending;
+        reviewBase();
+        repo.denyAccess(actor);
+        plan=classicDraft(repo.config(),classic.options(),{...raw,...patch},classic.compile,Date.now());
+        reviewLosses();
+      }
+    }
+    const {draft,notices}=plan;
     return repo.commit({actor,base,draft,notices,allowLossy});
   }
   function targets(actor) {
@@ -234,20 +295,18 @@ export async function connectWebsite(browser,classic) {
     if(msg.op==='toolbar-status' && /\/popup\.html$/.test(page)) return {label:repo.status(null).label};
     if(msg.op==='statistics' && page===root+'stats.html') return live.statisticsView();
     if(msg.op==='classic-read' && page===advanced) {repo.denyAccess(actor);return {base:repo.revision(),options:classic.options()};}
-    if((msg.op==='classic-save' || msg.op==='classic-plan') && page===advanced) return classicSave(actor,msg.base,msg.options,{inspect:msg.op==='classic-plan',allowLossy:msg.allowLossy===true});
+    if((msg.op==='classic-save' || msg.op==='classic-plan') && page===advanced) return classicSave(actor,msg.base,msg.options,{inspect:msg.op==='classic-plan',allowLossy:msg.allowLossy===true,refreshHosted:true});
     if(msg.op==='classic-import' && page===advanced) {
       repo.denyAccess(actor);
       if(msg.base!==repo.revision()) throw Error('Settings changed in another editor. Reopen Classic settings to review them.');
       return parseImport(msg.text,{previous:withClassicIdentities(repo.config(),classic.options()),classicOnly:true}).config.legacy.options;
     }
-    if(msg.op==='classic-sync' && page===advanced){repo.authorize(actor,[{surfaces:['general'],entity:'general'}]);return sync.write(actor,await exportSettings(repo.config()),()=>repo.authorize(actor,[{surfaces:['general'],entity:'general'}]));}
-    if(msg.op==='classic-sync-read' && page===advanced){const plan=await inspectImport(actor,await sync.read(actor),false);if(!plan.config.legacy?.options)throw Error('Review website settings in General → Import.');return plan.config.legacy.options;}
     if(page!==settings || actor==null) throw Error('Open website settings to perform this operation.');
     switch(msg.op){
       case 'status':return repo.status(actor);
       case 'load':return repo.status(actor,true);
       case 'unlock':return repo.unlock(actor,msg.value);
-      case 'lock':forget(actor);return repo.status(actor,true);
+      case 'lock':lock(actor);return repo.status(actor,true);
       case 'inspect-import':return inspectImport(actor,msg.text);
       case 'accept-import':return acceptImport(actor,msg.candidate);
       case 'inspect-conversion':return repo.inspect(actor,msg.draft);
@@ -264,7 +323,7 @@ export async function connectWebsite(browser,classic) {
           if(!history.some(v=>same(withCurrentAccess(v.config,repo.config()).legacy,msg.draft.legacy))) throw Error('Review changed classic settings through Import or the advanced editor.');
         }
         const notices=inspected?plan.notices:undefined;
-        const reply=await repo.commit({actor,base:msg.base,draft:msg.draft,allowLossy:msg.allowLossy===true,notices});imported.delete(actor);previews.delete(actor);return reply;
+        const reply=await repo.commit({actor,base:msg.base,draft:msg.draft,imported:inspected,allowLossy:msg.allowLossy===true,notices});imported.delete(actor);previews.delete(actor);return reply;
       }
       default:throw Error('Unknown website settings operation.');
     }

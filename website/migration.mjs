@@ -122,17 +122,19 @@ function fingerprint(options, set, exact = false) {
     get('blockURL'), !!(get('limitMins') && get('limitPeriod')), !!get('times'), get('conjMode'),
     ...(exact ? [get('limitMins'), get('limitPeriod'), get('times'), get('days'), get('delaySecs')] : [])]);
 }
-function priorSet(options, set, previous, used, exact) {
+function priorSet(options, set, previous, used, exact, namedOnly) {
   const key = fingerprint(options, set, exact);
   const matches = [];
   for (let old = 1; old <= Number(previous?.numSets || 0); old++) {
     const id = previous[`timerId${old}`];
     if (UUID.test(id ?? '') && !used.has(id.toLowerCase()) && fingerprint(previous, old, exact) === key) matches.push(old);
   }
+  const name = options[`setName${set}`] ?? '';
+  const named = name ? matches.filter(old => previous[`setName${old}`] === name) : [];
+  if (named.length === 1) return named[0];
+  if (namedOnly) return null;
   if (matches.length === 1) return matches[0];
   if (matches.length > 1) {
-    const named = matches.filter(old => previous[`setName${old}`] === (options[`setName${set}`] ?? ''));
-    if (named.length === 1) return named[0];
     // An unchanged duplicate occupying the same original slot is safe to
     // retain; otherwise the file lacks enough information to identify it.
     if (exact && matches.includes(set)) return set;
@@ -191,16 +193,18 @@ function normalizeLegacy(input, source, previous, notices) {
     }
     ids.add(id.toLowerCase());
   }
-  // A loosely matching earlier slot must not take an ID from a later exact
-  // match (including a renamed/reordered set in a pre-ID backup).
-  for (let set = 1; set <= count; set++) {
-    const key = `timerId${set}`;
-    if (options[key]) continue;
-    const match = priorSet(options, set, prior, ids, true);
-    if (match === null) continue;
-    const id = prior[`timerId${match}`];
-    options[key] = id;
-    ids.add(id.toLowerCase());
+  // Match named originals across the entire backup before assigning
+  // anonymous matches. A copy appearing first must not inherit their usage.
+  for (const [exact,namedOnly] of [[true,true],[false,true],[true,false]]) {
+    for (let set = 1; set <= count; set++) {
+      const key = `timerId${set}`;
+      if (options[key]) continue;
+      const match = priorSet(options, set, prior, ids, exact, namedOnly);
+      if (match === null) continue;
+      const id = prior[`timerId${match}`];
+      options[key] = id;
+      ids.add(id.toLowerCase());
+    }
   }
   for (let set = 1; set <= count; set++) {
     const key = `timerId${set}`;
@@ -309,9 +313,10 @@ function projection(options, set, timedata, now) {
   if (get('applyFilter') || get('closeTab') || get('minBlock') || get('reloadSecs') || get('addHistory') || get('customMsg') || get('allowOverride') || get('passwordRequire') !== '0' || get('passwordSetSpec') || (!block && !delay)) return reason('Custom block actions, password admission or override behavior are retained in the original engine.');
   if (!days.length || get('conjMode') && (!times || !hasLimit) || !times && !hasLimit || !!get('limitMins') !== !!get('limitPeriod')) return reason('Incomplete or inactive blocking conditions are retained without enabling a restriction.');
   if (delay && (hasLimit || !get('delayFirst') || get('delayFirstMode') !== '0' || get('delayAllowMins'))) return reason('Per-page, per-set, limited-time or budget-triggered delay requires the original delay evaluator.');
-  if (!delay && !get('activeBlock')) return reason('Navigation-only (non-immediate) blocking is retained in the original engine.');
+  if (!get('activeBlock')) return reason('Navigation-only (non-immediate) blocking is retained in the original engine.');
   const warningSeconds = Number(options.warnSecs || 0);
   if (warningSeconds > 86400 && (!options.warnImmediate || get('activeBlock'))) return reason('Advance warning exceeds the website editor range.');
+  if (delay && warningSeconds > 0 && (times !== '0000-2400' || days.length !== 7)) return reason('Advance warnings for scheduled delay are retained in the original evaluator.');
   const siteBasis = basis(options,set);
   const site = {patterns,exceptions,basis:siteBasis,legacyMatch:true,matchSubdomains:options.matchSubdomains,ignoreHash:get('ignoreHash'),legacyAllowLBWebsite:options.allowLBWebsite};
   if (warningSeconds > 0 && warningSeconds <= 86400 && (!options.warnImmediate || get('activeBlock'))) site.warningSeconds = warningSeconds;
@@ -356,19 +361,33 @@ function siteName(candidate) {
   if (candidate.name.toLowerCase().startsWith(name.toLowerCase()) && !/[a-z]/i.test(candidate.name.charAt(name.length))) return candidate.name.slice(0,name.length);
   return name.charAt(0).toUpperCase() + name.slice(1);
 }
-function assignSites(candidates, config, previous, reasons) {
-  const old = previousConfig(previous);
-  const previousSites = new Map((old?.sites ?? []).filter(site => site.legacyMatch).map(site => [matchKey(site),site]));
+// A renamed site can retain the deterministic ID of its former scope.
+// Reserve all installed IDs before generating identities for new scopes,
+// including scopes which will only be associated with a Classic rule.
+function siteIdentity(previous) {
+  const sites = previousConfig(previous)?.sites ?? [];
+  const previousSites = new Map(sites.filter(site => site.legacyMatch).map(site => [matchKey(site),site]));
+  const reserved = new Set(sites.map(site => site.id));
   const claimed = new Set();
+  return site => {
+    const key = matchKey(site), prior = previousSites.get(key);
+    let id;
+    if (prior && !claimed.has(prior.id)) id = prior.id;
+    else {
+      id = `legacy-site-${hash(key)}-${hash(key,83492791)}`;
+      for (let n = 0; reserved.has(id) || claimed.has(id); n++) id = `legacy-site-${stableUUID(n ? `${key}:${n}` : key)}`;
+    }
+    claimed.add(id);
+    return {id,name:prior?.name};
+  };
+}
+
+function assignSites(candidates, config, identifySite, reasons) {
   const identities = new Map();
   const makeSite = (candidate, patterns) => {
     const site = {...candidate.site,patterns};
-    const key = matchKey(site);
-    const prior = previousSites.get(key);
-    let id = prior && !claimed.has(prior.id) ? prior.id : `legacy-site-${hash(key)}-${hash(key,83492791)}`;
-    if (claimed.has(id)) id = `legacy-site-${stableUUID(key)}`;
-    claimed.add(id);
-    const value = {...site,id,name:prior?.name || siteName(candidate)};
+    const {id,name} = identifySite(site);
+    const value = {...site,id,name:name || siteName(candidate)};
     config.sites.push(value);
     identities.set(value.id, {patterns:targetList(patterns.join(' ')),exceptions:exceptionKey(value)});
     return value;
@@ -433,13 +452,30 @@ function claimFallbackSites(config, previous, members) {
   const exact = new Set(old.sites.filter(site => site.legacyMatch).map(matchKey));
   const claimed = new Set(config.sites.map(site => site.id));
   const previousRules = new Map(old.rules.map(rule => [rule.id,rule]));
-  const nativeMembers = new Set(old.rules.filter(rule => !rule.legacySet).flatMap(rule => rule.members));
+  const authoredMembers = new Map();
+  const priorOptions = old.legacy?.options ?? {};
+  for (const rule of old.rules) {
+    // Website-authored memberships can also belong to a migrated shared
+    // rule. An unrelated Classic set must not move their website identity.
+    const n = rule.legacySet;
+    const targets = new Set(targetList(priorOptions[`sites${n}`]));
+    const exceptions = exceptionKey({
+      exceptions:[...targets].filter(token => token.startsWith('+')).map(token => token.slice(1)),
+      matchSubdomains:priorOptions.matchSubdomains,ignoreHash:priorOptions[`ignoreHash${n}`],legacyAllowLBWebsite:priorOptions.allowLBWebsite,
+    });
+    for (const id of rule.members) {
+      const site = old.sites.find(item => item.id === id);
+      if (n && site?.legacyMatch && exceptionKey(site) === exceptions && targetList(site.patterns.join(' ')).every(pattern => targets.has(pattern))) continue;
+      if (!authoredMembers.has(id)) authoredMembers.set(id,[]);
+      authoredMembers.get(id).push(rule.id);
+    }
+  }
   for (const site of config.sites) {
     if (exact.has(matchKey(site))) continue;
     const rule = config.rules.find(rule => {
       const prior = previousRules.get(rule.id)?.members;
       return rule.members.length === 1 && rule.members[0] === site.id && prior?.length === 1 &&
-        !claimed.has(prior[0]) && !nativeMembers.has(prior[0]);
+        !claimed.has(prior[0]) && !authoredMembers.get(prior[0])?.some(id => id !== rule.id);
     });
     if (!rule) continue;
     const prior = old.sites.find(item => item.id === previousRules.get(rule.id).members[0]);
@@ -456,7 +492,7 @@ function claimFallbackSites(config, previous, members) {
 // Give original-engine rules a discoverable place on the website screen
 // without representing those rules in the new engine. Only exact, whole-site
 // scopes get an association; ambiguous targets remain in the advanced editor.
-function associateLegacySets(options, config, legacySets, {create=false,previous}={}) {
+function associateLegacySets(options, config, legacySets, {create=false,identifySite}={}) {
   const members = {};
   for (const set of legacySets) {
     const get = key => options[`${key}${set}`];
@@ -469,7 +505,7 @@ function associateLegacySets(options, config, legacySets, {create=false,previous
       exceptions:[...new Set(tokens.filter(token => token.startsWith('+')).map(token => token.slice(1)))],
       basis:basis(options,set),legacyMatch:true,matchSubdomains:options.matchSubdomains,ignoreHash:get('ignoreHash'),legacyAllowLBWebsite:options.allowLBWebsite};
     if (targetErrors(site).length) continue;
-    const key = matchKey(site), remaining = new Set(targetList(site.patterns.join(' ')));
+    const remaining = new Set(targetList(site.patterns.join(' ')));
     const matching = [];
     let ambiguous = false;
     for (const existing of config.sites) {
@@ -482,9 +518,8 @@ function associateLegacySets(options, config, legacySets, {create=false,previous
     }
     if (!remaining.size) members[set] = matching;
     else if (create && !matching.length && !ambiguous) {
-      const prior = previousConfig(previous)?.sites?.find(item => item.legacyMatch && matchKey(item) === key);
-      const id = prior && !config.sites.some(item => item.id === prior.id) ? prior.id : `legacy-site-${hash(key)}-${hash(key,83492791)}`;
-      config.sites.push({...site,id,name:prior?.name ?? siteName({site,name:get('setName')})});
+      const {id,name} = identifySite(site);
+      config.sites.push({...site,id,name:name ?? siteName({site,name:get('setName')})});
       members[set] = [id];
     } else if (matching.length) members[set] = matching;
   }
@@ -530,10 +565,11 @@ export function migrateLegacy(input, {source='profile',now=Date.now(),previous}=
     if (candidate.reason) reasons[set] = candidate.reason;
     else candidates.push(candidate);
   }
-  assignSites(candidates,config,previous,reasons);
+  const identifySite = siteIdentity(previous);
+  assignSites(candidates,config,identifySite,reasons);
   const converted = config.rules.map(rule => rule.legacySet);
   const legacySets = meaningful.filter(set => !converted.includes(set));
-  const members = associateLegacySets(options,config,legacySets,{create:true,previous});
+  const members = associateLegacySets(options,config,legacySets,{create:true,identifySite});
   claimFallbackSites(config,previous,members);
   config.legacy = {options,sets:legacySets,converted,order: config.rules.map(rule => rule.id),reasons,members};
   for (const set of legacySets) notices.push(`Block set ${set} (${options[`setName${set}`] || `Block Set ${set}`}): ${reasons[set]}`);
@@ -616,7 +652,7 @@ function validateArchive(legacy, rules) {
 }
 
 /** Validate a complete settings candidate without reading or writing storage. */
-export function validateConfig(config) {
+export function validateConfig(config, {allowUnreachable=false}={}) {
   if (!validKeys(config,'sites rules protection legacy general') || !Array.isArray(config.sites) || !Array.isArray(config.rules) || !record(config.protection) ||
     config.sites.some(site => !record(site)) || config.rules.some(rule => !record(rule))) error('Invalid website settings structure.');
   const protection = config.protection;
@@ -658,8 +694,10 @@ export function validateConfig(config) {
   if (problems.length) error(problems.join('\n'));
   if (config.legacy !== undefined) {
     validateArchive(config.legacy,config.rules);
-    const errors = protectionErrors(protection,{blocked:getMinPeriods(config.legacy.options.apt),offset:Number(config.legacy.options.clockOffset) || 0});
-    if (errors.length) error(errors.join('\n'));
+    if (!allowUnreachable) {
+      const errors = protectionErrors(protection,{legacyOptions:config.legacy.options});
+      if (errors.length) error(errors.join('\n'));
+    }
   }
   else if (config.rules.some(rule => own(rule,'legacySet'))) error('Migrated rules require legacy identity metadata.');
   return config;

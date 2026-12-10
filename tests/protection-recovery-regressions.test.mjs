@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createRepository,STATE,USAGE} from '../website/repository.mjs';
+import {migrateLegacy,validateConfig} from '../website/migration.mjs';
+import {createEngine} from '../prototype/simulation.mjs';
+import {withCurrentAccess} from '../prototype/workspace.mjs';
+
+const at=(h,m=0,s=0)=>new Date(2026,11,7,h,m,s).getTime(); // Monday
+const everyDay=Array(7).fill(true), monday=[false,true,false,false,false,false,false];
+const schedule=(start,end,days=[1])=>({days,start,end});
+const protection=(windows,extra={})=>({enabled:true,surfaces:['sites','groups','general','protection','about:addons'],windows,...extra});
+
+async function fixture({saved={},plan,now=at(9),legacyPolicy,project}) {
+  let engine, instant=now, duringTransaction;
+  const storage={get:async()=>structuredClone(saved),set:async data=>Object.assign(saved,structuredClone(data))};
+  const live={
+    configure(config,{checkpoint}) {engine=createEngine(config,{start:instant,checkpoint});},
+    snapshot:()=>engine.snapshot(), checkpoint:()=>engine.checkpoint(), seeds:()=>engine.seeds(),
+    async transaction(work) {
+      engine.advanceTo(Math.max(instant,engine.time));
+      duringTransaction?.();
+      const result=await work(engine.checkpoint());
+      engine=engine.reconfigure(result.config,result.checkpoint);
+    },
+  };
+  const repo=createRepository({storage,live,initial:()=>plan,clock:()=>instant,legacyPolicy,project});
+  await repo.start();
+  return {repo,saved,live,set:t=>{instant=t;},during:f=>{duringTransaction=f;},
+    open:(rule,url)=>engine.apply({type:'open',site:rule.members[0],tab:rule.id,url,focused:true}),
+    advance:t=>{instant=t;engine.advanceTo(t);},draft:()=>structuredClone(repo.config()),
+    commit:(draft,extra={})=>repo.commit({actor:7,base:repo.revision(),draft,...extra})};
+}
+
+function oldProfile(config,seeds={}) {
+  const version={revision:0,date:new Date(at(9)).toISOString(),summary:['Old settings'],config:withCurrentAccess(config)};
+  return {[STATE]:{schema:1,workspace:{format:2,revision:0,config,versions:[version]},notices:[],retired:{}},
+    [USAGE]:{revision:0,checkpoint:createEngine(config,{start:at(9),seeds}).checkpoint()}};
+}
+
+test('Classic deterministic General locks and access windows are a union of selected weekly intervals',()=>{
+  const {config}=migrateLegacy({numSets:'3',apt:'0950-1000',
+    times1:'1000-1010',days1:monday,prevGenOpts1:true,
+    times2:'1010-1020',days2:monday,prevOpts2:true,prevGenOpts2:true,
+    times3:'1020-1030',days3:monday,prevOpts3:true},{now:at(9)});
+  config.protection=protection([schedule('09:55:30','10:20')]);
+  assert.throws(()=>validateConfig(config),/Classic.*General/);
+  config.protection.windows=[schedule('09:55','09:59'),schedule('10:10','10:15')];
+  assert.throws(()=>validateConfig(config),/Classic.*General/,'disjoint editing windows can both be unavailable');
+  config.protection.windows.push(schedule('11:00','11:00:01'));
+  assert.equal(validateConfig(config),config,'a disjoint accessible opening is sufficient');
+  config.protection.windows=[schedule('09:55:30','10:20')];
+  // A one-second overlap with actual editing access is sufficient. PrevOpts
+  // alone restricts its set, not the native Protection surface.
+  config.protection.windows[0].end='10:20:01';
+  assert.equal(validateConfig(config),config);
+  config.legacy.options.prevGenOpts3=true;
+  assert.throws(()=>validateConfig(config),/Classic.*General/);
+  config.legacy.options.disable3=true;
+  assert.equal(validateConfig(config),config);
+  config.legacy.options.disable3=false;
+  config.legacy.options.conjMode3=true;
+  config.legacy.options.limitMins3='10'; config.legacy.options.limitPeriod3='3600';
+  assert.equal(validateConfig(config),config,'conjunctive allowance lock is not determined by the schedule alone');
+  config.protection.windows=[schedule('10:00','10:10',[2])];
+  assert.equal(validateConfig(config),config,'unselected Classic weekdays remain available');
+  config.protection.windows=[schedule('10:00','10:10')];
+  config.protection.surfaces=['sites','groups','general'];
+  assert.equal(validateConfig(config),config,'Protection itself is editable outside its native schedule');
+
+  const shifted=migrateLegacy({numSets:'1',clockOffset:'-60',times1:'2330-2400',days1:[true,false,false,false,false,false,false],prevGenOpts1:true},{now:at(9)}).config;
+  shifted.protection=protection([schedule('00:30','01:00')]);
+  assert.throws(()=>validateConfig(shifted),/Classic.*General/);
+  shifted.protection.windows[0].end='01:00:01';
+  assert.equal(validateConfig(shifted),shifted,'offset carry keeps the actual selected Classic weekday');
+});
+
+test('older unreachable settings boot unchanged and permit only an authorized valid Protection repair',async()=>{
+  const {config}=migrateLegacy({numSets:'2',apt:'1000-1010',
+    sites1:'blocked.example',times1:'0000-2400',days1:everyDay,activeBlock1:true,
+    sites2:'classic.example',times2:'1010-1020',days2:monday,prevOpts2:true,prevGenOpts2:true},{now:at(9)});
+  config.protection=protection([schedule('10:00','10:20')],{accessMode:'code'});
+  assert.throws(()=>validateConfig(config),/Classic.*General/);
+  const saved=oldProfile(config), before=structuredClone(saved);
+  const f=await fixture({saved,legacyPolicy:(_,now)=>({
+    readReason:now>=at(10) && now<at(10,10)?'Classic access prevention is active.':'',
+    generalLocked:now>=at(10,10) && now<at(10,20),
+  })});
+  assert.deepEqual(saved,before,'boot must not change a formerly valid configuration or usage');
+  const rule=config.rules.find(r=>r.legacySet===1);
+  f.open(rule,'https://blocked.example/');
+  assert.equal(f.live.snapshot()[rule.members[0]].state,'blocked','website enforcement starts despite unreachable editing windows');
+  const repair=f.draft(); repair.protection.windows.push(schedule('11:00','11:30'));
+  await assert.rejects(f.commit(repair),/Unlock/);
+  const challenge=f.repo.status(7,true).challenge;
+  const response=await f.repo.unlock(7,challenge.code);
+  assert.match(response.protectionRecovery,/Classic.*General/);
+  await assert.rejects(f.commit(repair,{actor:8}),/Unlock/);
+  const mixed=structuredClone(repair); mixed.rules[0].name='Changed restriction';
+  await assert.rejects(f.commit(mixed),/Locked/);
+  const changedChallenge=structuredClone(repair); delete changedChallenge.protection.accessMode;
+  await assert.rejects(f.commit(changedChallenge),/Locked/);
+  await assert.rejects(f.commit(repair,{imported:true}),/Locked/);
+  const invalid=f.draft(); invalid.protection.windows[0].end='10:19';
+  await assert.rejects(f.commit(invalid),/Classic.*General/);
+  f.during(()=>f.set(at(10,5)));
+  await assert.rejects(f.commit(repair),/Classic access prevention/,'repair must recheck actual access after reconciliation');
+  f.during(null);
+  assert.equal(f.repo.status(7,true).workspace,null);
+  await assert.rejects(f.commit(repair),/Classic access prevention/);
+  f.set(at(10,15));
+  assert.ok(f.repo.status(7,true).lockedSurfaces.includes('protection'));
+  await assert.rejects(f.commit(repair),/blocking classic set/);
+  assert.equal(f.repo.revision(),0);
+  f.set(at(10,20));
+  const repaired=await f.commit(repair);
+  assert.equal(repaired.revision,1);
+  assert.equal(repaired.protectionRecovery,undefined);
+  assert.equal(validateConfig(repaired.workspace.config),repaired.workspace.config);
+  assert.equal(repaired.workspace.config.protection.accessMode,'code');
+  const locked=f.draft(); locked.rules[0].name='Cannot edit before the new opening';
+  await assert.rejects(f.commit(locked),/Locked/);
+  assert.equal(f.live.snapshot()[rule.members[0]].state,'blocked');
+  f.set(at(11)); await f.commit(locked);
+  assert.equal(f.repo.revision(),2);
+});
+
+test('restoring deleted converted Classic identities preserves lifetime start, totals, allowance and repeat counters after restart',async()=>{
+  const start=at(10,5), later=at(10,6), restoredAt=at(10,7);
+  const {config}=migrateLegacy({numSets:'3',
+    sites1:'budget.example',activeBlock1:true,days1:everyDay,limitMins1:'40',limitPeriod1:'7200',
+    sites2:'repeat.example',activeBlock2:true,days2:everyDay,times2:'0000-2400',
+    sites3:'block.example',activeBlock3:true,days3:everyDay,times3:'0000-2400'},{now:start});
+  const [budget,repeat,block]=[1,2,3].map(n=>config.rules.find(r=>r.legacySet===n));
+  Object.assign(repeat,{kind:'repeat',interval:15,waitSeconds:30,autoStart:false,autoContinue:true,requireFocus:false});
+  const seeds=Object.fromEntries(config.rules.map((r,i)=>[r.id,{statistics:{start:start-(i+1)*86_400_000,total:(i+1)*240_000}}]));
+  seeds[budget.id].spent=10;
+  const projected=[];
+  const project=(_draft,_previous,cp)=>{if(cp) projected.push(structuredClone(cp));return {};};
+  const f=await fixture({plan:{config,seeds},now:start,project});
+  f.open(budget,'https://budget.example/'); f.open(repeat,'https://repeat.example/');
+  f.advance(later);
+  const counters=f.live.checkpoint();
+  assert.equal(counters.budgets[budget.id].spent,660_000);
+  assert.equal(counters.sites[repeat.members[0]].repeats[repeat.id].counted,60_000);
+  assert.equal(counters.statistics[budget.id].total,seeds[budget.id].statistics.total+60_000);
+  assert.equal(counters.statistics[repeat.id].total,seeds[repeat.id].statistics.total+60_000);
+  const deleted=f.draft(); deleted.rules=[];
+  await f.commit(deleted);
+  f.advance(restoredAt);
+  await f.repo.persist(f.live.checkpoint());
+  const restarted=await fixture({saved:f.saved,now:restoredAt,project});
+  assert.equal(restarted.repo.config().rules.length,0);
+  const restored=withCurrentAccess(restarted.repo.status(7,true).workspace.versions[0].config,restarted.repo.config());
+  await restarted.commit(restored);
+  const checkpoint=restarted.live.checkpoint();
+  for(const rule of [budget,repeat,block]) assert.deepEqual(checkpoint.statistics[rule.id],counters.statistics[rule.id]);
+  assert.equal(checkpoint.budgets[budget.id].spent,counters.budgets[budget.id].spent);
+  assert.deepEqual(checkpoint.sites[repeat.members[0]].repeats[repeat.id],counters.sites[repeat.members[0]].repeats[repeat.id]);
+  assert.deepEqual(projected.at(-1).statistics,counters.statistics,'Classic projection receives restored lifetime counters');
+  assert.deepEqual(f.saved[USAGE].checkpoint.statistics,counters.statistics);
+});

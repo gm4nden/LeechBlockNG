@@ -1,4 +1,4 @@
-import {createEngine, legacyEntryHost, isLegacyEntry} from '../prototype/simulation.mjs';
+import {createEngine, isLegacyEntry} from '../prototype/simulation.mjs';
 import {compileSchedule, scheduleActive, nextScheduleChange} from '../prototype/simulation-time.mjs';
 import {matchesPage} from '../prototype/matching.mjs';
 import {passwordProofs} from '../prototype/demo-credentials.mjs';
@@ -15,7 +15,7 @@ function matchingURL(url) {
 const targetPage = url => webPage(matchingURL(url)) || typeof url === 'string' && MANAGEMENT.test(url);
 const gateSessionKey = 'website-gate-match-v1', muteSessionKey = 'website-filter-mute-v1';
 const gates = new Set(['click', 'waiting', 'continue']);
-const fields = ['url', 'title', 'referrer', 'text', 'matchKey', 'metadataUnknown', 'private', 'focused', 'audio', 'gated'];
+const fields = ['url', 'title', 'referrer', 'text', 'matchKey', 'metadataUnknown', 'visitPending', 'private', 'focused', 'audio', 'gated'];
 const timeText = seconds => {
   const n = Math.max(0, Math.ceil(seconds));
   const m = Math.floor(n / 60), s = String(n % 60).padStart(2, '0');
@@ -23,10 +23,24 @@ const timeText = seconds => {
 };
 const dateText = time => new Date(time).toLocaleString(undefined, {weekday:'short', hour:'numeric', minute:'2-digit', second:'2-digit'});
 const changed = (a, b) => fields.some(field => a[field] !== b[field]);
-const ignoringKeywords = site => ({...site, keywords:[], remoteKeywords:[]});
 const activeRemote = site => Boolean(site.remoteURL && site.remoteURL === site.remoteSnapshotURL);
 const hasKeywords = site => site.keywords?.length || activeRemote(site) && site.remoteKeywords?.length;
 const hasReferrers = site => site.referrers?.length || activeRemote(site) && site.remoteReferrers?.length;
+// The immutable selectors are installed anew on a configuration change.
+// Reuse their matching views across tab events and heartbeats.
+const selectorViews = new WeakMap();
+function views(site) {
+  if (!selectorViews.has(site)) {
+    const url = {...site,keywords:[],remoteKeywords:[],referrers:[],remoteReferrers:[]};
+    selectorViews.set(site,{
+      url,
+      referred:{...url,regexBlock:'.*'},
+      keywords:{...site,referrers:[],remoteReferrers:[],regexBlock:'.*'},
+      referrer:{...site,keywords:[],remoteKeywords:[],patterns:[],remotePatterns:[],exceptions:[],remoteExceptions:[],regexBlock:'',regexAllow:'',referrerMode:'block'}
+    });
+  }
+  return selectorViews.get(site);
+}
 // Fingerprint just the inputs to the matcher. A changed schedule or response
 // is re-evaluated normally; a changed target cannot reuse an old match.
 const selectorFields = ['patterns','exceptions','regexBlock','regexAllow','legacyMatch','legacyAllowLBWebsite','matchSubdomains','ignoreHash','keywords','keywordMode','keywordScope','referrers','referrerMode','remoteURL','remoteSnapshotURL','remotePatterns','remoteExceptions','remoteKeywords','remoteReferrers'];
@@ -72,35 +86,39 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     return result;
   }
   function record(id) {
-    if (!records.has(id)) records.set(id, {id, url:'', title:'', text:'', referrer:'', active:false, windowId:null, audible:false, incognito:false, muted:false, metadata:false, metadataPending:false, gate:null, gateProof:null, savedGateProof:null, gateSessionRead:false, muteSessionRead:false, muteSessionOwned:false, filter:null, resume:null, warning:null});
+    if (!records.has(id)) records.set(id, {id, url:'', title:'', text:'', referrer:'', active:false, windowId:null, audible:false, incognito:false, muted:false, titleKnown:false, textKnown:false, referrerKnown:false, documentId:null, gate:null, gateProof:null, savedGateProof:null, pendingGateProof:null, gateSessionRead:false, muteSessionRead:false, muteSessionOwned:false, filter:null, resume:null, warning:null});
     return records.get(id);
+  }
+  function resetDocument(tab) {
+    tab.title = tab.text = tab.referrer = '';
+    tab.titleKnown = tab.textKnown = tab.referrerKnown = false;
+    tab.documentId = tab.replacedDocumentId = null;
+    tab.gateProof = tab.pendingGateProof = null;
+    tab.returnedFromGate = tab.handoff = false;
+    tab.readerArticle = tab.resume = tab.filterFailedTarget = null;
+    tab.ownCommit = null;
+    if (tab.filter) tab.filter.documentUrl = null;
   }
   function observeUrl(tab, url) {
     if (url == null || tab.url === url) return;
     const previousGate = tab.gate;
     const nextGate = decodeGate(gateURL, url);
-    if (!nextGate && tab.openerTabId != null) {
-      const host = legacyEntryHost(matchingURL(url));
-      if (host && !tab.openerHost) tab.openerHost = host;
-      else if (host && host !== tab.openerHost) tab.openerTabId = null;
-    }
     const sameTarget = matchingURL(previousGate?.url ?? tab.url) === matchingURL(nextGate?.url ?? url);
     if (!sameTarget) {
-      tab.readerArticle = null;
-      tab.title = tab.text = tab.referrer = '';
-      tab.metadata = false;
-      tab.metadataPending = false;
-      tab.gateProof = null;
-      tab.returnedFromGate = false;
-      tab.resume = null;
-      tab.filterFailedTarget = null;
+      // URL updates also represent same-document history changes. Verify the
+      // content token before carrying referrer decisions to another address.
+      const pending = !previousGate && !nextGate && tab.gateProof && tab.documentId
+        ? {...tab.gateProof,documentId:tab.documentId} : null;
+      resetDocument(tab);
+      tab.pendingGateProof = pending;
     }
     if (nextGate) {
       tab.gateSessionRead = false;
       if (previousGate) tab.gateProof = null;
     }
     if (sameTarget && previousGate && !nextGate) {
-      tab.metadataPending = true;
+      tab.documentId = null;
+      tab.titleKnown = tab.textKnown = false;
       tab.handoff = true;
       tab.returnedFromGate = true;
       if (previousGate.media.length) tab.resume = {url,media:previousGate.media};
@@ -112,11 +130,10 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     tab.gate = nextGate;
     tab.warning = null;
   }
-  function observeTab(raw, order = Infinity) {
+  function observeTab(raw, order = Infinity, change) {
     if (raw?.id == null || raw.id < 0) return;
     const tab = record(raw.id);
     if (order < tab.navigationOrder && raw.url !== tab.url) return;
-    if (tab.openerTabId === undefined && raw.openerTabId != null) tab.openerTabId = raw.openerTabId;
     const pending = tab.navigation;
     // A process switch from the gate to a web page can report about:blank
     // before the new content script is ready. An actual navigation to blank
@@ -127,20 +144,38 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     // while tabs.update is switching to/from our gate. Do not undo our own
     // navigation on such a sample; the next commit or scan confirms it.
     if (!switchingPlayer && !(pending && raw.url === pending.from && monotonicClock() < pending.until)) {
+      const urlChanged = url != null && tab.url !== url;
       observeUrl(tab, url);
+      if (change && urlChanged) tab.urlChangeObserved = url;
       if (pending && (url === pending.to ? raw.status !== 'loading' : url !== pending.from)) tab.navigation = null;
-      if (!tab.gate && !tab.metadata && raw.title !== undefined) tab.title = raw.title;
+      // Reader View supplies an article title but has no content script.
+      // On ordinary pages an updated Tab can still carry the old document's
+      // title, so confirm it with the receiver before changing a match.
+      if (!tab.gate && raw.title !== undefined && (!change || urlChanged || 'title' in change || change.status === 'complete')) {
+        if (matchingURL(url) !== url) {
+          tab.title = raw.title;
+          tab.titleKnown = true;
+        } else if (raw.title !== tab.title || change?.title !== undefined) {
+          tab.title = raw.title;
+          tab.titleKnown = false;
+        }
+      }
       if (raw.isArticle !== undefined) tab.isArticle = raw.isArticle;
       if (raw.audible !== undefined) tab.audible = raw.audible;
-      if (raw.status !== undefined) {
+      if (urlChanged && change && change.status === undefined) tab.status = 'loading';
+      else if (raw.status !== undefined && (!change || urlChanged || 'status' in change)) {
         tab.status = raw.status;
         if (raw.status === 'complete') tab.handoff = false;
       }
     }
     for (const key of ['windowId', 'active', 'incognito']) if (raw[key] !== undefined) tab[key] = raw[key];
-    if (raw.mutedInfo) {
-      tab.mutedInfo = raw.mutedInfo;
-      tab.muted = raw.mutedInfo.muted;
+    // An unrelated onUpdated event carries a whole Tab snapshot which can
+    // predate our own mute update. Only a mute change (or a fresh query /
+    // update result) is authoritative about its attribution.
+    const mutedInfo = change ? change.mutedInfo : raw.mutedInfo;
+    if (mutedInfo) {
+      tab.mutedInfo = mutedInfo;
+      tab.muted = mutedInfo.muted;
       if (tab.filter?.mutedByUs && !ourMute(tab)) tab.filter.mutedByUs = false;
     }
     return tab;
@@ -151,18 +186,40 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   function page(tab) {
     return {url:matchingURL(tab.gate?.url ?? tab.url), title:tab.title, text:tab.text, referrer:tab.referrer, private:tab.incognito, focused:focused(tab), audio:!tab.gate && tab.audible, gated:Boolean(tab.gate)};
   }
-  function hasProof(site,tab,p) {
-    return site.matchKey && tab.gateProof && matchingURL(tab.gateProof.target) === p.url && tab.gateProof.matches.some(([id,key]) => id === site.id && key === site.matchKey);
+  function proofEntry(site, tab) {
+    return site.matchKey && tab.gateProof?.matches.find(([id,key]) => id === site.id && key === site.matchKey);
   }
-  function provenMatch(site, tab, p) {
-    if (!hasProof(site,tab,p)) return false;
-    if (tab.gate || !tab.metadata || tab.metadataPending) return true;
-    // A return from the gate has the extension page as its referrer. Preserve
-    // the original referrer decision for that visit but recheck fresh keywords.
-    return hasReferrers(site) && matchesPage({...site,regexBlock:'.*',referrers:[],remoteReferrers:[]},p);
+  function savedDecision(site, tab, p) {
+    return tab.gateProof?.target === p.url ? proofEntry(site,tab) : undefined;
   }
-  function targetMatches(site, tab, p) {
-    return provenMatch(site,tab,p) || (!site.matchKey || tab.metadata) && matchesPage(site,p);
+  function referrerDecision(site, tab, p) {
+    if (!hasReferrers(site)) return null;
+    const saved = proofEntry(site,tab)?.[3];
+    if (saved != null) return saved;
+    if (!tab.referrerKnown) return null;
+    // Evaluate the referrer independently from the URL and keywords. This
+    // preserves exemptions as well as referrer-only positive matches.
+    return matchesPage(views(site).referrer,p);
+  }
+  function targetDecision(site, tab, p) {
+    const selector = views(site);
+    const without = matchesPage(selector.url,p);
+    if (!hasReferrers(site)) return without;
+    const refer = referrerDecision(site,tab,p);
+    if (refer === false) return without;
+    const withReferrer = site.referrerMode !== 'allow' && matchesPage(selector.referred,p);
+    return refer === true || without === withReferrer ? withReferrer : null;
+  }
+  function matchDecision(site, tab, p) {
+    if (!site.matchKey) return matchesPage(site,p);
+    const saved = savedDecision(site,tab,p)?.[2];
+    if (tab.gate && saved != null) return saved;
+    const target = targetDecision(site,tab,p);
+    if (target === false || !hasKeywords(site)) return target;
+    if (!tab.titleKnown || site.keywordScope !== 'title' && !tab.textKnown) {
+      return tab.returnedFromGate && saved != null ? saved : null;
+    }
+    return matchesPage(views(site).keywords,p) ? target : false;
   }
   function eligible(site, p) {
     return !(site.privacy === 'private' && !p.private || site.privacy === 'normal' && p.private || site.tabScope === 'active' && !p.focused || site.tabScope === 'background' && p.focused);
@@ -183,15 +240,22 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   }
   async function restoreSessions() {
     await Promise.all([...records.values()].map(async tab => {
-      if (tab.gate && !tab.gateSessionRead) {
+      if (!tab.gateSessionRead) {
         tab.gateSessionRead = true;
         const proof = await readSession(tab,gateSessionKey);
-        // Trust only Firefox's extension-owned value for this tab and this
-        // gate instance. The value contains no URL, referrer or page text.
-        if (Array.isArray(proof?.matches) && proof.gateKey === await fingerprint(tab.url)) {
-          tab.gateProof = tab.savedGateProof = {...proof,target:tab.gate.url};
-        } else if (proof) await writeSession(tab,gateSessionKey,null);
-      } else if (!tab.gate && !tab.navigation && tab.savedGateProof) {
+        // Trust only the extension-owned value for this gate instance or
+        // returned document. No raw URL, referrer or page text is persisted.
+        if (Array.isArray(proof?.matches) && tab.gate && proof.gateKey === await fingerprint(tab.url)) {
+          tab.gateProof = tab.savedGateProof = {...proof,target:matchingURL(tab.gate.url)};
+        } else if (Array.isArray(proof?.matches) && !tab.gate && proof.documentId) {
+          // Bind only after the content script confirms this document's
+          // identity; a tab can navigate to the same URL while stopped.
+          tab.pendingGateProof = tab.savedGateProof = proof;
+        } else {
+          tab.gateProof = tab.pendingGateProof = null;
+          if (proof && await writeSession(tab,gateSessionKey,null)) tab.savedGateProof = null;
+        }
+      } else if (!tab.gate && !tab.gateProof && !tab.pendingGateProof && tab.savedGateProof) {
         if (await writeSession(tab,gateSessionKey,null)) tab.savedGateProof = null;
       }
       if (!tab.muteSessionRead) {
@@ -206,10 +270,13 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     if (!engine) return;
     const wallDelta = sample.wall - lastSample.wall;
     const monotonicDelta = Math.max(0, sample.monotonic - lastSample.monotonic);
-    // Date.now and performance.now can differ by a millisecond due to
-    // sampling/rounding. Preserve the existing aligned epoch clock until an
-    // actual adjustment occurs; after a jump keep charging real elapsed time.
-    const elapsed = wallDelta >= 0 && Math.abs(wallDelta - monotonicDelta) <= 2 ? wallDelta : monotonicDelta;
+    // Firefox's performance clock may stop during OS sleep. A forward wall
+    // discontinuity beyond the heartbeat tolerance is indistinguishable from
+    // that sleep without an OS notification. Treat it as idle: age duration
+    // deadlines, but never bill the unobserved time or credit a focused wait.
+    // Ordinary corrections (including backward jumps) still use elapsed time.
+    const frozenGap = wallDelta - monotonicDelta > sleepCutoffMs;
+    const elapsed = frozenGap || wallDelta >= 0 && Math.abs(wallDelta - monotonicDelta) <= 2 ? wallDelta : monotonicDelta;
     engine.advanceTo(sample.wall, {elapsed, idle:elapsed > sleepCutoffMs});
     accountedAt = sample.wall;
     lastSample = sample;
@@ -237,57 +304,79 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       } catch { /* Window can disappear during the query. */ }
     }
   }
+  const sameDecisions = (a,b) => a.length === b.length && a.every((entry,i) => entry.every((value,j) => value === b[i][j]));
+  async function saveDocumentProof(tab) {
+    if (!tab.gateProof || !tab.documentId) return;
+    const matches = tab.gateProof.matches.filter(([id,key,,refer]) =>
+      refer != null && nativeSites.some(site => site.id === id && site.matchKey === key))
+      .map(([id,key,,refer]) => [id,key,null,refer]);
+    const previous = tab.savedGateProof;
+    if (!matches.length) {
+      if (previous && await writeSession(tab,gateSessionKey,null)) tab.savedGateProof = null;
+      return;
+    }
+    if (previous?.documentId === tab.documentId && sameDecisions(previous.matches,matches)) return;
+    const payload = {documentId:tab.documentId,matches};
+    if (await writeSession(tab,gateSessionKey,payload)) tab.savedGateProof = payload;
+  }
   async function metadata() {
-    const advanced = nativeSites.filter(site => hasKeywords(site) || hasReferrers(site));
-    if (!advanced.length) return;
+    const advanced = nativeSites.filter(site => site.matchKey);
     await Promise.all([...records.values()].map(async tab => {
       if (tab.gate || !webPage(matchingURL(tab.url))) return;
-      const url = tab.url;
-      const p = page(tab);
-      const needsMetadata = !tab.metadata || tab.metadataPending;
-      const candidate = site => hasProof(site,tab,p) || matchesPage(ignoringKeywords(site), p);
-      const referrerNeeded = needsMetadata && advanced.some(hasReferrers);
+      const url = tab.url, p = page(tab);
+      const candidate = site => targetDecision(site,tab,p) !== false;
+      const referrerNeeded = !tab.referrerKnown && advanced.some(hasReferrers);
       const textNeeded = advanced.some(site => hasKeywords(site) && site.keywordScope !== 'title' && candidate(site));
-      const titleNeeded = needsMetadata && advanced.some(site => hasKeywords(site) && candidate(site));
-      if (!referrerNeeded && !textNeeded && !titleNeeded) return;
-      let info = await send(tab.id, {type:'website-page-info', url, text:textNeeded});
-      if (info?.url !== url || tab.url !== url) return;
-      tab.title = info.title ?? tab.title;
-      if (!tab.returnedFromGate) tab.referrer = info.referrer ?? '';
-      if (textNeeded) tab.text = info.text ?? '';
-      // Referrer-only targets may become candidates after the first metadata read.
-      if (!textNeeded && advanced.some(site => hasKeywords(site) && site.keywordScope !== 'title' && matchesPage(ignoringKeywords(site), page(tab)))) {
-        info = await send(tab.id, {type:'website-page-info', url, text:true});
-        if (info?.url === url && tab.url === url) tab.text = info.text ?? '';
+      const titleNeeded = !tab.titleKnown && advanced.some(site => hasKeywords(site) && candidate(site));
+      if (!referrerNeeded && !textNeeded && !titleNeeded && !tab.pendingGateProof && !(tab.gateProof && !tab.documentId)) {
+        await saveDocumentProof(tab);
+        return;
       }
-      tab.metadata = true;
-      tab.metadataPending = false;
-      tab.handoff = false;
+      const info = await send(tab.id, {type:'website-page-info', url, text:textNeeded});
+      if (info?.url !== url || tab.url !== url) return;
+      if (info.documentId && info.documentId === tab.replacedDocumentId) return;
+      if (tab.documentId && info.documentId && tab.documentId !== info.documentId) resetDocument(tab);
+      tab.documentId = info.documentId ?? tab.documentId;
+      tab.replacedDocumentId = null;
+      if (tab.pendingGateProof) {
+        if (tab.pendingGateProof.documentId === tab.documentId) {
+          tab.gateProof = tab.pendingGateProof;
+          tab.returnedFromGate = true;
+        }
+        tab.pendingGateProof = null;
+        if (!tab.gateProof && await writeSession(tab,gateSessionKey,null)) tab.savedGateProof = null;
+      }
+      if (info.title !== undefined) {
+        tab.title = info.title;
+        tab.titleKnown = true;
+      }
+      if (info.referrer !== undefined && (!tab.returnedFromGate || !tab.referrerKnown)) {
+        tab.referrer = info.referrer;
+        tab.referrerKnown = true;
+      }
+      if (textNeeded && info.text !== undefined) {
+        tab.text = info.text;
+        tab.textKnown = true;
+      }
+      await saveDocumentProof(tab);
     }));
   }
   function reconcile() {
     const actions = [], desired = new Map(), tracked = new Map();
     for (const site of nativeSites) {
       const prior = observed.get(site.id) ?? new Map(), next = new Map();
-      const legacyEntry = legacyEntrySites.has(site.id);
-      const matched = legacyEntry ? new Map() : next;
+      const matched = new Map();
       for (const tab of records.values()) {
         const p = page(tab);
         const before = prior.get(tab.id);
-        const proof = provenMatch(site,tab,p);
-        p.matchKey = proof ? site.matchKey : null;
-        p.metadataUnknown = Boolean(site.matchKey && !tab.metadata && !proof);
-        if (eligible(site,p) && (proof || !p.metadataUnknown && matchesPage(site,p))) {
-          matched.set(tab.id,p);
-        } else {
-          // A Classic delay stays admitted when a tab visits an excluded
-          // path on the very same host. Keep it tracked, but not matching.
-          if (!legacyEntry || !before) continue;
-          const host = legacyEntryHost(p.url);
-          if (!host || host !== legacyEntryHost(before.url)) continue;
-        }
+        const decision = matchDecision(site,tab,p);
+        p.matchKey = decision === true ? site.matchKey : null;
+        p.metadataUnknown = decision === null;
+        p.visitPending = eligible(site,p) && p.metadataUnknown && Boolean(before && (before.visitPending || before.matchKey === site.matchKey));
+        if (eligible(site,p) && decision === true) matched.set(tab.id,p);
+        else if (!p.visitPending) continue;
         next.set(tab.id,p);
-        if (!before) actions.push({type:'open',site:site.id,tab:tab.id,openerTab:tab.openerTabId,...p});
+        if (!before) actions.push({type:'open',site:site.id,tab:tab.id,...p});
         else if (changed(before,p)) actions.push({type:'activity',site:site.id,tab:tab.id,...p});
       }
       for (const id of prior.keys()) if (!next.has(id)) actions.push({type:'close',site:site.id,tab:id});
@@ -299,7 +388,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     }
     // Atomic observations avoid dropping focus between two matching tabs or
     // ending a visit when its last tab is replaced at the same instant.
-    engine.applyAll(actions);
+    engine.applyAll(actions,[...records.values()].map(tab => ({id:tab.id,url:page(tab).url})));
     lastSnapshot = engine.snapshot();
     observed.clear();
     for (const [site, tabs] of tracked) {
@@ -358,6 +447,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       tab.navigationOrder = ++observationOrder;
       observeUrl(tab, url);
       tab.navigation = {from,to:url,until:monotonicClock()+2000};
+      tab.ownCommit = url;
+      tab.nextNavigation = null;
       tab.status = 'loading';
       tab.audible = false;
       return true;
@@ -365,18 +456,19 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   }
   async function rememberGateMatches(tab,state,url,readerBack) {
     const p = page(tab);
-    const matches = nativeSites.filter(site => site.matchKey && targetMatches(site,tab,p)).map(site => [site.id,site.matchKey]);
+    const matches = nativeSites.filter(site => site.matchKey)
+      .map(site => [site.id,site.matchKey,matchDecision(site,tab,p),referrerDecision(site,tab,p)])
+      .filter(([, ,match,refer]) => match != null || refer != null);
     const previous = tab.savedGateProof;
     if (previous && previous === tab.gateProof && tab.gate && previous.readerBack === readerBack &&
-        matches.length === previous.matches.length &&
-        matches.every(([id,key],i) => previous.matches[i][0] === id && previous.matches[i][1] === key)) return;
+        sameDecisions(matches,previous.matches)) return;
     if (!matches.length && !readerBack) {
       tab.gateProof = null;
       if (previous && await writeSession(tab,gateSessionKey,null)) tab.savedGateProof = null;
       return;
     }
     const payload = {gateKey:await fingerprint(url),matches,readerBack};
-    const proof = {target:state.target,...payload};
+    const proof = {target:matchingURL(state.target),...payload};
     tab.gateProof = proof;
     if (await writeSession(tab,gateSessionKey,payload)) tab.savedGateProof = proof;
   }
@@ -385,6 +477,13 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       await rememberGateMatches(tab,state,tab.url,Boolean(tab.gateProof?.readerBack));
       return;
     }
+    // A URL-only restriction can reach this point on commit before the new
+    // document's content script is available. Keep the original document
+    // long enough to observe overlapping selectors, including exemptions.
+    const p = page(tab);
+    if (webPage(tab.url) && tab.status === 'loading' && nativeSites.some(site =>
+      site.matchKey && targetDecision(site,tab,p) !== false &&
+      (matchDecision(site,tab,p) == null || hasReferrers(site) && referrerDecision(site,tab,p) == null))) return;
     const captured = webPage(tab.url) ? cleanMedia(await send(tab.id, {type:'website-pause-media', url:tab.url})) : [];
     const media = !captured.some(m => m.playing || m.seconds > 0) && tab.resume?.url === state.target ? tab.resume.media : captured;
     const readerBack = matchingURL(tab.url) !== tab.url;
@@ -460,6 +559,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         tab.filter.mutedByUs = ourMute(tab);
       } catch { /* tab closed */ }
     }
+    if (tab.filter.documentUrl === tab.url) await handleResume(tab);
   }
   function countdowns(state, at) {
     const list = new Map();
@@ -584,24 +684,37 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       const tab = record(detail.tabId);
       if (order < tab.navigationOrder) return;
       if (tab.navigation && !before && detail.url === tab.navigation.from && monotonicClock() < tab.navigation.until) return;
-      if (newDocument) tab.status = 'loading';
-      if (before && detail.url !== tab.url) return; // Destination has not committed yet.
-      if (before && !tab.gate && !tab.handoff && detail.url === tab.url && tab.navigation?.to !== detail.url) {
-        tab.gateProof = null;
-        tab.returnedFromGate = false;
-        if (newDocument) tab.metadataPending = true;
+      if (before) {
+        if (tab.ownCommit !== detail.url || tab.documentId || !tab.handoff) tab.nextNavigation = detail.url;
+        tab.urlChangeObserved = null;
+        return; // Destination has not committed yet.
       }
+      if (newDocument) {
+        const ownHandoff = tab.ownCommit === detail.url && tab.nextNavigation !== detail.url;
+        if (!tab.gate && tab.url === detail.url && !ownHandoff && tab.urlChangeObserved !== detail.url) {
+          const replaced = tab.documentId;
+          resetDocument(tab);
+          // During a same-address process switch the old receiver can still
+          // answer with the very same URL. Require the new document token.
+          tab.replacedDocumentId = replaced;
+        }
+        tab.ownCommit = null;
+        tab.nextNavigation = null;
+        tab.navigation = null;
+        tab.status = 'loading';
+      }
+      tab.urlChangeObserved = null;
       observeUrl(tab, detail.url);
       if (newDocument && !tab.gate) tab.audible = false;
-    });
+    },{metadata:!before});
   }
   function gateInfo(tab, desired, at, notice = '') {
     const state = stateFor(tab,at,desired);
     const bindings = state.blocked?.flatMap(site => site.bindings.map(reason => ({...reason,siteId:site.id}))) ?? [];
-    const nextTime = state.state === 'management' ? state.lock.nextTime : state.blocked?.some(site => site.nextTime == null) ? null : state.blocked?.length ? Math.max(...state.blocked.map(site => site.nextTime)) : null;
+    const nextTime = state.state === 'management' ? state.lock.nextTime : state.state === 'blocked' ? engine.nextAccessTime(state.sites.map(site => site.id)) : null;
     const budgets = [...new Map(state.sites.flatMap(site => site.budgets.filter(b => b.enabled).map(b => [b.id,b]))).values()];
     return {state:state.state, name:state.name ?? config.sites.find(site => site.id === state.sites[0]?.id)?.name ?? 'Website', target:state.target,
-      time:accountedAt, nextTime, nextTimeIsLowerBound:nextTime != null && state.state === 'blocked' && state.sites.length > 1, bindings, budgets, gateNames:state.pending?.map(site => site.gateName).filter(Boolean) ?? [],
+      time:accountedAt, nextTime, nextTimeIsLowerBound:false, bindings, budgets, gateNames:state.pending?.map(site => site.gateName).filter(Boolean) ?? [],
       waitSeconds:state.pending?.length ? Math.max(...state.pending.map(site => site.waitSeconds ?? 0)) : null,
       repeat:state.pending?.some(site => site.gate === 'repeat') ?? false,
       requireFocus:state.pending?.some(site => site.waitRequireFocus) ?? false,
@@ -743,14 +856,14 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       const state = stateFor(tab,sample.wall,desired);
       let selected, shortest = Infinity, order = Infinity;
       for (const site of state.sites) for (const b of site.budgets) {
-        if (!b.active) continue;
+        if (!b.active || action === 'discard-time' && b.balance <= 0) continue;
         const seconds = b.balance * 60, set = ruleMap.get(b.id).legacySet ?? Infinity;
         if (seconds < shortest || seconds === shortest && set < order) {
           selected = {id:b.id};shortest = seconds;order = set;
         }
       }
       const classicRows = classic.refreshAllowance?.(tabId,state.target,sample.wall) ?? classic.timers?.(tabId,state.target) ?? [];
-      for (const row of classicRows) if (Number.isFinite(row.budgetSecsLeft) &&
+      for (const row of classicRows) if (Number.isFinite(row.budgetSecsLeft) && (action !== 'discard-time' || row.budgetSecsLeft > 0) &&
           (row.budgetSecsLeft < shortest || row.budgetSecsLeft === shortest && row.set < order)) {
         selected = {row};shortest = row.budgetSecsLeft;order = row.set;
       }
@@ -785,18 +898,18 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       running = true;
       listener(browser.tabs.onCreated, raw => {
         const order = ++observationOrder;
-        event(() => observeTab(raw,order));
+        event(() => {
+          engine.createTab(raw.id,raw.openerTabId);
+          observeTab(raw,order);
+        },{metadata:true});
       });
       listener(browser.tabs.onUpdated, (_id, change, raw) => {
         if (!['url','audible','status','title','mutedInfo','discarded'].some(key => key in change)) return;
         const order = ++observationOrder;
         event(() => {
-          const tab = observeTab(raw,order);
-          if (tab && !tab.gate && (change.status !== undefined || change.title !== undefined)) {
-            tab.metadataPending = true;
-            if (change.status === 'loading' && tab.filter) tab.filter.documentUrl = null;
-          }
-        },{metadata:change.status === 'complete' || change.title !== undefined});
+          const tab = observeTab(raw,order,change);
+          if (tab && !tab.gate && change.status === 'loading' && tab.filter) tab.filter.documentUrl = null;
+        },{metadata:change.status !== undefined || change.title !== undefined || change.url !== undefined});
       });
       listener(browser.tabs.onActivated, ({tabId,windowId}) => event(() => {
         for (const tab of records.values()) if (tab.windowId === windowId) tab.active = tab.id === tabId;

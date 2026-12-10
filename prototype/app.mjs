@@ -14,8 +14,9 @@ const $ = id => document.getElementById(id);
 const draftKey = 'leechblock-preview:draft:v1';
 const live = document.documentElement.dataset.settings === 'extension';
 const sessionKey = live ? 'leechblock-settings:draft:v1' : draftKey;
+let syncAction = live && ['#review-sync','#upload-sync'].includes(location.hash) ? location.hash : null;
 const request = (op, fields = {}) => browser.runtime.sendMessage({type:'website-settings',op,...fields});
-let liveChallenge, liveReadReason, liveLabel, liveNotices = [], liveSnapshot, liveLockedSurfaces = new Set(), liveLockedSites = new Set(), connectionError = '', refreshing = false, liveEpoch = 0, preparingSave = false, liveBusy = false;
+let liveChallenge, liveReadReason, liveLabel, liveProtectionRecovery, liveNotices = [], liveSnapshot, liveLockedSurfaces = new Set(), liveLockedSites = new Set(), connectionError = '', refreshing = false, liveEpoch = 0, preparingSave = false, liveBusy = false;
 let updateViewClock, heldDraft, domainReview, credentialWrites=0;
 let store, workspace, draft, base, clock = live ? 0 : initialClock, route = live ? {type:'site',id:null,view:'Rules'} : {type:'site',id:'youtube',view:'Rules'}, saving = false, navKey;
 let bus, unlockedWith = null, lockedRuleIds = new Set();
@@ -23,8 +24,8 @@ const saved = () => current(workspace);
 const origin = () => base === workspace.revision ? saved() : withCurrentAccess(workspace.versions.find(v => v.revision === base).config,saved());
 const challengeLocked = () => live ? !workspace : settingsKey(saved().protection) !== null && unlockedWith !== settingsKey(saved().protection);
 const access = () => ({unlockedWith:live && workspace ? settingsKey(saved().protection) : unlockedWith,lockedRuleIds});
-const lockReason = diff => live && diff.some(d=>d.surfaces.some(s=>liveLockedSurfaces.has(s)) || d.entity==='sites' && liveLockedSites.has(d.id)) ? 'These settings are protected now.' : changeLockReason(saved(),clock,diff,access());
-const locked = surface => challengeLocked() || liveLockedSurfaces.has(surface) || !windowState(saved().protection,clock).open && saved().protection.surfaces.includes(surface);
+const lockReason = diff => live && diff.some(d=>d.surfaces.some(s=>liveLockedSurfaces.has(s)) || d.entity==='sites' && liveLockedSites.has(d.id)) ? 'These settings are protected now.' : changeLockReason(saved(),clock,liveProtectionRecovery && diff.every(d=>d.entity==='protection') ? [] : diff,access());
+const locked = surface => challengeLocked() || liveLockedSurfaces.has(surface) || !(surface==='protection' && liveProtectionRecovery) && !windowState(saved().protection,clock).open && saved().protection.surfaces.includes(surface);
 const siteLocked = id => liveLockedSites.has(id) || saved().rules.some(r=>lockedRuleIds.has(r.id) && r.members.includes(id));
 function refreshRuleLocks() {
 	if (!live) lockedRuleIds = savedBlockingRuleIds(saved(),clock);
@@ -129,13 +130,17 @@ function render() {
 	else if (view==='Preview') {
 		const problems=validateRules(draft); if (problems.length) {root.append(el('h2','Fix the draft before previewing'),list(problems)); return;}
 		renderPreview(root,{draft,saved:saved(),siteId:id,snapshot:live ? liveSnapshot : undefined,live,refreshSnapshot:live ? reloadPreviewSnapshot : undefined});
-	} else if (type==='protection') updateViewClock=renderProtection(root,{draft,clock,savedWindow,savedProtection:saved().protection,locked:locked('protection'),changed,live,isCurrent,pendingCredential});
+	} else if (type==='protection') updateViewClock=renderProtection(root,{draft,clock,savedWindow,savedProtection:saved().protection,locked:locked('protection'),changed,live,isCurrent,pendingCredential,recoveryReason:liveProtectionRecovery});
 	else {
 		updateViewClock=renderEditor(root,{draft,siteId:type==='site'?id:null,groupId:type==='group'?id:null,locked:locked(type==='site'?'sites':'groups'),lockedSite:type==='site' && siteLocked(id),lockedRuleIds,changed,isCurrent,pendingCredential,minuteOfDay:Math.floor(clock%86400/60),dayOfWeek:dayNumber(clock),openGroup:gid => navigate('group',gid),live,snapshot:liveSnapshot,savedConfig:live?saved():undefined,refreshSnapshot:live ? reloadPreviewSnapshot : undefined});
 	}
 	if(live && liveNotices.length && type!=='general') {
 		const notice=el('p',undefined,'setting-help'), more=button('Review compatibility notices',()=>navigate('general','general'));
 		notice.append('Some settings retain classic behavior. ',more); root.prepend(notice);
+	}
+	if(liveProtectionRecovery && (type!=='protection' || view==='History')) {
+		const notice=el('p',undefined,'setting-help'), repair=button('Review Protection',()=>navigate('protection','protection'));
+		notice.append('The saved editing windows need a correction. ',repair); root.prepend(notice);
 	}
 }
 function recoverDraft() {
@@ -152,6 +157,7 @@ function applyLiveLoad(reply) {
 	liveChallenge=reply.challenge;
 	liveReadReason=reply.readReason;
 	liveLabel=reply.label;
+	liveProtectionRecovery=reply.protectionRecovery;
 	lockedRuleIds=new Set(reply.lockedRuleIds);
 	liveLockedSurfaces=new Set(reply.lockedSurfaces);
 	liveLockedSites=new Set(reply.lockedSiteIds);
@@ -204,8 +210,9 @@ async function refreshLive() {
 			message(challengeLocked() ? 'Settings access is locked. Your unsaved draft is retained.' : hadDraft ? 'Saved settings changed. Your draft was kept; review History before saving.' : 'Loaded the latest settings.',!!hadDraft);
 			return;
 		}
-		const priorReadReason=liveReadReason, priorSurfaces=liveLockedSurfaces, priorSites=liveLockedSites, priorChallenge=liveChallenge;
+		const priorReadReason=liveReadReason, priorSurfaces=liveLockedSurfaces, priorSites=liveLockedSites, priorChallenge=liveChallenge, priorRecovery=liveProtectionRecovery;
 		clock=status.clock; liveChallenge=status.challenge; liveReadReason=status.readReason;
+		liveProtectionRecovery=status.protectionRecovery;
 		liveLockedSurfaces=new Set(status.lockedSurfaces);
 		liveLockedSites=new Set(status.lockedSiteIds);
 		liveLabel=status.label; lockedRuleIds=new Set(status.lockedRuleIds);
@@ -214,7 +221,7 @@ async function refreshLive() {
 		const rulesChanged=wasLocked.size!==lockedRuleIds.size || [...wasLocked].some(id=>!lockedRuleIds.has(id));
 		const surfacesChanged=priorSurfaces.size!==liveLockedSurfaces.size || [...priorSurfaces].some(surface=>!liveLockedSurfaces.has(surface));
 		const sitesChanged=priorSites.size!==liveLockedSites.size || [...priorSites].some(site=>!liveLockedSites.has(site));
-		if(windowChanged || rulesChanged || surfacesChanged || sitesChanged || priorReadReason!==liveReadReason || JSON.stringify(priorChallenge)!==JSON.stringify(liveChallenge)) {
+		if(windowChanged || rulesChanged || surfacesChanged || sitesChanged || priorReadReason!==liveReadReason || priorRecovery!==liveProtectionRecovery || JSON.stringify(priorChallenge)!==JSON.stringify(liveChallenge)) {
 			cancelReview(); render();
 			message('Editing permissions changed. Your draft is retained; nothing auto-applies.');
 		} else {
@@ -306,6 +313,11 @@ function renderGeneral(root) {
 	});
 	syncRead.disabled=syncWrite.disabled=readOnly;
 	sync.append(syncRead,syncWrite); root.append(sync);
+	if(syncAction) {
+		const control=syncAction==='#review-sync'?syncRead:syncWrite;
+		syncAction=null; history.replaceState(null,'',location.pathname+location.search);
+		queueMicrotask(()=>{sync.scrollIntoView({block:'center'}); if(!control.disabled){control.focus();control.click();}});
+	}
 	const advanced=el('section',undefined,'card stack'), classic=el('a','Open classic advanced settings');
 	classic.href='/options.html';
 	advanced.append(el('h2','Classic advanced settings'),el('p','Manage legacy-only settings, the toolbar countdown threshold and other global settings in the original editor. Saved settings are protected by the same authorization checks. Changes there are separate from this draft.'),classic);
@@ -530,7 +542,7 @@ async function save() {
 	const proposed=structuredClone(draft), expected=base;
 	preparingSave=true; updateStatus();
 	try {
-		const issues=[...protectionErrors(proposed.protection),...validateRules(proposed)]; if(issues.length) throw Error(issues.join('\n'));
+		const issues=[...protectionErrors(proposed.protection,{legacyOptions:proposed.legacy?.options}),...validateRules(proposed)]; if(issues.length) throw Error(issues.join('\n'));
 		refreshRuleLocks();
 		const reason=lockReason(diff); if(reason) throw Error(`${reason} Your draft is retained.`);
 		const others=diff.reduce((count,d)=>count+Number(!d.surfaces.includes('protection')),0);
@@ -575,6 +587,7 @@ async function save() {
 }
 async function start() {
 	if(live) {
+		if(syncAction) route={type:'general',id:'general',view:'Rules'};
 		applyLiveLoad(await request('load'));
 	} else {
 		store=await openStore(sampleConfig); workspace=await store.load();base=workspace.revision;draft=structuredClone(saved());

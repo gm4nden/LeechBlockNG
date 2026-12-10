@@ -20,6 +20,8 @@ A fresh install has no website restrictions and no scheduled editing lock. An in
 
 Settings backups contain rules, not browsing time. Importing a matching rule keeps the time already spent in this profile; it cannot recover time from another profile. Previewing a second backup does not replace an import you have already added to the draft.
 
+Firefox Sync uses the same full settings review in both editors. Opening it from Classic leaves any unsaved Classic edits in their tab. Review the synced version before replacing it; downloading a backup never changes the active rules until you save.
+
 Protection applies only to the selected settings and Firefox tabs. It does not make the add-on uninstall-proof. Firefox controls whether an extension can reopen a privileged page or resume media playback; use the supplied reopen or resume instructions when needed.
 
 **Installed Firefox walkthrough:** [add a restriction](tests/evidence/website-settings/add-restriction.png) → [edit](tests/evidence/website-settings/editable.png) → [preview](tests/evidence/website-settings/draft-preview.png) → [restore as a draft](tests/evidence/website-settings/restore-as-draft.png). Also: [repeat wait](tests/evidence/website-settings/repeat-interruption.png), [shared cap with personal time left](tests/evidence/website-settings/pool-cap-over-repeat.png), [locked editor](tests/evidence/website-settings/locked.png), [upgraded profile](tests/evidence/website-settings/upgraded-profile.png). All screenshots use synthetic data.

@@ -181,3 +181,125 @@ test('elapsed rolling releases and first-use expiry keep their timing after cloc
   engine.advanceTo(time('08:01:50'));
   assert.equal(engine.snapshot().rolling.budgets[0].balance,2);
 });
+
+test('sleep with a paused monotonic clock expires rolling usage and cancels a focused wait',async t=>{
+  const cfg=config([
+    rule('wait','entry',{seconds:60,requireFocus:true,autoStart:false,autoContinue:true}),
+    rule('usage','budget',{method:'rolling',period:2,amount:1}),
+  ]);
+  const f=clockFixture(time('10:00'),['https://wait.example/','https://usage.example/']);
+  const live=createEnforcement(f.browser,{...f.options,sleepCutoffMs:5000});
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  assert.equal((await f.gateAction(1,'start')).state,'waiting');
+  f.step(1000);await live.flush();
+  assert.equal(live.snapshot().wait.waitSeconds,59);
+  assert.equal(live.snapshot().usage.budgets[0].spent,1/60);
+
+  // On a platform where performance.now pauses during sleep, the first
+  // post-wake heartbeat may report only one second of monotonic progress.
+  f.step(1000,60*minute);await live.flush();
+  const info=await f.gateAction(1,'status');
+  assert.equal(info.state,'click');
+  assert.equal(info.waitSeconds,60);
+  assert.equal(live.snapshot().usage.budgets[0].balance,1);
+  assert.equal(live.snapshot().usage.countedMinutes,1/60,'sleep is not attributed to the open page');
+  assert.equal(live.checkpoint().budgets.usage.history.length,0);
+
+  // Live accounting resumes without charging the missing gap.
+  f.step(1000);await live.flush();
+  assert.equal(live.snapshot().usage.budgets[0].spent,1/60);
+  assert.equal(live.snapshot().usage.countedMinutes,2/60);
+});
+
+test('small forward and backward clock corrections retain elapsed usage and correct civil schedules',async t=>{
+  const cfg=config([
+    rule('wait','entry',{seconds:60,autoStart:true,autoContinue:true,requireFocus:true}),
+    rule('usage','budget',{method:'rolling',period:2,amount:1}),
+    rule('schedule','block',{schedule:[{days:[1],start:'10:00:03',end:'11:00'}]}),
+  ]);
+  const f=clockFixture(time('10:00'),['https://wait.example/','https://usage.example/','https://schedule.example/']);
+  const live=createEnforcement(f.browser,{...f.options,sleepCutoffMs:5000});
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  f.step(1000,3000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,59);
+  assert.equal(live.snapshot().usage.budgets[0].spent,1/60);
+  assert.equal(live.snapshot().schedule.state,'blocked');
+  f.step(1000,-3000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,58);
+  assert.equal(live.snapshot().usage.budgets[0].spent,2/60);
+  assert.equal(live.snapshot().schedule.state,'allowed');
+});
+
+function overlapConfig(rules) {
+  const cfg=config(rules);
+  for (const site of cfg.sites) site.patterns=['shared.example'];
+  return cfg;
+}
+const sharedURL='https://shared.example/';
+const band=(start,end)=>({days:[0,1,2,3,4,5,6],start,end});
+
+test('common gate opening considers replenishment and a website that is not yet blocking',async t=>{
+  const cfg=overlapConfig([
+    rule('first','block',{schedule:[band('09:00','10:00'),band('10:15','11:00')]}),
+    rule('second','budget',{method:'fixed',period:60,offset:30,amount:1}),
+    rule('later','block',{schedule:[band('10:45','11:30')]}),
+  ]);
+  const f=clockFixture(time('09:30'),[sharedURL]),live=createEnforcement(f.browser,f.options);
+  t.after(()=>live.stop());
+  await live.configure(cfg,{seeds:{second:{spent:1}}});await live.start();
+  assert.equal(live.snapshot().later.state,'allowed');
+  const initial=await f.gateAction(1,'status');
+  assert.equal(initial.nextTime,time('11:30'));
+  assert.equal(initial.nextTimeIsLowerBound,false);
+  f.step(120*minute-1000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).state,'blocked');
+  f.step(1000);await live.flush();
+  assert.equal(f.tabs.get(1).url,sharedURL);
+});
+
+test('the gate reports unknown access if the combined schedules have no common opening',async t=>{
+  const cfg=overlapConfig([
+    rule('morning','block',{schedule:[band('00:00','12:00')]}),
+    rule('afternoon','block',{schedule:[band('12:00','24:00')]}),
+  ]);
+  const f=clockFixture(time('09:30'),[sharedURL]),live=createEnforcement(f.browser,f.options);
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const info=await f.gateAction(1,'status');
+  assert.equal(info.nextTime,null);
+  assert.equal(info.bindings[0].nextTime,time('12:00'),'individual openings remain available');
+});
+
+test('an overlapping exhausted away-earned budget without a known refill keeps gate availability unknown',async t=>{
+  const cfg=overlapConfig([
+    rule('schedule','block',{schedule:[band('09:00','10:00')]}),
+    rule('budget','budget',{method:'regen',amount:1,earn:1,away:2,awayBasis:'left'}),
+  ]);
+  const f=clockFixture(time('09:30'),[sharedURL]),live=createEnforcement(f.browser,f.options);
+  t.after(()=>live.stop());
+  await live.configure(cfg,{seeds:{budget:{spent:1}}});await live.start();
+  const info=await f.gateAction(1,'status');
+  assert.equal(info.nextTime,null);
+  assert.equal(info.bindings.find(b=>b.id==='schedule').nextTime,time('10:00'));
+  assert.equal(info.bindings.find(b=>b.id==='budget').nextTime,null);
+});
+
+for (const returning of [true,false]) test(`discard action skips a ${returning?'returning':'empty'} rolling allowance and exhausts the fixed allowance`,async t=>{
+  const cfg=overlapConfig([
+    rule('rolling','budget',{method:'rolling',period:2,amount:1}),
+    rule('fixed','budget',{method:'fixed',period:60,amount:5}),
+  ]);
+  const f=clockFixture(time('10:00'),[sharedURL]),live=createEnforcement(f.browser,f.options);
+  t.after(()=>live.stop());
+  const history=returning?{start:time('09:58'),end:time('09:59')}:{start:time('09:59'),end:time('10:00')};
+  await live.configure(cfg,{seeds:{rolling:{spent:1,history:[history]}}});await live.start();
+  assert.equal(live.snapshot().rolling.state,returning?'allowed':'blocked');
+  assert.equal(live.snapshot().rolling.budgets[0].balance,0);
+  assert.equal(await live.allowance(1,'discard-time'),true);
+  assert.equal(live.checkpoint().budgets.fixed.balance,0);
+  assert.deepEqual(live.checkpoint().budgets.rolling.discarded,[]);
+  assert.equal((await f.gateAction(1,'status')).state,'blocked');
+  assert.equal(await live.allowance(1,'discard-time'),false,'no positive allowance remains to discard');
+});

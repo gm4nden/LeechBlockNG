@@ -13,10 +13,10 @@ export function createSyncTransfer(area) {
     const count=Math.ceil(text.length/1000);
     if(!count || count>100) throw Error('These settings exceed Firefox Sync storage or are empty. Export them to a local file instead.');
     const head={format:2,id:crypto.randomUUID(),parts:count}, items={[HEAD]:head};
-    const retired=Object.keys(saved).filter(key=>{
-      if(/^websiteSyncPart\d+$/.test(key)) return previous?.format===1 || saved[key]===null;
-      return key.startsWith(PREFIX+':') && (saved[key]===null || previous?.format===2 && key.startsWith(`${PREFIX}:${previous.id}:`));
-    });
+    // Every new publication has fresh keys. Retire all chunks in this
+    // snapshot, including losing generations merged from other profiles.
+    // Keys created after this read are not in the removal list.
+    const retired=Object.keys(saved).filter(key=>/^websiteSyncPart(?:\d+|:[^:]+:\d+)$/.test(key));
     // Erase the old payload in the same set as the new head, so replacing a
     // near-quota file doesn't temporarily require space for both documents.
     for(const key of retired) items[key]=null;
