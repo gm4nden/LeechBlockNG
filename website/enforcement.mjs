@@ -77,8 +77,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   const records = new Map(), observed = new Map(), listeners = [];
   // Firefox exposes contentTitle || the displayed tab label, not whether
   // the returned title belongs to the document. Learn the browser's actual
-  // empty-tab labels when available, with the default English label for a
-  // cold start before any blank tab has been observed.
+  // new-tab labels when available, with the default English label for a
+  // cold start before any new tab has been observed.
   const emptyTabTitles = new Set(['New Tab']);
   let config, engine, schedule, ruleMap, nativeSites = [], legacyEntrySites = new Set(), focusWindow = null;
   let accountedAt, lastSample, running = false, interval, queue = Promise.resolve(), effectsChanged = false;
@@ -165,15 +165,14 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     tab.warning = null;
   }
   function rememberEmptyTitle(raw) {
-    // A transient about:blank during a process switch can itself retain an
-    // article's label. Only learn a blank label from a cold tab, or the
-    // browser's actual new-tab page, after its navigation completes.
-    if (raw.status === 'complete' && raw.title &&
-        (raw.url === 'about:newtab' || raw.url === 'about:blank' && !records.get(raw.id)?.url)) {
+    // A transient about:blank during a process switch can retain any
+    // document's label, even at startup. Learn only the browser's actual
+    // new-tab label, after its navigation completes.
+    if (raw.status === 'complete' && raw.title && raw.url === 'about:newtab') {
       emptyTabTitles.add(raw.title.trim());
     }
   }
-  function observeTab(raw, order = Infinity, change) {
+  function observeTab(raw, order = Infinity, change, preserveActive = false) {
     if (raw?.id == null || raw.id < 0) return;
     const tab = record(raw.id);
     if (order < tab.navigationOrder && raw.url !== tab.url) return;
@@ -238,7 +237,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       }
       if (tab.status === 'loading') tab.metadataUnreadable = false;
     }
-    for (const key of ['windowId', 'active', 'incognito']) if (raw[key] !== undefined) tab[key] = raw[key];
+    for (const key of ['windowId', 'incognito']) if (raw[key] !== undefined) tab[key] = raw[key];
+    if (!preserveActive && raw.active !== undefined) tab.active = raw.active;
     // An unrelated onUpdated event carries a whole Tab snapshot which can
     // predate our own mute update. Only a mute change (or a fresh query /
     // update result) is authoritative about its attribution.
@@ -387,13 +387,16 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     try { return await browser.tabs.sendMessage(id, message, {frameId:0}); }
     catch { return undefined; } // restricted, unloaded or vanished document
   }
-  async function scanTabs() {
+  async function scanTabs(preserveFocus = false) {
     const tabs = await browser.tabs.query({});
     const live = new Set(tabs.map(tab => tab.id));
     for (const id of records.keys()) if (!live.has(id)) records.delete(id);
     for (const raw of tabs) rememberEmptyTitle(raw);
-    for (const raw of tabs) observeTab(raw);
-    if (browser.windows?.getLastFocused) {
+    // Activation is timestamped at event delivery. A deferred query may
+    // already see a later activation or window focus, but is still useful
+    // for refreshing the discarded/loading state and document metadata.
+    for (const raw of tabs) observeTab(raw,Infinity,undefined,preserveFocus);
+    if (!preserveFocus && browser.windows?.getLastFocused) {
       try {
         const window = await browser.windows.getLastFocused();
         if (window) focusWindow = window.focused ? window.id : -1;
@@ -679,11 +682,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     if (await writeSession(tab,gateSessionKey,payload)) tab.savedGateProof = proof;
   }
   async function gateTab(tab, state) {
-    const owed = engine.navigationObligations(tab.id);
-    if (tab.gate) {
-      await rememberGateMatches(tab,state,tab.url,Boolean(tab.gateProof?.readerBack),owed);
-      return;
-    }
+    if (tab.gate) return;
+    const owed = engine.navigationObligations(tab.id) ?? [];
     // A URL-only restriction can reach this point on commit before the new
     // document's content script is available. Keep the original document
     // long enough to observe overlapping selectors, including exemptions.
@@ -698,8 +698,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     if (targetPage(state.target)) {
       const url = gateURL + '#' + encodeURIComponent(JSON.stringify({url:state.target, media,
         ...(tab.filterFailedTarget === state.target ? {filterFallback:true} : {}),
-        ...(readerBack || nativeSites.some(site => site.matchKey) || owed !== undefined
-          ? {visit:crypto.randomUUID()} : {})}));
+        visit:crypto.randomUUID()}));
       await rememberGateMatches(tab,state,url,readerBack,owed);
       if (await navigate(tab,url)) {
         tab.gateSessionRead = true;
@@ -860,6 +859,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       await actionCall('setTitle',{title:`LeechBlock — ${lock.label}`});
     }
     await Promise.all(entries.map(async ([tab,state]) => {
+      const retained = tab.gate;
       if (state.state === 'management') await gateTab(tab,state);
       else if (state.state === 'blocked') {
         const response = state.response;
@@ -885,6 +885,11 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         await restoreReader(tab);
         await handleResume(tab);
       }
+      // Even when no gate navigation is needed, a late article commit or
+      // completion of a wait can change what this existing gate owes.
+      if (retained && tab.gate === retained) {
+        await rememberGateMatches(tab,state,tab.url,Boolean(tab.gateProof?.readerBack),engine.navigationObligations(tab.id));
+      }
       await feedback(tab,state,lock,oldOwned.has(tab.id),frames);
     }));
   }
@@ -892,7 +897,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     if (!engine) return;
     advance(sample);
     if (mutate) mutate();
-    if (fullScan) await scanTabs();
+    if (fullScan) await scanTabs(fullScan === 'preserve-focus');
     await restoreSessions();
     if (readMetadata) await metadata();
     const desired = reconcile();
@@ -1223,7 +1228,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       listener(browser.tabs.onActivated, ({tabId,windowId}) => event(() => {
         for (const tab of records.values()) if (tab.windowId === windowId) tab.active = tab.id === tabId;
         const tab = record(tabId); tab.windowId = windowId; tab.active = true;
-      },{scan:true,metadata:true}));
+      },{scan:'preserve-focus',metadata:true}));
       listener(browser.tabs.onRemoved, id => event(() => records.delete(id)));
       listener(browser.tabs.onDetached, () => event(undefined,{scan:true}));
       listener(browser.tabs.onAttached, () => event(undefined,{scan:true}));

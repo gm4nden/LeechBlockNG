@@ -455,6 +455,13 @@ def transfer_cases(w):
     w.button('Upload saved settings')
     w.click('#dialog-accept')
     until(lambda:'Review both website and Classic settings' in w.text('#notice'), 'unreviewed Classic backup was not protected')
+    # Supersede this candidate just as its comparison opens, before the
+    # presentation acknowledgement reaches the actual background service.
+    w.api('document.getElementById("confirm").addEventListener("beforetoggle",()=>api.runtime.sendMessage({type:"website-settings",op:"inspect-import",text:args[0]}),{once:true});', backup())
+    w.button('Review Classic synced settings')
+    until(lambda:'comparison is no longer current' in w.text('#notice') and not w.css('#confirm').is_displayed(),
+          'rejected Sync comparison still offered a dead Use as draft button')
+    assert w.op('load')['workspace']['revision']==4
     w.button('Review Classic synced settings')
     until(lambda:w.css('#confirm').is_displayed() and w.text('#dialog-title')=='Review Classic synced settings', 'Classic comparison did not open separately')
     assert 'Source: Classic Sync backup.' in w.text('#dialog-body')

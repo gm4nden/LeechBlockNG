@@ -404,13 +404,24 @@ function siteName(candidate) {
   if (candidate.name.toLowerCase().startsWith(name.toLowerCase()) && !/[a-z]/i.test(candidate.name.charAt(name.length))) return candidate.name.slice(0,name.length);
   return name.charAt(0).toUpperCase() + name.slice(1);
 }
+// Unlike the user-editable website matcher, this records the scopes that
+// the Classic projection actually assigned. Keep it even if a website or
+// restriction is subsequently edited or removed in Website settings.
+function partitionSnapshot(sites) {
+  return sites.map(({id,patterns,exceptions,legacyMatch,matchSubdomains,ignoreHash,legacyAllowLBWebsite}) =>
+    ({id,patterns:[...patterns],exceptions:[...exceptions],legacyMatch,matchSubdomains,ignoreHash,legacyAllowLBWebsite}));
+}
+const previousPartition = old => old?.legacy?.partition ?? old?.sites ?? [];
+
 // A renamed site can retain the deterministic ID of its former scope.
 // Reserve all installed IDs before generating identities for new scopes,
 // including scopes which will only be associated with a Classic rule.
 function siteIdentity(previous) {
-  const sites = previousConfig(previous)?.sites ?? [];
-  const previousSites = new Map(sites.filter(site => site.legacyMatch).map(site => [matchKey(site),site]));
-  const reserved = new Set(sites.map(site => site.id));
+  const old = previousConfig(previous), sites = old?.sites ?? [];
+  const names = new Map(sites.map(site => [site.id,site.name]));
+  const partition = previousPartition(old);
+  const previousSites = new Map(partition.filter(site => site.legacyMatch).map(site => [matchKey(site),site]));
+  const reserved = new Set([...sites,...partition].map(site => site.id));
   const claimed = new Set();
   return site => {
     const key = matchKey(site), prior = previousSites.get(key);
@@ -421,17 +432,44 @@ function siteIdentity(previous) {
       for (let n = 0; reserved.has(id) || claimed.has(id); n++) id = `legacy-site-${stableUUID(n ? `${key}:${n}` : key)}`;
     }
     claimed.add(id);
-    return {id,name:prior?.name};
+    return {id,name:names.get(prior?.id)};
   };
+}
+
+// Older format-v1 files did not archive the partition. The original
+// matching lists still describe the exact scopes of the saved native
+// owners. Group tokens by their participation in those scopes, not by
+// mutable Website settings. partitionHints will reject non-disjoint
+// intersections (including prefix/wildcard or different-exception overlaps).
+function inferredPartition(candidates) {
+  const groups = new Map();
+  for (const {site,rule} of candidates) {
+    const key = exceptionKey(site);
+    if (!groups.has(key)) groups.set(key,{site,tokens:new Map()});
+    const {tokens} = groups.get(key);
+    for (const pattern of targetList(site.patterns.join(' '))) {
+      if (!tokens.has(pattern)) tokens.set(pattern,[]);
+      tokens.get(pattern).push(rule.legacySet);
+    }
+  }
+  return [...groups.values()].flatMap(({site,tokens}) => {
+    const atoms = new Map();
+    for (const [pattern,sets] of tokens) {
+      const key = sets.join(',');
+      if (!atoms.has(key)) atoms.set(key,[]);
+      atoms.get(key).push(pattern);
+    }
+    return [...atoms.values()].map(patterns => ({...site,patterns}));
+  });
 }
 
 // Retain a previously saved split into exact, disjoint whole websites. A
 // changed rule can reuse that split even if the smallest remaining Classic
 // scope is now a group. Never seed an overlapping or partially matching
 // website, or trust an edited site's custom matcher to justify a conversion.
-function partitionHints(candidates, partition) {
-  const scopes = candidates.map(({site}) => ({site,key:exceptionKey(site),patterns:targetList(site.patterns.join(' '))}));
-  return partition.flatMap(site => {
+function partitionHints(candidates, partition, previous) {
+  const scopes = candidates.map(({site,rule}) => ({site,rule,key:exceptionKey(site),patterns:targetList(site.patterns.join(' '))}));
+  const hints = partition.flatMap(site => {
     if (!site?.legacyMatch || !Array.isArray(site.patterns) || !site.patterns.every(pattern => typeof pattern === 'string') ||
       !Array.isArray(site.exceptions) || !site.exceptions.every(pattern => typeof pattern === 'string') ||
       site.regexBlock || site.regexAllow || site.referrers?.length || site.keywords?.length || site.remoteURL) return [];
@@ -444,17 +482,32 @@ function partitionHints(candidates, partition) {
       if (remaining.some(a => patterns.some(b => patternOverlap(a,b,site.matchSubdomains || scope.site.matchSubdomains)))) return [];
       used ||= whole;
     }
-    return used ? [{key,patterns}] : [];
+    return used ? [{id:site.id,key,patterns}] : [];
+  });
+  const old = previousConfig(previous);
+  if (!old) return hints;
+  const includes = (scope,hint) => scope.key === hint.key && hint.patterns.every(pattern => scope.patterns.includes(pattern));
+  return hints.filter(hint => {
+    const owners = scopes.filter(scope => includes(scope,hint));
+    // Extending a single, otherwise unshared website is an edit of its
+    // domain list, not a split. Preserve the whole previous identity if
+    // there is no other website or independent rule to keep separate.
+    if (!owners.every(scope => scope.patterns.length > hint.patterns.length &&
+        hints.filter(item => includes(scope,item)).length === 1 &&
+        JSON.stringify(scope.patterns) === JSON.stringify(owners[0].patterns))) return true;
+    if (Object.values(old.legacy?.members ?? {}).some(ids => ids.includes(hint.id))) return true;
+    const rules = old.rules.filter(rule => rule.members.includes(hint.id));
+    return !rules.length || rules.some(rule => rule.members.length !== 1 || !owners.some(scope => scope.rule.id === rule.id));
   });
 }
 
-function assignSites(candidates, config, identifySite, reasons, partition) {
-  const hints = partitionHints(candidates,partition);
+function assignSites(candidates, config, identifySite, reasons, partition, previous) {
+  const hints = partitionHints(candidates,partition,previous);
   const identities = new Map();
   const makeSite = (candidate, patterns) => {
     const site = {...candidate.site,patterns};
     const {id,name} = identifySite(site);
-    const value = {...site,id,name:name || siteName(candidate)};
+    const value = {...site,id,name:name || siteName({...candidate,site})};
     config.sites.push(value);
     identities.set(value.id, {patterns:targetList(patterns.join(' ')),exceptions:exceptionKey(value)});
     return value;
@@ -521,7 +574,8 @@ function assignSites(candidates, config, identifySite, reasons, partition) {
 function claimFallbackSites(config, previous, members) {
   const old = previousConfig(previous);
   if (!old) return;
-  const exact = new Set(old.sites.filter(site => site.legacyMatch).map(matchKey));
+  const partition = previousPartition(old);
+  const exact = new Set(partition.filter(site => site.legacyMatch).map(matchKey));
   const claimed = new Set(config.sites.map(site => site.id));
   const previousRules = new Map(old.rules.map(rule => [rule.id,rule]));
   const authoredMembers = new Map();
@@ -536,7 +590,7 @@ function claimFallbackSites(config, previous, members) {
       matchSubdomains:priorOptions.matchSubdomains,ignoreHash:priorOptions[`ignoreHash${n}`],legacyAllowLBWebsite:priorOptions.allowLBWebsite,
     });
     for (const id of rule.members) {
-      const site = old.sites.find(item => item.id === id);
+      const site = partition.find(item => item.id === id);
       if (n && site?.legacyMatch && exceptionKey(site) === exceptions && targetList(site.patterns.join(' ')).every(pattern => targets.has(pattern))) continue;
       if (!authoredMembers.has(id)) authoredMembers.set(id,[]);
       authoredMembers.get(id).push(rule.id);
@@ -654,12 +708,14 @@ function projectLegacy(input, {source,now,previous}, savedNativeSets, partition)
     else candidates.push(candidate);
   }
   const identifySite = siteIdentity(previous);
-  assignSites(candidates,config,identifySite,reasons,partition ?? (source === 'profile' ? old?.sites : undefined) ?? []);
+  assignSites(candidates,config,identifySite,reasons,
+    partition ?? (savedNativeSets ? inferredPartition(candidates) : source === 'profile' ? previousPartition(old) : []),
+    source === 'profile' ? previous : undefined);
   const converted = config.rules.map(rule => rule.legacySet);
   const legacySets = meaningful.filter(set => !converted.includes(set));
   const members = associateLegacySets(options,config,legacySets,{create:true,identifySite});
   claimFallbackSites(config,previous,members);
-  config.legacy = {options,sets:legacySets,converted,order: config.rules.map(rule => rule.id),reasons,members};
+  config.legacy = {options,sets:legacySets,converted,order: config.rules.map(rule => rule.id),reasons,members,partition:partitionSnapshot(config.sites)};
   for (const set of legacySets) notices.push(`Block set ${set} (${options[`setName${set}`] || `Block Set ${set}`}): ${reasons[set]}`);
   if (options.apt) notices.push('Explicit legacy options access hours are retained; edit them through the original advanced settings.');
   if (options.oa && options.oa !== '0') notices.push('The configured legacy options access challenge is retained. It never bypasses a saved editing lock.');
@@ -702,11 +758,24 @@ const validKeys = (value, allowed) => record(value) && Object.keys(value).every(
 const safeID = value => typeof value === 'string' && value !== 'prototype' && !own(Object.prototype,value) && /^[A-Za-z0-9_.:-]{1,256}$/.test(value);
 const validWindow = window => validKeys(window,'days start end') && Array.isArray(window.days);
 
+function validatePartition(partition) {
+  const ids = new Set();
+  if (!Array.isArray(partition) || partition.some(site => {
+    if (!validKeys(site,'id patterns exceptions legacyMatch matchSubdomains ignoreHash legacyAllowLBWebsite') ||
+        !safeID(site.id) || ids.has(site.id) || site.legacyMatch !== true ||
+        ['matchSubdomains','ignoreHash','legacyAllowLBWebsite'].some(key => typeof site[key] !== 'boolean') ||
+        targetErrors(site).length) return true;
+    ids.add(site.id);
+    return false;
+  })) error('Invalid archived website partition.');
+}
+
 function validateArchive(legacy, rules) {
-  if (!validKeys(legacy,'options sets converted order reasons members') || !record(legacy.options) ||
+  if (!validKeys(legacy,'options sets converted order reasons members partition') || !record(legacy.options) ||
     !Array.isArray(legacy.sets) || !Array.isArray(legacy.converted) || !Array.isArray(legacy.order) ||
     !record(legacy.reasons) || !record(legacy.members)) error('Invalid legacy compatibility metadata.');
   const {options,sets,converted,order,reasons,members} = legacy;
+  if (legacy.partition !== undefined) validatePartition(legacy.partition);
   const count = Number(options.numSets || 0);
   if (!Number.isInteger(count) || count < 0 || count > MAX_SETS ||
     (!count && Object.keys(options).some(key => !classicAccessFields.includes(key)))) error('Invalid legacy block set count.');
@@ -820,6 +889,7 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false,cla
   let legacySets = [];
   if (config.legacy !== undefined) {
     if (!record(config.legacy) || !record(config.legacy.options) || !Array.isArray(config.legacy.converted)) error('Invalid legacy compatibility metadata.');
+    if (config.legacy.partition !== undefined) validatePartition(config.legacy.partition);
     const original = migrateLegacy(config.legacy.options,{source:'normalized',previous,now});
     const eligible = new Set(original.config.legacy.converted);
     const converted = new Set(config.legacy.converted);
@@ -831,7 +901,7 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false,cla
     // singleton may have removed the reason those groups were originally
     // split; use the saved partition rather than recombining the scopes.
     const retained = [...active].some(set => !eligible.has(set))
-      ? new Set(projectLegacy(config.legacy.options,{source:'normalized',previous,now},active,config.sites).config.legacy.converted)
+      ? new Set(projectLegacy(config.legacy.options,{source:'normalized',previous,now},active,config.legacy.partition).config.legacy.converted)
       : eligible;
     const count = Number(original.config.legacy.options.numSets || 0);
     if (converted.size !== config.legacy.converted.length || [...converted].some(set =>
@@ -850,8 +920,14 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false,cla
       notices.push(`Block set ${set}: Existing website restriction retained with its original delay behavior.`);
     legacySets = [...new Set([...original.legacySets,...eligible].filter(set => !converted.has(set)))].sort((a,b) => a-b);
     const reasons = Object.fromEntries(legacySets.map(set => [set,original.config.legacy.reasons[set] ?? 'This set remains in the original engine.']));
-    const members = associateLegacySets(original.config.legacy.options,config,legacySets);
-    config.legacy = {options:original.config.legacy.options,sets:legacySets,converted:[...converted],order:config.rules.filter(rule => own(rule,'legacySet')).map(rule => rule.id),reasons,members};
+    // Classic-only rules also keep their original website association. A
+    // user changing the website matcher does not change the Classic rule's
+    // targets or remove its protection of that website.
+    const siteIDs = new Set(config.sites.map(site => site.id));
+    const associatedSites = config.legacy.partition?.filter(site => siteIDs.has(site.id)) ?? config.sites;
+    const members = associateLegacySets(original.config.legacy.options,{sites:associatedSites},legacySets);
+    config.legacy = {options:original.config.legacy.options,sets:legacySets,converted:[...converted],order:config.rules.filter(rule => own(rule,'legacySet')).map(rule => rule.id),reasons,members,
+      ...(config.legacy.partition !== undefined ? {partition:config.legacy.partition} : {})};
     for (const set of legacySets) notices.push(`Block set ${set}: ${reasons[set]}`);
   } else if (config.rules.some(rule => own(rule,'legacySet'))) error('Migrated rules require legacy identity metadata.');
   validateConfig(config,{effectiveLegacyOptions});

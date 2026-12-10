@@ -448,8 +448,54 @@ for(const expired of [false,true]) test(`a retired Classic debit from a correcte
   assert.equal(restored[3],expired?0:300);
 });
 
-test('an archived native repeat interruption and a later Classic allowance are independently restorable',async t=>{
-  const time=clock(t),saved=retirementProfile();
+test('restoring a retired Classic debit to a native timer after a backward clock correction preserves the reached period',async t=>{
+  const time=clock(t),saved=retirementProfile({timedata2:usage(900,600,120,1800)});
+  let p=await launch(t,saved,[]);
+  await p.classicSave({closeTab2:true});
+  await openArticle(p);time.advance(300);await p.tickClassic();
+  const sampled=(await p.stats()).options.timedata2;
+  assert.equal(sampled[2],periodStart);
+  assert.equal(sampled[3],900);
+  assert.equal(sampled[5],120);
+  await p.classicSave({numSets:'1'});
+  await p.api.live.stop();
+  time.correct(-20*60); // Retreat into the preceding hour after the sample was archived.
+  p=await launch(t,saved,[]);
+  const clockState=p.api.live.checkpoint();
+  assert.ok(clockState.time<periodStart*1000);
+  assert.ok(clockState.civilHighWater>=periodStart*1000);
+  await restoreVersion(p,0);
+  const budget=p.api.live.checkpoint().budgets[ruleId(2)];
+  assert.equal(budget.legacyStart,periodStart*1000);
+  assert.equal(budget.spent,sampled[3]*1000);
+  assert.equal(budget.carry,sampled[5]*1000,'dormant rollover credit is not erased or activated');
+  assert.equal(budget.legacyTrackedCarry,sampled[6]*1000);
+  assert.equal((await p.stats()).native[2].balance,1500);
+});
+
+test('a live Classic sample from an hour already passed natively cannot replace its current native debit',async t=>{
+  const time=clock(t),saved=retirementProfile({timedata2:usage(900,600,120,1800)});
+  const p=await launch(t,saved,[]);
+  await p.classicSave({closeTab2:true});
+  time.correct(-17*60);await p.api.live.flush();
+  await openArticle(p);time.advance(300);await p.tickClassic();
+  const sampled=(await p.stats()).options.timedata2;
+  assert.equal(sampled[2],periodStart-3600);
+  assert.equal(sampled[3],300);
+  await p.classicSave({closeTab2:false});
+  const checkpoint=p.api.live.checkpoint(),budget=checkpoint.budgets[ruleId(2)];
+  assert.ok(checkpoint.time<periodStart*1000 && checkpoint.civilHighWater>=date);
+  assert.equal(budget.legacyStart,periodStart*1000);
+  assert.equal(budget.spent,600_000);
+  assert.equal(budget.carry,120_000);
+  assert.equal(budget.legacyTrackedCarry,1800_000);
+  const view=await p.stats();
+  assert.equal(view.native[2].balance,1800);
+  assert.equal(view.options.timedata2[1],1200,'current Classic statistics still carry over');
+});
+
+test('an archived Classic allowance survives restoring, using and deleting the native repeat with the same timer identity',async t=>{
+  const time=clock(t),saved=retirementProfile({timedata2:usage(900,0,120,2400)});
   let p=await launch(t,saved,[]);
   const draft=structuredClone(p.api.repo.config()),index=draft.rules.findIndex(r=>r.id===ruleId(2));
   const {amount,period,method,offset,rollover,legacyPeriod,combine,...repeat}=draft.rules[index];
@@ -466,25 +512,47 @@ test('an archived native repeat interruption and a later Classic allowance are i
   const classicVersion=p.api.repo.revision();
   await p.tickClassic();await p.tickClassic();
   time.advance(180);await p.tickClassic();
-  const classicSpent=(await p.stats()).options.timedata2[3];
+  const sampled=(await p.stats()).options.timedata2,classicSpent=sampled[3];
   assert.ok(classicSpent>=180);
+  assert.equal(sampled[5],120);
   await p.classicSave({numSets:'1'});
+  assert.ok(!p.api.repo.config().rules.some(r=>r.id===ruleId(2)));
   await p.api.live.stop();
-  // Either History version can be selected after the same deletion/restart.
-  const budgetBranch=structuredClone(saved);
-  p=await launch(t,budgetBranch,[]);
-  await restoreVersion(p,classicVersion);
-  assert.equal((await p.stats()).options.timedata2[3],classicSpent);
-  await p.api.live.stop();
+  // Restore the native repeat first in the same profile; the independent
+  // Classic debit must remain archived while a different accounting owns the ID.
   p=await launch(t,saved,[]);
   await restoreVersion(p,repeatVersion);
   assert.equal(p.api.live.snapshot()[site].repeats[0].countedMinutes,14);
+  const trackingStart=time.now()/1000;
+  await p.send({type:'restart',set:2},'stats.html');
   await openArticle(p);
-  for(let i=0;i<11;i++) {time.advance(5);await p.api.live.flush();}
+  time.advance(5);await p.api.live.flush();
+  const counted=p.api.live.checkpoint().sites[site].repeats[ruleId(2)].counted;
+  assert.equal(counted,845_000);
+  const renamed=structuredClone(p.api.repo.config());
+  renamed.rules.find(r=>r.id===ruleId(2)).name='Restored repeat';
+  await editorOp(p,'commit',{base:p.api.repo.revision(),draft:renamed});
+  assert.equal(p.api.live.checkpoint().sites[site].repeats[ruleId(2)].counted,counted,'an active owner must not replay its retired repeat state');
+  for(let i=0;i<10;i++) {time.advance(5);await p.api.live.flush();}
   assert.equal(p.records.get(1).url,target);
   time.advance(5);await p.api.live.flush();
   assert.equal(p.api.live.snapshot()[site].state,'click');
   assert.match(p.records.get(1).url,/website\/gate\.html/);
+  const repeatStatistics=(await p.stats()).options.timedata2;
+  assert.equal(repeatStatistics[0],trackingStart);
+  assert.equal(repeatStatistics[1],60);
+  await p.classicSave({numSets:'1'});
+  assert.ok(!p.api.repo.config().rules.some(r=>r.id===ruleId(2)));
+  await p.api.live.stop();
+  p=await launch(t,saved,[]);
+  await restoreVersion(p,classicVersion);
+  assert.equal(p.context.gLegacySets.has(2),true);
+  const restored=(await p.stats()).options.timedata2;
+  assert.equal(restored[0],trackingStart,'restoring the allowance does not replay the archived lifetime statistics');
+  assert.equal(restored[1],repeatStatistics[1]);
+  for(const index of [2,3,5,6,7]) assert.equal(restored[index],sampled[index]);
+  await p.classicSave({rollover2:true,closeTab2:false});
+  assert.equal((await p.stats()).native[2].balance,2400+sampled[5]-classicSpent);
 });
 
 test('lockdown uses the longest enabled overlapping expiry, ignoring a disabled converted set',async t=>{

@@ -275,7 +275,7 @@ async function reviewImport(op,fields,title,retained=false) {
 	importReviewing=true;
 	const revision=workspace.revision, original=structuredClone(draft), originalImportId=importId;
 	const unchanged=()=>workspace && workspace.revision===revision && importId===originalImportId && !saving && !preparingSave && !liveBusy && !changes(original,draft).length;
-	let candidate, accepted=false;
+	let candidate, comparison, accepted=false;
 	try {
 		const preview=await request(op,fields);
 		({candidate}=preview);
@@ -286,7 +286,12 @@ async function reviewImport(op,fields,title,retained=false) {
 		if(notices.length) box.append(list(notices));
 		box.append(diff.length ? list(diff.map(d=>d.text)) : el('p','No changes from the saved settings.'));
 		const decision=dialog(title,box,retained?'Keep edited draft':'Use as draft');
-		if(preview.syncSource && box.closest('dialog[open]')) await request('sync-presented',{candidate});
+		comparison=box;
+		if(preview.syncSource && box.closest('dialog[open]')) {
+			$('dialog-accept').disabled=true;
+			await request('sync-presented',{candidate});
+			if(box.closest('dialog[open]')) $('dialog-accept').disabled=false;
+		}
 		if(!await decision) return;
 		if(!unchanged() || locked('general')) throw Error('Settings or editing permissions changed. Review the import again.');
 		const reason=lockReason(importDiff(diff)); if(reason) throw Error(reason);
@@ -296,7 +301,10 @@ async function reviewImport(op,fields,title,retained=false) {
 			draft=structuredClone(config); base=revision; remember(); render();
 		});
 		message(retained?'Import comparison acknowledged. Your edits were kept; review and save explicitly.':'Settings staged as a draft. Review and save explicitly.');
-	} catch(e) {visibleError(e);}
+	} catch(e) {
+		comparison?.closest('dialog[open]')?.close('cancel');
+		visibleError(e);
+	}
 	finally {
 		importReviewing=false;
 		if(candidate && !accepted) request('cancel-import',{candidate}).catch(visibleError);

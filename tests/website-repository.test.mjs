@@ -257,7 +257,7 @@ test('both Classic and website generations need review; later Classic edits and 
   assert.deepEqual(Object.fromEntries(Object.keys(flat).map(k=>[k,records[k]])),flat);
 });
 
-test('seven-set Classic backup leaves room for a real multi-item website export; publication failure preserves settings',async()=>{
+function sevenSetBackup() {
   const {PER_SET_OPTIONS,GENERAL_OPTIONS}=globalThis.LeechBlockLegacy;
   const records=Object.fromEntries(Object.entries(GENERAL_OPTIONS).filter(([,def])=>def.id!==null).map(([key,def])=>[key,def.def]));
   Object.assign(records,{simplified:true,numSets:'7',sync:false,autoExportSync:true});
@@ -266,6 +266,11 @@ test('seven-set Classic backup leaves room for a real multi-item website export;
     for(const key of ['blockRE','allowRE','referRE','keywordRE']) records[key+n]='';
     Object.assign(records,{['sites'+n]:`set${n}.example`,['times'+n]:'0000-2400'});
   }
+  return records;
+}
+
+test('seven-set Classic backup leaves room for a real multi-item website export; publication failure preserves settings',async()=>{
+  const records=sevenSetBackup();
   assert.equal(Object.keys(records).length,499);
   const area=syncArea(records),transfer=createSyncTransfer(area),original=structuredClone(records);
   // Include escapes and multi-byte characters so estimating by string length
@@ -302,6 +307,44 @@ test('seven-set Classic backup leaves room for a real multi-item website export;
   await restarted.write(1,seven,()=>{});
   assert.equal(await readText(transfer,1),seven);
   assert.deepEqual(Object.fromEntries(Object.keys(original).map(k=>[k,records[k]])),original);
+});
+
+test('a same-size Sync edit fits when a Classic namespace leaves neither spare slots nor manifest bytes',async()=>{
+  const records=sevenSetBackup();
+  const area=syncArea(records),first=createSyncTransfer(area);
+  await readSettings(first,1);
+  const original='a'.repeat(90000), edited='b'+original.slice(1);
+  await first.write(1,original,()=>{});
+  // Fill the remaining bytes without changing the number of items.
+  const used=Object.entries(records).reduce((n,[k,v])=>n+Buffer.byteLength(k)+Buffer.byteLength(JSON.stringify(v)),0);
+  let remaining=102400-used;
+  for(let i=1;remaining>0;i++) {
+    const growth=Math.min(remaining,7000);
+    records['customMsg'+i]+='x'.repeat(growth);
+    remaining-=growth;
+  }
+  await readSettings(first,1,'classic');
+  const other=createSyncTransfer(area);
+  assert.equal(await readText(other,2),original);
+  await readSettings(other,2,'classic');
+  await first.write(1,edited,()=>{});
+  await assert.rejects(other.write(2,original,()=>{}),/Review/);
+  assert.equal(await readText(other,2),edited);
+  await other.write(2,original,()=>{});
+  assert.equal(await readText(first,1),original);
+  const slot=Object.keys(records).find(k=>k.startsWith('websiteSyncPart'));
+  records[slot].id='stale';
+  await assert.rejects(readText(other,2),/incomplete/);
+});
+
+test('an older explicit-slot Sync backup is readable regardless of slot names or storage order',async()=>{
+  const slots=['websiteSyncPart:old:1','websiteSyncPart0'];
+  const records={websiteSyncV1:{format:3,id:'reviewed',parts:2,slots},
+    [slots[1]]:{id:'reviewed',text:'two'},[slots[0]]:{id:'reviewed',text:'one '}};
+  const transfer=createSyncTransfer(syncArea(records));
+  assert.equal(await readText(transfer,1),'one two');
+  await transfer.write(1,'replacement',()=>{});
+  assert.equal(await readText(transfer,2),'replacement');
 });
 
 test('quota pressure frees only unreferenced website chunks, keeping the reviewed head intact on failed publication',async()=>{

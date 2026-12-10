@@ -232,6 +232,7 @@ def gates(w,port):
     until(lambda:'Start' in w.text('#primary'),'filter hid required keyword wait');w.click('#primary')
     try:until(lambda:w.css('#clock').is_displayed(),'keyword wait not running')
     except AssertionError as error:raise AssertionError((w.b.get_url(),w.text('body'),w.send({'type':'website-gate','action':'status'}))) from error
+    assert 'Your page returns automatically' in w.text('#hint')
     w.edit();w.reach(CLOCK+timedelta(seconds=2));w.b.switch_to_window(article)
     until(lambda:w.b.get_url()==article_url and w.css('#play').is_displayed(),'keyword wait did not restore the original article')
     w.edit();w.reach(CLOCK+timedelta(seconds=5))
@@ -285,11 +286,39 @@ def gates(w,port):
 
     # A session-restored gate can point at a filesystem URL. Exercise the
     # actual gate UI without trying to access the user’s filesystem.
-    target='file:///leechblock-test/article.html'
-    w.tab(w.root+'website/gate.html#'+quote(json.dumps(dict(url=target,media=[])),safe=''))
+    w.edit()
+    def file_wait(c):
+        c['sites']=[dict(id='files',name='Shared files',legacyMatch=True,patterns=['share.example'],exceptions=[],basis='open')]
+        c['rules']=[dict(id='file-entry',name='File wait',kind='entry',members=['files'],seconds=5,
+                         enabled=True,schedule=ALL,autoStart=True,requireFocus=False,autoContinue=True)]
+    w.commit(file_wait)
+    target='file://share.example/archive/article.html'
+    file_gate=w.tab(w.root+'website/gate.html#'+quote(json.dumps(dict(url=target,media=[])),safe=''))
+    until(lambda:w.css('#clock').is_displayed() and 'reopen the file yourself' in w.text('#hint'),
+          'automatic file countdown did not explain manual return')
+    w.edit();w.reach(CLOCK.replace(minute=14,second=5));w.b.switch_to_window(file_gate)
     until(lambda:w.text('#title')=='You can reopen this file','file gate did not offer manual return')
     assert w.text('#target')==target and 'address bar' in w.text('#hint')
-    print('PASS Firefox file gate shows the original address and manual return instead of retrying.',flush=True)
+    w.edit()
+    def file_repeat(c):
+        c['sites']=[dict(id='local-file',name='Local file',legacyMatch=True,patterns=[],regexBlock='^file:///',exceptions=[],basis='open')]
+        c['rules']=[dict(id='file-break',name='File break',kind='repeat',members=['local-file'],interval=1,waitSeconds=5,
+                         enabled=True,schedule=ALL,autoStart=True,requireFocus=False,autoContinue=True)]
+    w.commit(file_repeat)
+    with tempfile.TemporaryDirectory() as folder:
+        page=Path(folder)/'article.html'
+        page.write_text('<title>Local reading fixture</title>')
+        article=w.tab(page.as_uri())
+        w.edit()
+        until(lambda:w.op('load')['liveSites']['local-file']['matchedTabCount']==1,'local article was not counted')
+        start=CLOCK.replace(minute=14,second=5)
+        for seconds in range(5,61,5): w.reach(start+timedelta(seconds=seconds))
+        w.b.switch_to_window(article)
+        until(lambda:w.css('#clock').is_displayed() and 'File break' in w.text('#reason'),'repeat did not interrupt the local file')
+        assert 'reopen the file yourself' in w.text('#hint')
+        w.edit();w.reach(start+timedelta(seconds=65));w.b.switch_to_window(article)
+        until(lambda:w.text('#title')=='You can reopen this file','finished file interruption did not offer manual return')
+    print('PASS Firefox distinguishes automatic web return from manual file return during and after the wait.',flush=True)
 
 
 def shared_wait(w,port,new):

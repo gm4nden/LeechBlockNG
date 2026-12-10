@@ -17,9 +17,18 @@ const gateURL = 'moz-extension://test/website/gate.html';
 function clockFixture(wall,urls,os='linux') {
   let monotonic = 0;
   const tabs = new Map(urls.map((url,index) => [index+1,{id:index+1,url,title:'Test page',windowId:1,active:index===0,audible:false,incognito:false,status:'complete',mutedInfo:{muted:false}}]));
-  const handlers = new Set();
+  const handlers = new Set(), commits = new Set(), sessions = new Map();
   const browser = {
     runtime:{getURL:path=>`moz-extension://test/${path}`,getPlatformInfo:async()=>({os}),onMessage:{addListener:fn=>handlers.add(fn),removeListener:fn=>handlers.delete(fn)}},
+    sessions:{
+      async getTabValue(id,key){return structuredClone(sessions.get(id)?.get(key));},
+      async setTabValue(id,key,value){
+        if (!sessions.has(id)) sessions.set(id,new Map());
+        sessions.get(id).set(key,structuredClone(value));
+      },
+      async removeTabValue(id,key){sessions.get(id)?.delete(key);},
+    },
+    webNavigation:{onCommitted:{addListener:fn=>commits.add(fn),removeListener:fn=>commits.delete(fn)}},
     tabs:{query:async()=>[...tabs.values()].map(t=>({...t})),update:async(id,change)=>{
       const next={...tabs.get(id),...change}; tabs.set(id,next);return {...next};
     },sendMessage:async()=>undefined,remove:async id=>tabs.delete(id)},
@@ -27,6 +36,10 @@ function clockFixture(wall,urls,os='linux') {
   };
   return {browser,tabs,options:{clock:()=>wall,monotonicClock:()=>monotonic,sleepCutoffMs:6*60*minute,tickMs:2**30,onError:error=>{throw error;}},
     step(delta,adjustment=0){monotonic+=delta;wall+=delta+adjustment;},
+    navigate(id,url){
+      tabs.get(id).url=url;
+      for (const fn of commits) fn({tabId:id,frameId:0,url});
+    },
     async gateAction(id,action){ const tab=tabs.get(id); return Promise.all([...handlers].map(fn=>fn({type:'website-gate',action},{tab,url:tab.url}))).then(replies=>replies.find(Boolean)); },
   };
 }
@@ -660,6 +673,36 @@ test('a migrated host filters accessible files and offers manual return from a f
   assert.equal(f.tabs.get(2).url,gate);
   assert.equal((await f.gateAction(2,'status')).state,'file-open');
   assert.equal((await f.gateAction(2,'status')).target,url);
+  assert.deepEqual(attemptedFileReturns,[]);
+});
+
+test('a completed navigation-only file delay remains ready for manual reopening after restart',async t=>{
+  const {config:cfg}=migrateLegacy({numSets:'1',sites1:'share.example',times1:'0900-1000',days1:Array(7).fill(true),activeBlock1:true,
+    blockURL1:'delayed.html?$S&$U',delaySecs1:'30',delayFirst1:true,delayFirstMode1:'0',delayCancel1:false,delayAutoLoad1:true},{now:time('09:30')});
+  // This delay was converted while immediate blocking was enabled.
+  cfg.legacy.options.activeBlock1=false;
+  const url='file://share.example/archive/article.html', f=clockFixture(time('09:30'),['about:blank']);
+  const update=f.browser.tabs.update,attemptedFileReturns=[];
+  f.browser.tabs.update=async(id,change)=>{
+    if (change.url?.startsWith('file:')) {attemptedFileReturns.push(change.url);throw Error('URL not allowed');}
+    return update(id,change);
+  };
+  let live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  f.navigate(1,url);await live.flush();
+  const gate=f.tabs.get(1).url;
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,30);
+  f.step(30_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).state,'file-open');
+  assert.equal(f.tabs.get(1).url,gate);
+  const checkpoint=live.checkpoint();
+  await live.stop();
+  live=createEnforcement(f.browser,f.options);
+  await live.configure(cfg,{checkpoint});await live.start();
+  const ready=await f.gateAction(1,'status');
+  assert.equal(ready.state,'file-open');
+  assert.equal(ready.target,url);
+  assert.equal(f.tabs.get(1).url,gate);
   assert.deepEqual(attemptedFileReturns,[]);
 });
 

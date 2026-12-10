@@ -122,13 +122,13 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
   }
   function ageRetired(old,cp) {
     const checkpoint=createEngine(old.config,{start:cp.civilHighWater ?? cp.time,startElapsed:cp.elapsedTime ?? cp.time,checkpoint:old.checkpoint}).checkpoint();
-    // Native retirement uses the native calendar watermark. Classic's
-    // separately sampled ledger follows its own (possibly corrected) clock.
-    return {...old,checkpoint,...(old.classicBudget?{classicBudget:ageClassic(old.classicBudget,cp.time)}:{})};
+    return {...old,checkpoint};
   }
-  function classicCheckpoint(rule,cp) {
+  function classicCheckpoint(rule,cp,time=cp.time) {
     const old=classicBudget(rule,cp.time);if(!old) return null;
-    return {rule:old.rule,budget:new Budget(old.rule,cp.time,old.seed).checkpoint(cp.time)};
+    const budget=new Budget(old.rule,cp.time,old.seed);
+    if(time!==cp.time) budget.refreshClock(time);
+    return {rule:old.rule,budget:budget.checkpoint(time)};
   }
   function classicRules(cfg) {
     return (cfg.legacy?.sets ?? []).map(n=>({id:'legacy-rule-'+cfg.legacy.options['timerId'+n].toLowerCase(),legacySet:n,members:[],kind:'block'}));
@@ -142,26 +142,31 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
   }
   function conversion(draft,cp) {
     let restored=cp;
+    const nativeTime=cp.civilHighWater ?? cp.time;
     const nativeIds=new Set(draft.rules.map(r=>r.id));
+    const currentNative=new Set(config().rules.map(r=>r.id));
     const ownedClassic=new Set(classicRules(config()).map(r=>r.id));
     // A restored Classic timer has no native rule. Recover its archived data
     // for the compatibility projection, without replacing an extant owner's row.
     for(const rule of [...draft.rules,...classicRules(draft).filter(r=>!ownedClassic.has(r.id) && !nativeIds.has(r.id))]) {
       const old=Object.hasOwn(record.retired,rule.id) && record.retired[rule.id]; if(!old) continue;
-      const aged=ageRetired(old,cp), archived=aged.checkpoint;
+      const native=nativeIds.has(rule.id), current=currentNative.has(rule.id);
+      // A still-active owner already has the current native counters. Only
+      // a change to an allowance can consume its separate Classic archive.
+      if(native && current && (rule.kind!=='budget' || cp.budgets[rule.id] || !old.classicBudget)) continue;
+      const archived=ageRetired(old,cp).checkpoint;
       if(restored===cp) restored=structuredClone(cp);
-      const sampled=aged.classicBudget;
-      // Once running natively, Classic's real period must also respect any
-      // later calendar boundary already reached by the destination ledger.
-      const budget=sampled
-        ? (rule.kind==='budget' && cp.civilHighWater>cp.time?ageClassic(sampled,cp.civilHighWater).budget:sampled.budget)
+      // Age the sampled ledger directly to its destination clock. Aging
+      // first at a corrected wall instant can erase the native period's debit.
+      const budget=old.classicBudget
+        ? ageClassic(old.classicBudget,rule.kind==='budget'?nativeTime:cp.time).budget
         : archived.budgets[rule.id];
-      if(budget) restored.budgets[rule.id]=budget;
-      if(archived.statistics?.[rule.id]) {
+      if(budget && !cp.budgets[rule.id]) restored.budgets[rule.id]=budget;
+      if(!cp.statistics?.[rule.id] && archived.statistics?.[rule.id]) {
         restored.statistics ??= {};
         restored.statistics[rule.id]=archived.statistics[rule.id];
       }
-      for(const [id,s] of Object.entries(archived.sites)) if(nativeIds.has(rule.id) && s.repeats?.[rule.id]) {
+      for(const [id,s] of Object.entries(archived.sites)) if(native && !current && s.repeats?.[rule.id]) {
         restored.sites[id] ??= {repeats:{}}; restored.sites[id].repeats[rule.id]=s.repeats[rule.id];
       }
     }
@@ -179,10 +184,12 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
         }
       }
       if(rule.kind!=='budget' || cp.budgets[rule.id]) continue;
-      const carried=classicCheckpoint(rule,cp);if(!carried) continue;
-      if(!preferClassic(carried,restored.budgets[rule.id],cp.time)) continue;
+      // The live sample uses Classic's actual clock, but comparison with a
+      // native debit only makes sense after both reach the native watermark.
+      const carried=classicCheckpoint(rule,cp,nativeTime);if(!carried) continue;
+      if(!preferClassic(carried,restored.budgets[rule.id],nativeTime)) continue;
       if(restored===cp) restored=structuredClone(cp);
-      restored.budgets[rule.id]=cp.civilHighWater>cp.time?ageClassic(carried,cp.civilHighWater).budget:carried.budget;
+      restored.budgets[rule.id]=carried.budget;
     }
     return convertCheckpoint(restored,draft);
   }
@@ -190,7 +197,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     const classicIds=new Set(classicRules(draft).map(r=>r.id));
     for(const rule of classicRules(config())) {
       const {id}=rule;
-      if(active.has(id) || classicIds.has(id)) continue;
+      if(active.get(id)?.kind==='budget' || classicIds.has(id)) continue;
       const old=Object.hasOwn(record.retired,id)?record.retired[id]:null;
       const source=old?.config.rules[0] ?? rule;
       const stat=classicStatistics(source), carried=classicCheckpoint(source,cp);
@@ -200,7 +207,10 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       // A native repeat and the subsequent Classic allowance share a timer
       // identity but not accounting. Keep both without replacing the archived
       // native rule that makes its repeat counters recoverable.
-      if(carried && preferClassic(carried,archived.classicBudget?.budget ?? archived.checkpoint.budgets[id],cp.time)) archived.classicBudget=carried;
+      if(carried) {
+        const prior=archived.classicBudget && ageClassic(archived.classicBudget,cp.time);
+        if(preferClassic(carried,prior?.budget ?? archived.checkpoint.budgets[id],cp.time)) archived.classicBudget=carried;
+      }
       retired[id]=archived;
     }
   }
@@ -233,17 +243,20 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       await live.transaction(async cp=>{
       const converted=conversion(draft,cp);
       if(converted.notices.length && !allowLossy) fail(converted.notices.join('\n')+' Confirm how existing usage will carry forward before saving.');
-      const retired={...record.retired}, active=new Set(draft.rules.map(r=>r.id));
+      const retired={...record.retired}, active=new Map(draft.rules.map(r=>[r.id,r]));
       sampleLeavingClassic(draft,cp,retired,active);
       for(const r of previous.rules) if(!active.has(r.id)) {
         const sites=Object.fromEntries(Object.entries(cp.sites).filter(([,s])=>s.repeats?.[r.id]).map(([id,s])=>[id,{repeats:{[r.id]:s.repeats[r.id]}}]));
         const stat=cp.statistics?.[r.id];
         if(cp.budgets[r.id] || stat || Object.keys(sites).length) retired[r.id]={
           config:{sites:previous.sites.filter(s=>r.members.includes(s.id)).map(({id,basis})=>({id,basis})),rules:[r]},
-          checkpoint:{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:cp.budgets[r.id]?{[r.id]:cp.budgets[r.id]}:{},statistics:stat?{[r.id]:stat}:{},sites}
+          checkpoint:{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:cp.budgets[r.id]?{[r.id]:cp.budgets[r.id]}:{},statistics:stat?{[r.id]:stat}:{},sites},
+          ...(retired[r.id]?.classicBudget?{classicBudget:retired[r.id].classicBudget}:{})
         };
       }
-      for(const id of active) delete retired[id];
+      // A native non-budget owner consumes its native archive, but cannot
+      // consume a separately sampled Classic allowance.
+      for(const [id,rule] of active) if(rule.kind==='budget' || !retired[id]?.classicBudget) delete retired[id];
       // Recheck saved policy after async reconciliation, never the draft's schedule.
       authorize(actor,authDiff,{protectionRepair});
       const version={revision:base+1,date:new Date(clock()).toISOString(),summary:diff.map(d=>d.text),config:withCurrentAccess(draft)};

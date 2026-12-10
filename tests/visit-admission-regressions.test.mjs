@@ -276,6 +276,44 @@ for (const owed of [false,true]) test(`restarting through about:blank restores o
   assert.equal(p.url(1),article);
 });
 
+test('restoring a new hard gate as an active tab cannot invent a missed navigation delay',async t=>{
+  const {settings,delay}=navigationDelayConfig();
+  const target=settings.sites.find(site=>delay.members.includes(site.id));
+  target.tabScope='active';
+  settings.sites.push(site('hard-only',['navigate.example']));
+  settings.rules.push({...block('hard-only'),allowPassword:false,schedule:until('14:00')});
+  const article='https://navigate.example/';
+  const p=await liveFixture(t,settings,[tab(1,outside),tab(2,article)]);
+  assertGateTarget(p.url(2),article);
+  const gate=p.url(2);
+  p.records.get(1).active=false;
+  await p.restart(settings,tab(2,'about:blank',{active:true}));
+  p.browser.webNavigation.onBeforeNavigate.emit({tabId:2,frameId:0,url:gate});
+  await p.flush();
+  await p.browser.tabs.update(2,{url:gate,status:'loading'});
+  p.browser.webNavigation.onCommitted.emit({tabId:2,frameId:0,url:gate});
+  await p.browser.tabs.update(2,{status:'complete'});
+  await p.flush();
+  assert.equal((await p.gateAction(2,'status')).state,'blocked');
+  await p.step(60);
+  assert.equal(p.url(2),article,'the background gate never represented an owed navigation delay');
+  await p.go(2,outside);await p.flush();
+  await p.go(2,article);await p.flush();
+  assertGateTarget(p.url(2),article);
+  assert.equal((await p.gateAction(2,'status')).waitSeconds,30,'a real navigation as the active tab still owes the delay');
+});
+
+test('an observed nonmatching navigation-only rule records an explicitly empty gate proof',()=>{
+  const {settings,delay}=navigationDelayConfig();
+  const target=settings.sites.find(site=>delay.members.includes(site.id));
+  target.tabScope='active';
+  const article='https://navigate.example/';
+  const engine=createEngine(validateConfig(settings),{start});
+  engine.applyAll([],[{id:2,url:article,navigation:1}]);
+  assert.deepEqual(engine.navigationObligations(2),[]);
+  assert.equal(engine.navigationObligations(3),undefined,'there is no proof for an unobserved tab');
+});
+
 test('restarting a gate that actually represents a navigation-only delay restarts its full countdown',async t=>{
   const {settings}=navigationDelayConfig();
   const article='https://navigate.example/';
@@ -313,6 +351,31 @@ test('broadening a navigation-only rule cannot transfer a delay to a previously 
   assert.equal((await p.gateAction(1,'status')).waitSeconds,60);
 });
 
+for (const edit of ['member','selector']) test(`an owed navigation delay cannot transfer to a different path after changing its ${edit}`,async t=>{
+  const {settings,delay}=navigationDelayConfig();
+  const target=settings.sites.find(site=>delay.members.includes(site.id));
+  target.patterns=['navigate.example/one'];
+  const one='https://navigate.example/one',two='https://navigate.example/two';
+  const p=await liveFixture(t,settings,[tab(1,outside)]);
+  await p.go(1,one);await p.flush();
+  assertGateTarget(p.url(1),one);
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,30);
+  const edited=structuredClone(settings);
+  if (edit==='member') {
+    edited.sites.push(site('next-path',['navigate.example/two']));
+    edited.rules.find(rule=>rule.id===delay.id).members=['next-path'];
+  } else edited.sites.find(site=>site.id===target.id).patterns=['navigate.example/two'];
+  await p.commit(edited);
+  assert.equal(p.url(1),one,'the old target no longer owes a wait');
+  await p.browser.tabs.update(1,{url:two,status:'complete'});
+  p.browser.webNavigation.onHistoryStateUpdated.emit({tabId:1,frameId:0,url:two});
+  await p.flush();
+  assert.equal(p.url(1),two,'history cannot transfer an obligation established for a different selector');
+  await p.go(1,two);await p.flush();
+  assertGateTarget(p.url(1),two);
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,30,'a real commit can establish the edited obligation');
+});
+
 for (const matches of [false,true]) test(`a navigation-only selector may resolve after the commit (${matches?'matching':'nonmatching'} article)`,async t=>{
   const {settings,delay}=navigationDelayConfig();
   const target=settings.sites.find(site=>delay.members.includes(site.id));
@@ -339,6 +402,68 @@ for (const matches of [false,true]) test(`a navigation-only selector may resolve
     await p.step(30);
   }
   assert.equal(p.url(1),article);
+});
+
+for (const [name,metadata,ignoreHash,fragment,firstPath,wait] of [
+  ['keyword',{keywords:['matchphrase'],keywordScope:'text'},true,'#section','article',true],
+  ['referrer',{patterns:['never.example'],referrers:['source.example'],referrerMode:'block'},true,'#section','article',true],
+  ['significant fragment',{keywords:['matchphrase'],keywordScope:'text'},false,'#section','article',false],
+  ['hashbang',{keywords:['matchphrase'],keywordScope:'text'},true,'#!section','article',false],
+  ['history-only candidate',{keywords:['matchphrase'],keywordScope:'text'},true,'#section','public',false],
+]) test(`navigation-only metadata proof is tied to the commit's effective target (${name})`,async t=>{
+  const {settings,delay}=navigationDelayConfig();
+  const target=settings.sites.find(site=>delay.members.includes(site.id));
+  Object.assign(target,{patterns:['navigate.example/article'],ignoreHash,...metadata});
+  const article=`https://navigate.example/${firstPath}`;
+  const changed='https://navigate.example/article'+fragment;
+  const p=await liveFixture(t,settings,[tab(1,outside)],api=>{
+    const send=api.browser.tabs.sendMessage;
+    api.browser.tabs.sendMessage=async(id,message)=>{
+      if (message.type!=='website-page-info') return send(id,message);
+      const raw=api.records.get(id);
+      if (raw.status==='complete') return {url:raw.url,documentId:raw.url===outside?'outside':'article',
+        title:'Article',text:'matchphrase',referrer:raw.url===outside?'':'https://source.example/'};
+    };
+  });
+  p.browser.webNavigation.onBeforeNavigate.emit({tabId:1,frameId:0,url:article});
+  await p.browser.tabs.update(1,{url:article,status:'loading'});
+  p.browser.webNavigation.onCommitted.emit({tabId:1,frameId:0,url:article});
+  await p.flush();
+  assert.equal(p.url(1),article);
+  await p.browser.tabs.update(1,{url:changed,status:'loading'});
+  p.browser.webNavigation[firstPath==='article'?'onReferenceFragmentUpdated':'onHistoryStateUpdated'].emit({tabId:1,frameId:0,url:changed});
+  await p.flush();
+  assert.equal(p.url(1),changed,'metadata is still unresolved');
+  await p.browser.tabs.update(1,{status:'complete'});
+  await p.flush();
+  if (wait) {
+    assertGateTarget(p.url(1),changed);
+    assert.equal((await p.gateAction(1,'status')).waitSeconds,30);
+    await p.step(30);
+  }
+  assert.equal(p.url(1),changed);
+});
+
+for (const changedFragment of [false,true]) test(`a shared navigation obligation retains exactly the confirmed members after ${changedFragment?'an ignored fragment':'unchanged navigation'}`,()=>{
+  const {settings,delay}=navigationDelayConfig();
+  const target=settings.sites.find(site=>delay.members.includes(site.id));
+  Object.assign(target,{keywords:['matchphrase'],keywordScope:'text',ignoreHash:true});
+  const sensitive={...target,id:'sensitive',name:'Sensitive',ignoreHash:false};
+  settings.sites.push(sensitive);
+  delay.members.push(sensitive.id);
+  let engine=createEngine(validateConfig(settings),{start});
+  const article='https://navigate.example/',changed=article+(changedFragment?'#section':'');
+  const candidates=delay.members;
+  engine.applyAll([],[{id:1,url:article,navigation:1,pendingSites:candidates}]);
+  engine.applyAll([],[{id:1,url:changed,navigation:1,pendingSites:candidates}]);
+  engine.applyAll(candidates.map(site=>({type:'open',site,tab:1,url:changed,text:'matchphrase',focused:true})),
+    [{id:1,url:changed,navigation:1}]);
+  assert.equal(engine.snapshot()[target.id].state,'waiting');
+  const edited=structuredClone(settings);
+  edited.rules.find(rule=>rule.id===delay.id).members=[sensitive.id];
+  engine=engine.reconfigure(validateConfig(edited));
+  assert.equal(engine.snapshot()[sensitive.id].state,changedFragment?'allowed':'waiting',
+    changedFragment?'the sensitive member never established its own obligation':'the remaining member independently established an obligation');
 });
 
 test('an unrelated save preserves a deferred Start until a loading article resolves',async t=>{

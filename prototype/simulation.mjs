@@ -290,6 +290,12 @@ const sameFields = (old, next, fields) => JSON.stringify(fields.map(key => old[k
 const sameSelector = (old, next) => sameFields(old, next, ['patterns','exceptions','regexBlock','regexAllow','legacyMatch','legacyAllowLBWebsite','matchSubdomains','ignoreHash',
   'keywords','keywordMode','keywordScope','referrers','referrerMode','remoteURL','remoteSnapshotURL','remotePatterns','remoteExceptions','remoteKeywords','remoteReferrers',
   'privacy','tabScope']);
+// Classic's ignoreHash excludes ordinary fragments, but hashbang routes
+// remain part of the effective target.
+const navigationTargetFor = (site, url) => {
+  const hash = url?.indexOf('#') ?? -1;
+  return site.legacyMatch && site.ignoreHash && hash >= 0 && url[hash+1] !== '!' ? url.slice(0,hash) : url;
+};
 const samePasswordPolicy = (old, next) => old?.allowPassword === true && next.allowPassword === true &&
   sameFields(old, next, ['kind','enabled','allowOverride','basis','combine','amount','method','period','offset','rollover','legacyPeriod','earn','away','awayBasis','grants','compiledSchedule']);
 
@@ -545,21 +551,23 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
   if (legacyRules.length && liveLegacyVisits) {
     const unchanged = new Set(legacyRules.filter(rule => sameEntry(liveRules.find(old => old.id === rule.id), rule)).map(rule => rule.id));
     // A new countdown policy need not preserve the remaining time, but an
-    // outstanding navigation-only obligation survives while its rule is active.
-    const activeNavigation = new Set(legacyRules.filter(rule => !rule.legacyActiveBlock && rule.enabled &&
-      scheduleAt(rule.countSchedule, now, clock)).map(rule => rule.id));
+    // outstanding navigation-only obligation survives while its rule is active
+    // and at least one of its original matching selectors still applies.
+    const activeNavigation = new Map(legacyRules.filter(rule => !rule.legacyActiveBlock && rule.enabled &&
+      scheduleAt(rule.countSchedule, now, clock)).map(rule => [rule.id,rule]));
+    const retainObligations = (obligations, done) => new Map([...obligations].flatMap(([ruleId,members]) => {
+      const rule = activeNavigation.get(ruleId);
+      if (!rule || done.has(ruleId)) return [];
+      const retained = members.filter(id => rule.members.includes(id) && sites.has(id) &&
+        sameSelector(liveSites.get(id),sites.get(id)));
+      return retained.length ? [[ruleId,retained]] : [];
+    }));
     for (const [id, visit] of liveLegacyVisits) legacyVisits.set(id, {
       host: visit.host, navigation: visit.navigation, observedAddress: visit.observedAddress,
       done: new Set([...visit.done].filter(id => unchanged.has(id))),
-      navigationRules: new Set([...visit.navigationRules].filter(id => activeNavigation.has(id) && !visit.done.has(id))),
+      navigationRules: retainObligations(visit.navigationRules,visit.done),
       navigationTarget: visit.navigationTarget,
-      navigationCandidates: new Map([...visit.navigationCandidates].flatMap(([ruleId, members]) => {
-        if (!activeNavigation.has(ruleId) || visit.done.has(ruleId)) return [];
-        const rule = legacyRules.find(rule => rule.id === ruleId);
-        const pending = members.filter(id => rule.members.includes(id) && sites.has(id) &&
-          sameSelector(liveSites.get(id), sites.get(id)));
-        return pending.length ? [[ruleId,pending]] : [];
-      })),
+      navigationCandidates: retainObligations(visit.navigationCandidates,visit.done),
     });
   }
   // Classic Statistics tracks lifetime use independently of the allowance
@@ -881,7 +889,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     if (!legacyRules.length) return;
     const opener = legacyVisits.get(openerTabId);
     legacyVisits.set(tabId, {host:opener?.host ?? '',done:new Set(opener?.done),navigation:0,
-      navigationRules:new Set(),navigationCandidates:new Map(),observedAddress:false});
+      navigationRules:new Map(),navigationCandidates:new Map(),observedAddress:false});
   }
 
   function observeVisit(id, url, {navigation, navigate=false, gated=false, navigationObligations, matchingSites, pendingSites=[]} = {}) {
@@ -896,7 +904,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     const host = exempt ? prior?.host ?? '' : legacyEntryHost(url);
     let visit = prior;
     if (!visit || host !== visit.host) {
-      visit = {host,done:new Set(),navigation:prior?.navigation ?? 0,navigationRules:new Set(),
+      visit = {host,done:new Set(),navigation:prior?.navigation ?? 0,navigationRules:new Map(),
         navigationCandidates:new Map(),observedAddress:prior?.observedAddress ?? false};
       legacyVisits.set(id,visit);
     }
@@ -921,36 +929,37 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
         if (!navigated && Array.isArray(navigationObligations) &&
             !navigationObligations.some(entry => Array.isArray(entry) && entry[0] === rule.id &&
               (entry[1] === null || Number.isFinite(entry[1]) && entry[1] > wallTime(clock, now)))) continue;
-        if (rule.members.some(id => matchingSites.includes(id))) visit.navigationRules.add(rule.id);
-        else {
-          const candidates = rule.members.filter(id => pendingSites.includes(id));
-          if (candidates.length) visit.navigationCandidates.set(rule.id,candidates);
-        }
+        // Remember which websites actually established this obligation. A
+        // later edit cannot move the evidence to a differently targeted site.
+        const confirmed = rule.members.filter(id => matchingSites.includes(id));
+        if (confirmed.length) visit.navigationRules.set(rule.id,confirmed);
+        const candidates = rule.members.filter(id => pendingSites.includes(id));
+        if (candidates.length) visit.navigationCandidates.set(rule.id,candidates);
       }
-    } else if (url !== visit.navigationTarget) visit.navigationCandidates.clear();
-    else for (const [ruleId, members] of visit.navigationCandidates) {
+    } else for (const [ruleId, members] of visit.navigationCandidates) {
       // Keyword/referrer data may settle after the commit. Only selectors
-      // that were still unresolved on that navigation can arm a wait later.
-      if (members.some(id => matchingSites.includes(id))) visit.navigationRules.add(ruleId);
-      else {
-        const pending = members.filter(id => pendingSites.includes(id));
-        if (pending.length) {
-          visit.navigationCandidates.set(ruleId,pending);
-          continue;
-        }
+      // that were outstanding then, on a still-equivalent target, can arm
+      // a wait later. History alone cannot establish a new candidate.
+      const pending = [], confirmed = visit.navigationRules.get(ruleId) ?? [];
+      for (const id of members) {
+        const site = sites.get(id);
+        if (navigationTargetFor(site,url) !== navigationTargetFor(site,visit.navigationTarget)) continue;
+        if (matchingSites.includes(id)) confirmed.push(id);
+        else if (pendingSites.includes(id)) pending.push(id);
       }
-      visit.navigationCandidates.delete(ruleId);
+      if (confirmed.length) visit.navigationRules.set(ruleId,confirmed);
+      if (pending.length) visit.navigationCandidates.set(ruleId,pending);
+      else visit.navigationCandidates.delete(ruleId);
     }
   }
 
   function navigationObligations(tabId) {
     const visit = legacyVisits.get(tabId);
     if (!visit) return undefined;
-    let owed;
+    const owed = [];
     for (const rule of legacyRules) {
       if (rule.legacyActiveBlock || !rule.enabled ||
           !rule.members.some(id => sites.get(id)?.tabs.get(tabId)?.matched)) continue;
-      owed ??= [];
       if (!rule.active || !visit.navigationRules.has(rule.id) || visit.done.has(rule.id)) continue;
       owed.push([rule.id,wallTime(clock,nextScheduleAt(rule.countSchedule,now,clock))]);
     }

@@ -124,7 +124,7 @@ async function setup(t,config,api,{start=now(),cutoff=48*60*minute,checkpoint,mo
   t.after(async()=>{await live.stop(); assert.deepEqual(errors,[]);});
   await live.configure(config,{checkpoint});
   await live.start();
-  return {live,saved,async step(seconds){clock+=seconds*1000; await live.flush();},async flush(){await live.flush();},clock:()=>clock};
+  return {live,saved,advance(seconds){clock+=seconds*1000;},async step(seconds){clock+=seconds*1000; await live.flush();},async flush(){await live.flush();},clock:()=>clock};
 }
 const balances = live => live.snapshot().youtube.budgets.map(b=>b.balance);
 
@@ -233,6 +233,40 @@ test('focus-required waits cancel on window blur but not switching between match
   assert.equal(api.tabsById.get(1).url,yt);
   assert.equal(api.tabsById.get(2).url,other);
   assert.deepEqual(balances(live),[40,180]);
+});
+
+test('queued tab activations debit only the intervals when a matching tab had focus',async t=>{
+  const config=fixture();
+  config.sites[0].basis='focused';
+  config.rules=[{...config.rules.find(rule=>rule.id==='yt-short'),amount:2,period:2}];
+  const api=browserFixture([tab(1,yt),tab(2,'https://outside.invalid/')]);
+  const {live,step,advance}=await setup(t,config,api);
+  await step(10);
+  api.activate(2);
+  advance(30);
+  api.activate(1);
+  await step(20);
+  assert.deepEqual(balances(live),[1.5]);
+});
+
+test('queued tab activations reset a focus-required wait even if focus has already returned',async t=>{
+  const config=fixture();
+  config.rules=[{...config.rules.find(rule=>rule.kind==='entry'),requireFocus:true,autoStart:false,autoContinue:false}];
+  const api=browserFixture([tab(1,yt),tab(2,'https://outside.invalid/')]);
+  const {step,advance,flush}=await setup(t,config,api);
+  await api.gateAction(1,'start');
+  await step(20);
+  assert.equal((await api.gateAction(1,'status')).waitSeconds,40);
+  api.activate(2);
+  advance(10);
+  api.activate(1);
+  await flush();
+  const reset=await api.gateAction(1,'status');
+  assert.equal(reset.state,'click');
+  assert.equal(reset.waitSeconds,60);
+  await api.gateAction(1,'start');
+  await step(60);
+  assert.equal((await api.gateAction(1,'status')).state,'continue');
 });
 
 test('audible and navigation observations charge only the preceding interval; sleep never charges phantom playback',async t=>{
@@ -512,6 +546,7 @@ for (const invalid of [null,'gate fingerprint','selector key','restored destinat
   const values=api.sessionValues.get(1);
   const old=structuredClone(values.get(gateSessionKey));
   old.matches=old.matches.filter(entry=>entry[2]===true).map(entry=>entry.slice(0,2));
+  delete old.navigationObligations;
   assert.equal(old.matches.length,1);
   if (invalid==='gate fingerprint') old.gateKey='a different gate';
   if (invalid==='selector key') old.matches[0][1]='a different selector';
@@ -921,6 +956,19 @@ for (const status of ['loading','complete']) for (const matches of [true,false])
   else assert.equal(api.tabsById.get(1).url,reader);
 });
 
+test('a cold blank tab retaining an unrelated document label cannot suppress a Reader title match',async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{keywords:['report'],keywordScope:'title'});
+  config.rules=[{id:'report-block',kind:'block',name:'Reports',enabled:true,members:['youtube'],schedule:config.rules[0].schedule}];
+  const reader='about:reader?url='+encodeURIComponent(yt);
+  const api=browserFixture([tab(1,'about:blank',{status:'complete',title:'Report'}),tab(2,reader,{status:'complete',title:'Report'})]);
+  const {live}=await setup(t,config,api);
+  assert.equal(api.tabsById.get(1).url,'about:blank');
+  assert.equal(live.snapshot().youtube.matchedTabCount,1);
+  assert.equal(gate(api.tabsById.get(2).url).url,reader);
+  assert.equal((await api.gateAction(2,'status')).state,'blocked');
+});
+
 for (const matches of [true,false]) test(`activating a discarded candidate rejoins the countdown until its ${matches?'match is gated':'non-match is confirmed'}`,async t=>{
   const config=fixture();
   Object.assign(config.sites[0],{keywords:['article'],keywordScope:'text',basis:'open'});
@@ -1143,6 +1191,38 @@ for (const ordering of ['history event only','tabs URL only','tabs URL then hist
   await flush();
   assert.equal(gate(api.tabsById.get(1).url).url,route);
   assert.equal((await api.gateAction(1,'status')).state,'click');
+});
+
+test('a late article commit adds a navigation delay to an existing filter fallback gate across restart',async t=>{
+  const config=fixture();
+  config.legacy={options:{activeBlock1:false}};
+  const [site]=config.sites;
+  config.sites.push({...site,id:'cosmetic',name:'Unavailable filter',blockAction:'filter',filter:'blur'});
+  config.rules=[{...config.rules.find(rule=>rule.kind==='entry'),legacySet:1,legacyEntry:true,requireFocus:false,autoStart:false},
+    {id:'filter-block',kind:'block',name:'Filter',enabled:true,members:['cosmetic'],schedule:[{days:[0,1,2,3,4,5,6],start:'14:00',end:'14:11'}]}];
+  const api=browserFixture([tab(1,'about:blank',{status:'complete'})]);
+  const send=api.tabs.sendMessage;
+  api.tabs.sendMessage=(id,message)=>message.type==='website-filter' && message.filter ? undefined : send(id,message);
+  const first=await setup(t,config,api);
+  const commit={tabId:1,frameId:0,url:yt};
+  api.webNavigation.onBeforeNavigate.emit(commit);
+  api.change(1,{url:yt,status:'complete'});
+  await first.flush();
+  const gateURL=api.tabsById.get(1).url;
+  assert.equal(gate(gateURL).filterFallback,true);
+  assert.equal((await api.gateAction(1,'status')).state,'blocked');
+  // The article committed after the filter fallback was already installed.
+  api.webNavigation.onCommitted.emit(commit);
+  await first.flush();
+  await first.live.stop();
+  const second=await setup(t,config,api,{start:first.clock(),checkpoint:first.live.checkpoint()});
+  assert.equal(api.tabsById.get(1).url,gateURL);
+  await second.step(60);
+  assert.equal(api.tabsById.get(1).url,gateURL);
+  assert.equal((await api.gateAction(1,'status')).state,'click');
+  await api.gateAction(1,'start');
+  await second.step(60);
+  assert.equal(api.tabsById.get(1).url,yt);
 });
 
 for (const admission of ['entry','password']) test(`${admission} admission survives unresolved metadata only until a confirmed exit`,async t=>{

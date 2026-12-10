@@ -78,7 +78,10 @@ function render(info) {
       text('reason',info.waitReady ? info.gateNames.join(' + ') || 'Access will be checked when the wait finishes.' : 'Countdown paused until all matching tabs have been gated.');
       $('clock').hidden = false;
       text('clock',time(info.waitSeconds));
-      text('hint',`${info.requireFocus ? 'Keep a matching gate tab focused; switching away cancels this wait.' : 'The timer continues even when you switch away.'} ${info.autoContinue ? 'Your page returns automatically when the wait finishes.' : 'You will be asked to Continue after the wait.'} Your usage allowances are unchanged.`);
+      const afterWait = !info.autoContinue ? 'You will be asked to Continue after the wait.'
+        : /^file:/i.test(info.target) ? 'When the wait finishes, reopen the file yourself using Back or the address bar.'
+        : 'Your page returns automatically when the wait finishes.';
+      text('hint',`${info.requireFocus ? 'Keep a matching gate tab focused; switching away cancels this wait.' : 'The timer continues even when you switch away.'} ${afterWait} Your usage allowances are unchanged.`);
       break;
     case 'continue':
       text('title','Wait complete');
