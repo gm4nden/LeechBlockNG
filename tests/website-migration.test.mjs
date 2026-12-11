@@ -4,6 +4,7 @@ import {migrateLegacy, parseImport, exportSettings, validateConfig} from '../web
 import {classicDraft} from '../website/service.mjs';
 import {createSyncTransfer} from '../website/sync.mjs';
 import {createEngine} from '../prototype/simulation.mjs';
+import {compileInstalledRules} from '../prototype/installed-rules.mjs';
 import {matchesPage} from '../prototype/matching.mjs';
 import {sampleConfig} from '../prototype/sample.mjs';
 import {NOW, timerId, legacyFixture, profileFixture, asLegacyExport, asLegacyText} from './fixtures/website-legacy.mjs';
@@ -42,6 +43,28 @@ test('fresh install is empty and unlocked, even when classic defaults have been 
   assert.deepEqual(classicDefaults.legacySets,[]);
   assert.equal(classicDefaults.config.protection.enabled,false);
   assert.deepEqual(parseImport(exportSettings(first.config),{now:NOW}).config,first.config);
+});
+
+test('whitespace-only Classic names use numbered labels without changing the saved values or timer IDs', () => {
+  const blank = ' \t ';
+  const {config,notices} = migration(optionsFor(3,[
+    {setName:blank,timerId:timerId(1),sites:'example.com',times:'0900-1700'},
+    {setName:blank,timerId:timerId(2),sites:'advanced.example',times:'0900-1700',closeTab:true},
+    {setName:blank}
+  ]));
+  const restored = parseImport(exportSettings(config),{now:NOW}).config;
+  for (const cfg of [config,restored]) {
+    validateConfig(cfg);
+    for (const set of [1,2,3]) assert.equal(cfg.legacy.options[`setName${set}`],blank);
+    const effective = compileInstalledRules(cfg);
+    assert.deepEqual(effective.rules.map(({id,name})=>[id,name]),[
+      [ruleId(1),'Block Set 1'],[ruleId(2),'Block Set 2']
+    ]);
+    const site = bySet(cfg,1).members[0], engine = createEngine(effective,{start:NOW});
+    engine.apply({type:'open',site,url:'https://example.com/',focused:true});
+    assert.equal(engine.snapshot()[site].state,'blocked');
+  }
+  assert.ok(notices.some(notice=>notice.startsWith('Block set 2 (Block Set 2):')));
 });
 
 test('12 sets become four websites plus individually preserved restrictions and an incomplete Options set', () => {

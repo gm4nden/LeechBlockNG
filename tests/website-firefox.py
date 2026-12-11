@@ -82,7 +82,17 @@ def player_page():
 class Media(BaseHTTPRequestHandler):
     page=player_page()
     reader_delays={}
+    navigation_requests=[]
     def do_GET(self):
+        if self.path.startswith('/navigation/'):
+            self.navigation_requests.append(self.path)
+            if self.path=='/navigation/redirect':
+                self.send_response(302);self.send_header('Location','/navigation/landing');self.end_headers();return
+            if self.path=='/navigation/empty':
+                self.send_response(204);self.end_headers();return
+            if delay:=self.reader_delays.get(self.path):
+                requested,release=delay
+                requested.set();release.wait(30)
         if self.path=='/review-reader':
             data=b'<!doctype html><title>Local article</title><article><h1>Local article</h1>'+b'<p>A local article for the Firefox reading view. Each paragraph has enough text to be read in the simplified view.</p>'*12+b'</article>'
         elif self.path.startswith('/review-wait/'):
@@ -154,6 +164,65 @@ class Walk:
             t=next((t for t in self.physical() if t['id']==id),None)
             return (not t or t['url'].startswith(self.root+'website/gate.html#')) if expected else t and t['url'].startswith('about:')
         until(checked,f'tab {id}: expected protected={expected}')
+
+
+def navigation(w,port):
+    w.settings()
+    prefix=w.root+'website/gate.html#'
+    base=f'http://127.0.0.1:{port}/navigation/'
+    def site(path,**options):
+        return dict(id=path,name=path,patterns=['127.0.0.1/navigation/'+path],exceptions=[],basis='open',**options)
+    def rule(path,kind,**options):
+        return dict(id='rule-'+path,name=path,kind=kind,enabled=True,members=[path],schedule=ALL,**options)
+    def background(c):
+        audio=site('player',tabScope='background')
+        audio['basis']='audio'
+        c['sites']=[audio]
+        c['rules']=[rule('player','repeat',interval=1,waitSeconds=2,autoStart=False,requireFocus=True,autoContinue=True)]
+    w.commit(background)
+    player=w.tab(base+'player')
+    w.click('#play');w.edit()
+    until(lambda:any(t['url']==base+'player' and t['audible'] and not t['active'] for t in w.physical()),
+          'background audio never started')
+    for seconds in range(4,61,4): w.reach(CLOCK+timedelta(seconds=seconds))
+    until(lambda:any(t['url'].startswith(prefix) for t in w.physical()),'background repeat never interrupted')
+    w.b.switch_to_window(player)
+    until(lambda:'Start' in w.text('#primary'),'selecting the tab lost its background wait')
+    w.click('#primary')
+    until(lambda:w.css('#clock').is_displayed(),'focus-required background wait did not start')
+    w.shot('background-focused-wait')
+    requested,release=Event(),Event()
+    Media.navigation_requests.clear()
+    Media.reader_delays['/navigation/player']=(requested,release)
+    try:
+        w.clock(CLOCK+timedelta(seconds=62))
+        assert requested.wait(8),'the focused wait did not release the tab'
+        w.edit()
+        for seconds in (64,66,68): w.reach(CLOCK+timedelta(seconds=seconds))
+        assert Media.navigation_requests==['/navigation/player'],Media.navigation_requests
+    finally:
+        release.set()
+        Media.reader_delays.pop('/navigation/player')
+    until(lambda:any(t['url']==base+'player' for t in w.physical()),'slow return never committed')
+    print('PASS selecting and completing a background-only audio interruption; one return request over six seconds of scans.',flush=True)
+
+    def redirects(c):
+        routes=[('source','redirect'),('landing','source'),('refused','empty')]
+        c['sites']=[site(path,blockAction='redirect',redirectUrl=base+dest) for path,dest in routes]
+        c['rules']=[rule(path,'block') for path,_ in routes]
+    w.commit(redirects)
+    for path,expected,route in [('source','landing','redirect'),('refused','refused','empty')]:
+        Media.navigation_requests.clear()
+        tab=w.api('return (await api.tabs.create({url:args[0],active:false})).id;',base+path)
+        def gated():
+            url=next((t['url'] for t in w.physical() if t['id']==tab),'')
+            return url.startswith(prefix) and json.loads(unquote(urlsplit(url).fragment))['url']==base+expected
+        try: until(gated,'missing fallback gate for '+path)
+        except AssertionError as error:
+            raise AssertionError((Media.navigation_requests[:10],w.physical())) from error
+        w.reach(CLOCK+timedelta(seconds=72 if path=='source' else 76))
+        assert gated() and Media.navigation_requests.count('/navigation/'+route)==1,Media.navigation_requests
+    print('PASS a server-side redirect cycle and a 204 destination each stop at a single Firefox gate.',flush=True)
 
 
 def fresh(w,port):
@@ -572,7 +641,7 @@ def upgrade(w,old,new,unmanaged,port,managed):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','gates','shared-wait','both','all'],default='all');args=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','gates','shared-wait','navigation','both','all'],default='all');args=p.parse_args()
     with tempfile.TemporaryDirectory() as temp,ThreadingHTTPServer(('127.0.0.1',0),Media) as server,ExitStack() as cleanup:
         Thread(target=server.serve_forever,daemon=True).start();cleanup.callback(server.shutdown);new=Path(temp)/'website.xpi';old=Path(temp)/'classic.xpi';package(new)
         if args.case in ('all','both','upgrade'):
@@ -580,7 +649,7 @@ def main():
             managed={'setName4':'Administrator managed schedule','sites4':f'127.0.0.1:{port}/administrator','blockRE4':rf'^http://127\.0\.0\.1:{port}/administrator(?:[/?#]|$)','times4':'0000-2400','days4':[True]*7,'activeBlock4':True,'timerId4':'44444444-4444-4444-8444-444444444444'}
             upgrade_build=Path(temp)/'website-upgrade.xpi'
             package(old,args.baseline,managed=managed);package(upgrade_build,managed=managed)
-        for case in {'both':['fresh','upgrade'],'all':['fresh','upgrade','gates','shared-wait']}.get(args.case,[args.case]):
+        for case in {'both':['fresh','upgrade'],'all':['fresh','upgrade','gates','shared-wait','navigation']}.get(args.case,[args.case]):
             prefs={'media.autoplay.default':5,'media.autoplay.blocking_policy':1} if case=='fresh' else {}
             browser=Marionette(bin=args.firefox,port=0,headless=True,app_args=['--remote-allow-system-access'],prefs=prefs,gecko_log='-')
             try:
@@ -588,6 +657,7 @@ def main():
                 if case=='fresh':w.install(new);fresh(w,server.server_port)
                 elif case=='gates':w.install(new);w.settings();gates(w,server.server_port)
                 elif case=='shared-wait':shared_wait(w,server.server_port,new)
+                elif case=='navigation':w.install(new);navigation(w,server.server_port)
                 else:upgrade(w,old,upgrade_build,new,server.server_port,managed)
             finally:
                 browser.cleanup()

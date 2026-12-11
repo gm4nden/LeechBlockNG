@@ -313,7 +313,8 @@ function projection(options, set, timedata, now, previousDelays = false) {
   const exceptions = [...new Set(tokens.filter(token => token.startsWith('+')).map(token => token.slice(1)))];
   const days = daySelection(get('days'));
   const times = cleanTimePeriods(get('times'));
-  const name = get('setName') || `Block Set ${set}`;
+  const setName = get('setName'), named = setName.trim() !== '';
+  const name = named ? setName : `Block Set ${set}`;
   const reason = text => ({name,reason:text});
   const hasLimit = !!(get('limitMins') && get('limitPeriod'));
   const delay = /^(?:\w+\/)?delayed\.html\?\$S&\$U$/.test(get('blockURL'));
@@ -322,7 +323,7 @@ function projection(options, set, timedata, now, previousDelays = false) {
   if (timedata?.[2] < 0) return reason('The usage counter is explicitly suspended; edit it through advanced options.');
   if (timedata?.[4] > now / 1000 + Number(options.clockOffset) * 60 || timedata?.[8] > now / 1000 + Number(options.clockOffset) * 60) return reason('An active lockdown or minimum block is preserved with its original counter.');
   if (!tokens.length && !get('regexpBlock') && !get('sitesURL') && !get('blockRE') && !get('referRE')) {
-    if (get('setName') || times || hasLimit) return reason('No website targets: retained as an incomplete legacy set; its name or schedule does not enable protection.');
+    if (named || times || hasLimit) return reason('No website targets: retained as an incomplete legacy set; its name or schedule does not enable protection.');
     return {name,empty:true};
   }
   if (Number(options.clockOffset) || options.allFocused || !options.useDocFocus || options.processActiveTabs || options.ignoreJumpSecs) return reason('Custom clock, focus or tab processing is configured in advanced options.');
@@ -788,7 +789,10 @@ function projectLegacy(input, {source,now,previous,restored}, savedNativeSets, p
   const members = associateLegacySets(options,config,legacySets,{create:true,identifySite});
   claimFallbackSites(config,previous,members);
   config.legacy = {options,sets:legacySets,converted,order: config.rules.map(rule => rule.id),reasons,members,partition:partitionSnapshot(config.sites)};
-  for (const set of legacySets) notices.push(`Block set ${set} (${options[`setName${set}`] || `Block Set ${set}`}): ${reasons[set]}`);
+  for (const set of legacySets) {
+    const name = options[`setName${set}`];
+    notices.push(`Block set ${set} (${name.trim() ? name : `Block Set ${set}`}): ${reasons[set]}`);
+  }
   if (options.apt) notices.push('Explicit legacy options access hours are retained; edit them through the original advanced settings.');
   if (options.oa && options.oa !== '0') notices.push('The configured legacy options access challenge is retained. It never bypasses a saved editing lock.');
   let seeds={};

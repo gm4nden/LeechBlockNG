@@ -1,5 +1,5 @@
 """Isolated GM4-57 prototype walkthrough. Requires Firefox and marionette_driver.
-Usage: python tests/prototype-firefox.py --firefox <binary> [--screenshots <dir>] [--preview-parity]
+Usage: python tests/prototype-firefox.py --firefox <binary> [--screenshots <dir>] [--preview-parity | --preview-presentation]
 The driver creates a disposable profile; the server serves only the prototype.
 """
 import argparse
@@ -646,8 +646,7 @@ def upgraded_history(browser, url):
     print('PASS existing history upgraded in place: restored allowance, current passwords retained, retired password rejected after reload.')
 
 
-def preview_parity(browser, url, screenshots):
-    shot=screenshotter(browser,screenshots)
+def mount_previews(browser, url, fixtures):
     browser.navigate(url+'test-blocklist.txt')
     rendered=browser.execute_async_script("""
       const done=arguments[0], module=file=>import(new URL(file,document.baseURI).href);
@@ -656,20 +655,29 @@ def preview_parity(browser, url, screenshots):
         link.rel='stylesheet'; link.href='preview.css'; link.onload=resolve; link.onerror=()=>reject(Error('Preview stylesheet failed to load'));
         document.head.append(link);
       });
-      Promise.all([module('preview.mjs'),module('installed-rules.mjs'),styles])
-        .then(([{renderPreview},{compileInstalledRules}])=>{
+      Promise.all([module('preview.mjs'),module('installed-rules.mjs'),module('simulation.mjs'),styles])
+        .then(([{renderPreview},{compileInstalledRules},{createEngine,convertCheckpoint}])=>{
           const days=[0,1,2,3,4,5,6], always=[{days,start:'00:00',end:'24:00'}];
           const until=end=>[{days:[1],start:'14:00',end}];
           const site=(id,blockAction)=>({id,name:id,basis:'open',patterns:['example.test'],blockAction});
           const rule=(id,schedule,fields)=>({id:id+'-rule',name:id,kind:'block',enabled:true,members:[id],schedule,...fields});
-          const mount=(id,siteId,draft,saved=draft,capturedAt=new Date(2026,11,7,14,20).getTime())=>{
+          const mount=(id,siteId,draft,saved=draft,capturedAt=new Date(2026,11,7,14,20).getTime(),usage={})=>{
             const root=document.createElement('main');
             root.id=id;
             document.body.append(root);
             const peers=config=>config.sites.filter(site=>site.id!==siteId).map(site=>site.id);
-            renderPreview(root,{draft,saved,siteId,live:true,snapshot:{capturedAt,seeds:{}},
+            renderPreview(root,{draft,saved,siteId,live:true,snapshot:{capturedAt,seeds:{},...usage},
               draftSyntheticSites:peers(draft),savedSyntheticSites:peers(saved)});
           };
+    """ + fixtures + """
+        }).then(()=>done(true),error=>done(error.stack));
+    """)
+    assert rendered is True, rendered
+
+
+def preview_parity(browser, url, screenshots, *, presentation=False):
+    shot=screenshotter(browser,screenshots)
+    fixtures = """
           const sites=[site('hard','block'),site('filter','filter')], hard=rule('hard',until('14:30'));
           mount('predictions','hard',{sites,rules:[hard,rule('filter',always)]},
             {sites,rules:[hard,rule('filter',until('14:50'))]});
@@ -708,9 +716,47 @@ def preview_parity(browser, url, screenshots):
           const shared=rule('shared',until('14:50'),{name:'Reading limit',members:roles.map(s=>s.id)});
           mount('shared-roles','role-hard',{sites:roles,rules:[shared]},{sites:[...roles].reverse(),rules:[shared]});
           mount('excluded-filter','only-filter',{sites:[site('only-filter','filter')],rules:[rule('only-filter',always)]});
-        }).then(()=>done(true),error=>done(error.stack));
-    """)
-    assert rendered is True, rendered
+    """ if not presentation else """
+          const capturedAt=new Date(2026,11,7,14,55).getTime();
+          const base=rule('converted',always,{kind:'budget',method:'rolling',amount:10,period:60});
+          const saved={sites:[site('converted','block')],rules:[base]};
+          const draft={...saved,rules:[{...base,method:'fixed',offset:0}]};
+          const engine=createEngine(saved,{start:capturedAt-600000});
+          engine.apply({type:'open',site:'converted',url:'https://example.test/article'});
+          engine.advanceTo(capturedAt);
+          const checkpoint=engine.checkpoint();
+          mount('converted','converted',draft,saved,capturedAt,{checkpoint,projection:convertCheckpoint(checkpoint,draft)});
+
+          const exempt={...site('excepted','block'),exceptions:['example.test/free/*']};
+          const block=rule('excepted',always);
+          const allowance={...rule('excepted',always,{kind:'budget',method:'fixed',amount:10,period:60}),
+            id:'draft-allowance',name:'Draft allowance'};
+          mount('excepted','excepted',{sites:[exempt],rules:[block,allowance]},{sites:[exempt],rules:[block]});
+
+          for (const [id,blockAction,autoStart] of [['auto-return','blank',true],['manual-return','redirect',false]]) {
+            const entry=id+'-entry';
+            mount(id,id,{
+              sites:[{...site(id,blockAction),redirectUrl:'https://break.test/'},site(entry,'block')],
+              rules:[rule(id,until('14:21')),
+                rule(entry,always,{kind:'entry',seconds:10,autoStart,autoContinue:autoStart})],
+            });
+          }
+          mount('selected-lock','selected-lock',{
+            sites:[{...site('selected-lock','redirect'),name:'Selected website',redirectUrl:'https://break.test/'},
+              {...site('break','block'),patterns:['break.test']}],
+            rules:[rule('selected-lock',until('14:10'))],
+          });
+          const file=compileInstalledRules({sites:[],rules:[],legacy:{sets:[1],options:{
+            numSets:'1',timerId1:'88888888-8888-4888-8888-000000000003',sites1:'FILE',times1:'1400-1421',days1:Array(7).fill(true),
+            activeBlock1:true,blockURL1:'https://break.test/lb-custom',reloadSecs1:'5',
+          }}});
+          mount('file-return',file.sites[0].id,file,file,new Date(2026,11,7,14,20,57).getTime());
+          mount('long-trace','long-trace',{
+            sites:[site('long-trace','block')],
+            rules:[rule('long-trace',always,{name:'Minute allowance',kind:'budget',method:'fixed',amount:2,period:1,offset:0})],
+          });
+    """
+    mount_previews(browser,url,fixtures)
     css=lambda selector: browser.find_element(By.CSS_SELECTOR,selector)
     text=lambda selector: css(selector).text
     def local_time(minute, second=0):
@@ -735,6 +781,96 @@ def preview_parity(browser, url, screenshots):
         field.clear()
         field.send_keys(str(seconds))
         control(root,'step-submit').click()
+    if presentation:
+        open_detail('converted','rule-details')
+        draft_budget='#converted .preview-comparison > section:last-child .preview-budget'
+        assert '0 min left' in text(draft_budget)
+        converted=text(draft_budget)
+        assert any('Next reset:' in line and local_time(60) in line for line in converted.splitlines()), converted
+        assert local_time(115) not in converted and 'assumed prior use' not in converted, converted
+        control('converted','advance-5m').click()
+        assert 'Access allowed' in text('#converted .preview-gate-title') and '10 min left' in text(draft_budget)
+
+        assert 'Draft allowance: now applies' in text('#excepted .preview-impact')
+        test_page('excepted','https://example.test/free/lesson')
+        assert 'No matching restrictions apply to this tab' in text('#excepted .preview-gate')
+        assert 'now applies' not in text('#excepted .preview-gate')
+        open_detail('excepted','rule-details')
+        assert 'Outside page or tab scope' in text('#excepted .preview-budget')
+        control('excepted','close').click()
+        assert 'Site closed' in text('#excepted .preview-gate-title')
+        assert 'Would block on return' not in text('#excepted .preview-comparison')
+        control('excepted','return').click()
+        assert 'Normal browsing' in text('#excepted .preview-gate-title')
+
+        for root in ('auto-return','manual-return'):
+            manual=root=='manual-return'
+            gate=text(f'#{root} .preview-gate')
+            assert any('Hard block clears on the original page:' in line and local_time(21) in line for line in gate.splitlines()), gate
+            wait='click Start wait to begin the 10-second entry wait' if manual else 'starts a 10-second entry wait automatically'
+            assert wait in gate and 'Earliest access' not in gate, gate
+            if manual:
+                assert 'Click Continue once the wait ends' in gate, gate
+            control(root,'advance-1m').click()
+            assert 'No hard block predicted if you return' in text(f'#{root} .preview-gate')
+            control(root,'return').click()
+            if manual:
+                assert 'Start the 10-second entry wait' in text(f'#{root} .preview-gate-title')
+                control(root,'start-wait').click()
+            assert '10 seconds left' in text(f'#{root} .preview-gate-title')
+            control(root,'finish-wait').click()
+            if manual:
+                assert 'The wait is over' in text(f'#{root} .preview-gate-title')
+                control(root,'continue').click()
+            assert 'Access allowed' in text(f'#{root} .preview-gate-title')
+
+        test_page('selected-lock','https://example.test/article')
+        open_detail('selected-lock','timed-access')
+        control('selected-lock','timer-lockdown').click()
+        for attempt in range(2):
+            assert 'https://break.test/' in text('#selected-lock .preview-gate')
+            timer=text('#selected-lock [data-preview-detail=timed-access]')
+            assert 'Selected website: Lockdown active until' in timer and local_time(35) in timer, timer
+            if not attempt:
+                control('selected-lock','return').click()
+
+        test_page('file-return','file:///lesson.html')
+        gate=text('#file-return .preview-gate')
+        assert 'Firefox cannot automatically reopen a local file' in gate and 'Automatic retry' not in gate, gate
+        advance_seconds('file-return',6)
+        assert 'Tab redirected' in text('#file-return .preview-gate-title')
+        control('file-return','return').click()
+        assert 'Access allowed' in text('#file-return .preview-gate-title')
+
+        advance_seconds('long-trace',90*60)
+        panel='#long-trace .preview-panel:has(.preview-timeline)'
+        saved_trace=panel+' > details'
+        assert not browser.find_elements(By.CSS_SELECTOR,saved_trace+' .preview-timeline-event')
+        css(saved_trace+' > summary').click()
+        Wait(browser, timeout=3).until(lambda _: browser.find_elements(By.CSS_SELECTOR,saved_trace+' .preview-timeline-event'))
+        expected=browser.execute_script("""
+          return Array.from({length:90},(_,i)=>new Date(2026,11,7,14,21+i).toISOString());
+        """)
+        for scope in (panel+' > div',saved_trace):
+            earlier=css(scope+' .preview-timeline-pagination button:first-child')
+            later=css(scope+' .preview-timeline-pagination button:nth-child(2)')
+            assert not earlier.is_enabled() and later.is_enabled()
+            assert 'Before the visit' in text(scope+' .preview-timeline-event:first-child')
+            resets=[]
+            while True:
+                rows=browser.execute_script("""
+                  return Array.from(document.querySelectorAll(arguments[0]), row=>[row.innerText,row.querySelector('time').dateTime]);
+                """,script_args=[scope+' .preview-timeline-event'])
+                assert 0 < len(rows) < len(expected)
+                resets.extend(time for label,time in rows if 'allowance resets' in label)
+                if not later.is_enabled():
+                    break
+                later.click()
+            assert resets==expected, (len(resets),resets[-1:])
+            earlier.click()
+            assert later.is_enabled()
+        print('PASS Preview presentation: real reset, page scope, return waits, lockdown, manual file return and bounded timelines.')
+        return
     page_return, filter_end = local_time(30), local_time(50)
     assert page_return in text('#predictions .preview-gate')
     assert 'No unfiltered access predicted' in text('#predictions .preview-gate')
@@ -758,10 +894,10 @@ def preview_parity(browser, url, screenshots):
     assert css('#blank-response [data-preview-control=password-submit]').is_displayed()
 
     # The blank destination is unchanged, but the source opening moves.
-    revisit='Earliest access if you return to the original page:'
+    revisit='Hard block clears on the original page:'
     changed_opening=local_time(60)
     impact=text('#blank-opening .preview-impact')
-    assert 'Original page access if you return:' in impact and page_return in impact and changed_opening in impact, impact
+    assert 'Original page hard block clears:' in impact and page_return in impact and changed_opening in impact, impact
     gate=text('#blank-opening .preview-gate')
     assert any(revisit in line and changed_opening in line for line in gate.splitlines()), gate
     assert 'Automatic retry' not in gate
@@ -784,9 +920,9 @@ def preview_parity(browser, url, screenshots):
     assert 'Automatic retry' not in gate
     open_detail('redirected-opening','rule-details')
     saved=text('#redirected-opening .preview-comparison > section:first-child')
-    assert 'No opening predicted if you return to the original page.' in saved, saved
+    assert 'No end to the hard block predicted for the original page.' in saved, saved
     impact=text('#redirected-opening .preview-impact')
-    assert 'Original page access if you return: no predicted opening →' in impact and page_return in impact, impact
+    assert 'Original page hard block clears: no predicted release →' in impact and page_return in impact, impact
     shot('preview-redirect-revisit','#redirected-opening .preview-gate')
     control('redirected-opening','advance-15m').click()
     assert 'The destination is blocked' in text('#redirected-opening .preview-gate-title')
@@ -869,6 +1005,7 @@ def main():
     scope=parser.add_mutually_exclusive_group()
     scope.add_argument('--cold-start',action='store_true')
     scope.add_argument('--preview-parity',action='store_true')
+    scope.add_argument('--preview-presentation',action='store_true')
     args=parser.parse_args()
     root=Path(__file__).resolve().parents[1]/'prototype'
     # Separate HTTP origins keep the planner's saved versions out of the existing revision walkthrough.
@@ -880,8 +1017,8 @@ def main():
         try:
             cap=browser.start_session();print('Firefox',cap['browserVersion']);browser.set_window_rect(width=1280,height=960)
             origin=f'http://127.0.0.1:{server.server_port}/'
-            if args.preview_parity:
-                preview_parity(browser,origin+'settings/',args.screenshots)
+            if args.preview_parity or args.preview_presentation:
+                preview_parity(browser,origin+'settings/',args.screenshots,presentation=args.preview_presentation)
                 return
             browser.navigate(origin)
             Wait(browser, timeout=10).until(lambda _: browser.find_element(By.ID,'view-title').text=='YouTube')

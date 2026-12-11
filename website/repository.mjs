@@ -5,6 +5,7 @@ import {createEngine,convertCheckpoint} from '../prototype/simulation.mjs';
 import {sameAccounting} from '../prototype/simulation-budget.mjs';
 import {compileInstalledRules,installedUsageSeeds,legacyRuleId} from '../prototype/installed-rules.mjs';
 
+const {MAX_SETS}=globalThis.LeechBlockLegacy;
 export const STATE='websiteSettingsV1', USAGE='websiteUsageV1';
 export function localSecond(epoch) {
   const d=new Date(epoch);
@@ -260,9 +261,11 @@ function schemaOneStatisticsShift(rule,stat,versions,archivedAt,physical,physica
   // wrote shifted whole seconds to the numbered storage slot. An unused
   // Classic sample also has zero total, but already matches the slot.
   if(physical?.[1]===0) {
-    const second=Math.floor(stat.start/1000);
-    if(physical[0]===second) return shift;
-    if(physical[0]===second+physicalShift/1000) return 0;
+    const start=stat.start/1000;
+    // Without a current shift, matching seconds can also indicate a restart.
+    // An unused sample has no fractional seconds and predates retirement.
+    if(physical[0]===start && (physicalShift || stat.start-shift<=archivedAt)) return shift;
+    if(physical[0]===Math.floor(start)+physicalShift/1000) return 0;
   }
   // Restart All could only reset the IDs in numbered slots. A positive
   // shift can put an unused sample after retirement even when its slot was
@@ -438,6 +441,15 @@ function upgradeUsage(saved,usage,effective,raw,at,authored,managedSets) {
   source.overrideUsage=overrideUsage(priorSettings,at);
   mergeCalendarSeeds(seeds,previous,priorSettings,at,highWater);
   const checkpoint=createEngine(previous,{start:at,seeds,checkpoint:source}).checkpoint();
+  // A resize could leave the timer ID and sample of a removed slot in
+  // storage. Use this evidence only for retired Statistics, not accounting.
+  const count=Math.max(0,Math.floor(Number(priorSettings.numSets)||0));
+  for(let n=count+1;saved.retired && n<=MAX_SETS;n++) {
+    const timer=raw['timerId'+n],data=raw['timedata'+n];
+    if(typeof timer!=='string' || !Array.isArray(data) || data[1]!==0) continue;
+    const id=legacyRuleId(timer);
+    if(Object.hasOwn(saved.retired,id) && !physical.has(id)) physical.set(id,data);
+  }
   const {retired,observed}=upgradeRetired(saved.retired,saved.workspace.versions,checkpoint,physical,shift,priorSettings);
   archiveClearedStatistics(old,effective,raw,checkpoint,managedSets,retired);
   for(const rule of classicRules) if(seeds[rule.id] && checkpoint.budgets[rule.id]) {

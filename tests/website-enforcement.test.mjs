@@ -92,7 +92,7 @@ function browserFixture(initial) {
       },
     },
     windows:{onFocusChanged:signal(),async getLastFocused() { return {id:1,focused:api.focused}; }},
-    webNavigation:{onBeforeNavigate:signal(),onCommitted:signal(),onHistoryStateUpdated:signal(),onReferenceFragmentUpdated:signal(),
+    webNavigation:{onBeforeNavigate:signal(),onCommitted:signal(),onErrorOccurred:signal(),onHistoryStateUpdated:signal(),onReferenceFragmentUpdated:signal(),
       async getFrame({tabId,frameId}) {
         if (frameId!==0 || !tabs.has(tabId)) throw Error('no frame');
         return {url:tabs.get(tabId).url,tabId,...(api.noFrameDocumentId ? {} : {documentId:'frame-'+documentIds.get(tabId)})};
@@ -970,6 +970,141 @@ function trackRedirects(api,limit) {
   return destinations;
 }
 
+// tabs.update accepts a load without replacing the top-level document.
+// Firefox may report either the old URL or a provisional URL before commit.
+function deferNavigation(api,urls,{interrupt=false}={}) {
+  const requests=[], {update}=api.tabs, {getFrame}=api.webNavigation;
+  let pending;
+  api.tabs.update=async (id,patch)=>{
+    if (!urls.includes(patch.url)) return update(id,patch);
+    requests.push(patch.url);
+    if (requests.length>3) throw Error('navigation did not settle');
+    const old=structuredClone(api.tabsById.get(id));
+    pending={id,from:old.url,to:patch.url};
+    const start={tabId:id,frameId:0,url:patch.url};
+    if (interrupt) {
+      api.change(id,{status:'loading'},false);
+      api.webNavigation.onErrorOccurred.emit({...start,url:old.url,error:'NS_BINDING_ABORTED'});
+      api.change(id,{status:'complete'},false);
+      api.webNavigation.onBeforeNavigate.emit(start);
+    }
+    api.webNavigation.onBeforeNavigate.emit(start);
+    return old;
+  };
+  api.webNavigation.getFrame=details=>pending?.id===details.tabId
+    ? Promise.resolve({url:pending.from,tabId:pending.id}) : getFrame(details);
+  return {
+    requests,
+    announce(url=pending.to){api.change(pending.id,{url},false);},
+    status(status){api.change(pending.id,{status},false);},
+    commit(url=pending.to,qualifiers=[]){
+      const {id}=pending;
+      pending=null;
+      api.change(id,{url,status:'loading'},true);
+      api.webNavigation.onCommitted.emit({tabId:id,frameId:0,url,transitionQualifiers:qualifiers});
+      api.change(id,{status:'complete'});
+    },
+    fail(error){
+      const {id,from,to}=pending;
+      pending=null;
+      api.change(id,{url:from},false);
+      if (error) api.webNavigation.onErrorOccurred.emit({tabId:id,frameId:0,url:to,error});
+      else api.change(id,{status:'complete'});
+    },
+  };
+}
+
+test('a slow redirect from an already-open tab survives scans and only counts its destination after commit',async t=>{
+  const source='https://source.example/article', destination='https://www.youtube.com/watch?v=break';
+  const config=redirectRules([[source,destination,'14:11']]);
+  const counted=fixture();
+  config.sites.push({...counted.sites[0],basis:'open'});
+  config.rules.push(counted.rules.find(rule=>rule.id==='yt-daily'));
+  const api=browserFixture([tab(1,source,{status:'complete'})]);
+  const load=deferNavigation(api,[destination]);
+  const {live,step}=await setup(t,config,api);
+  await step(60);
+  for (let i=0;i<5;i++) await step(1);
+  assert.deepEqual(load.requests,[destination],'an old complete Tab.url cannot restart the request');
+  load.announce();
+  await step(5);
+  assert.deepEqual(balances(live),[180],'a provisional Tabs URL is not an open destination');
+  assert.deepEqual(load.requests,[destination]);
+  load.commit();
+  await step(60);
+  assert.deepEqual(balances(live),[179]);
+});
+
+for (const commits of [false,true]) test(`a slow ordinary gate return never counts before ${commits?'commit':'an aborted load'}`,async t=>{
+  const config=fixture();
+  config.sites[0].basis='open';
+  config.rules=[config.rules.find(rule=>rule.id==='yt-daily'),
+    {id:'blocked-now',name:'Temporary block',kind:'block',enabled:true,members:['youtube'],schedule:[dailyBand('00:00','14:11')]}];
+  const api=browserFixture([tab(1,yt,{status:'complete'})]);
+  const load=deferNavigation(api,[yt]);
+  const {live,step}=await setup(t,config,api);
+  const blocked=api.tabsById.get(1).url;
+  assert.equal(gate(blocked).url,yt);
+  await step(60);
+  for (let i=0;i<5;i++) await step(1);
+  assert.equal(api.tabsById.get(1).url,blocked);
+  load.status('loading');
+  load.announce();
+  await step(60);
+  assert.deepEqual(load.requests,[yt]);
+  assert.deepEqual(balances(live),[180],'the gate time never belongs to the article');
+  if (commits) load.commit();
+  else load.fail('NS_BINDING_ABORTED');
+  await step(60);
+  assert.equal(api.tabsById.get(1).url,commits?yt:blocked);
+  assert.deepEqual(load.requests,[yt],'a canceled automatic return does not restart');
+  assert.deepEqual(balances(live),[commits?179:180]);
+});
+
+for (const outcome of ['NS_BINDING_ABORTED','NS_ERROR_CONNECTION_REFUSED','204','no terminal event']) test(`a redirect ending in ${outcome} falls back without repeating the failed request`,async t=>{
+  const source='https://source.example/article', destination='https://break.example/';
+  const api=browserFixture([tab(1,source,{status:'complete'})]);
+  const load=deferNavigation(api,[destination]);
+  const {flush,step}=await setup(t,redirectRules([[source,destination]]),api);
+  if (outcome==='no terminal event') await step(60);
+  else {
+    load.status('loading');
+    await flush();
+    load.fail(outcome==='204'?null:outcome);
+    await flush();
+  }
+  assert.equal(gate(api.tabsById.get(1).url).url,source);
+  await step(3);
+  await step(60);
+  assert.deepEqual(load.requests,[destination]);
+  api.navigate(1,source);
+  await flush();
+  assert.deepEqual(load.requests,[destination,destination],'a different visit may try the destination again');
+});
+
+for (const tabsFirst of [false,true]) test(`a server redirect preserves the loop guard (${tabsFirst?'Tabs URL first':'commit first'})`,async t=>{
+  const source='https://source.example/article', endpoint='https://break.example/', landing='https://landing.example/';
+  const api=browserFixture([tab(1,source,{status:'complete'})]);
+  const redirects=trackRedirects(api,4);
+  const load=deferNavigation(api,[endpoint],{interrupt:tabsFirst});
+  const {flush,step}=await setup(t,redirectRules([[source,endpoint],[landing,source]]),api);
+  if (tabsFirst) {
+    load.announce(landing);
+    await step(5);
+    assert.deepEqual(redirects,[],'provisional restricted landing must not react yet');
+    assert.deepEqual(load.requests,[endpoint]);
+  }
+  load.commit(landing,['server_redirect']);
+  await flush();
+  assert.equal(gate(api.tabsById.get(1).url).url,landing);
+  assert.deepEqual(redirects,[]);
+  await step(5);
+  assert.deepEqual(load.requests,[endpoint]);
+  api.navigate(1,source);
+  await flush();
+  assert.deepEqual(load.requests,[endpoint,endpoint],'a genuine visit starts a fresh guard');
+});
+
 test('Firefox gates a reciprocal redirect and a fresh navigation gets its own chain',async t=>{
   const source='https://source.example/article', breakPage='https://break.example/';
   const config=redirectRules([[source,breakPage],[breakPage,'https://SOURCE.example:443/article','14:11']]);
@@ -991,6 +1126,8 @@ test('Firefox gates a reciprocal redirect and a fresh navigation gets its own ch
   await step(1);
   assert.equal(api.tabsById.get(1).url,fallback,'polls keep the same gate');
   api.navigate(1,breakPage);
+  await flush();
+  api.webNavigation.onCommitted.emit({tabId:1,frameId:0,url:'https://SOURCE.example:443/article'});
   await flush();
   assert.equal(new URL(gate(api.tabsById.get(1).url).url).href,source);
   assert.deepEqual(redirects,[breakPage,'https://SOURCE.example:443/article']);
@@ -1020,7 +1157,7 @@ test('Firefox gates a repeated redirect by the same Advanced set without polling
   },{source:'profile',now:now()});
   const api=browserFixture([tab(1,source)]);
   const redirects=trackRedirects(api,2);
-  const {flush,step}=await setup(t,config,api);
+  const {live,flush,step}=await setup(t,config,api);
   await flush();
   const fallback=api.tabsById.get(1).url;
   assert.equal(gate(fallback).url,destination);
@@ -1030,6 +1167,74 @@ test('Firefox gates a repeated redirect by the same Advanced set without polling
   assert.equal(info.reloadSeconds,0);
   assert.equal(api.tabsById.get(1).url,fallback);
   assert.deepEqual(redirects,[destination]);
+
+  await live.configure(structuredClone(config));
+  await flush();
+  assert.equal(api.tabsById.get(1).url,fallback,'an unchanged redirect policy retains the guard');
+  const corrected='https://safe.example/';
+  const next=structuredClone(config);
+  next.legacy.options.blockURL1=corrected;
+  await live.configure(next);
+  await flush();
+  assert.equal(api.tabsById.get(1).url,corrected);
+  assert.deepEqual(redirects,[destination,corrected]);
+});
+
+test('a custom-page retry starts its full grace at commit',async t=>{
+  const source='https://source.example/article', destination='https://break.example/lb-custom';
+  const {config}=migrateLegacy({numSets:'1',sites1:'source.example',times1:'0000-2400',days1:Array(7).fill(true),
+    waitSecs1:'10',activeBlock1:true,blockURL1:destination,reloadSecs1:'5'},{source:'profile',now:now()});
+  const api=browserFixture([tab(1,source,{status:'complete'})]);
+  const load=deferNavigation(api,[source]);
+  const {live,step,flush}=await setup(t,config,api);
+  await step(10);
+  assert.equal(api.tabsById.get(1).url,destination);
+  await step(5);
+  assert.equal(await live.retryCustomBlock(1,destination),true);
+  await step(12);
+  assert.equal(api.tabsById.get(1).url,destination);
+  assert.deepEqual(load.requests,[source]);
+  load.commit();
+  await flush();
+  await step(9);
+  assert.equal(api.tabsById.get(1).url,source);
+  await step(1);
+  assert.equal(api.tabsById.get(1).url,destination);
+});
+
+for (const outcome of ['Escape','204','commit']) test(`a custom-page proof follows the document after a link ends in ${outcome}`,async t=>{
+  const source='https://source.example/article', destination='https://break.example/lb-custom', link='https://elsewhere.example/';
+  const {config}=migrateLegacy({numSets:'1',sites1:'source.example',times1:'0000-2400',days1:Array(7).fill(true),
+    activeBlock1:true,blockURL1:destination,reloadSecs1:'5'},{source:'profile',now:now()});
+  const api=browserFixture([tab(1,source,{status:'complete'})]);
+  const {live,step,flush}=await setup(t,config,api);
+  await flush();
+  const proof=await api.sessions.getTabValue(1,customBlockSessionKey);
+  assert.equal(proof?.target,source);
+  await step(2);
+  const detail={tabId:1,frameId:0,url:link};
+  api.webNavigation.onBeforeNavigate.emit(detail);
+  api.change(1,{status:'loading'});
+  await flush();
+  assert.deepEqual(await api.sessions.getTabValue(1,customBlockSessionKey),proof,'starting a link is not leaving the custom document');
+  if (outcome==='commit') {
+    api.change(1,{url:link,status:'loading'},true);
+    api.webNavigation.onCommitted.emit(detail);
+  } else if (outcome==='Escape') api.webNavigation.onErrorOccurred.emit({...detail,error:'NS_BINDING_ABORTED'});
+  api.change(1,{status:'complete'});
+  await step(3);
+  if (outcome==='commit') {
+    assert.equal(await api.sessions.getTabValue(1,customBlockSessionKey),undefined);
+    api.navigate(1,destination);
+    await flush();
+    assert.equal(await live.retryCustomBlock(1,destination),false,'returning directly does not recover old proof');
+  } else {
+    assert.deepEqual(await api.sessions.getTabValue(1,customBlockSessionKey),proof);
+    assert.equal((await live.customBlockInfo(1,destination)).blockedURL,source);
+    assert.equal(await live.retryCustomBlock(1,destination),true);
+    await flush();
+    assert.ok(api.updates.some(update=>update.url===source));
+  }
 });
 
 test('advanced custom filter, history and redirects retain their selected effects',async t=>{
@@ -1335,6 +1540,7 @@ test('firm hard rules still bind during a legacy override, and close/filter resp
   const filtered=structuredClone(config);
   Object.assign(filtered.sites[0],{blockAction:'filter',filter:'blur',mute:true});
   await live.configure(filtered);
+  await flush(); // Wait for the article's return, not just the tabs.update request.
   assert.equal(api.tabsById.get(1).url,yt);
   assert.equal(api.tabsById.get(1).mutedInfo.muted,true);
   assert(api.messages.some(message=>message.id===1&&message.type==='website-filter'&&message.filter==='blur'));
@@ -1820,6 +2026,10 @@ for (const sameDocument of [true,false]) for (const tabsFirst of [true,false]) t
   await step(60); await flush();
   assert.equal(api.tabsById.get(1).url,yt);
   assert.equal(api.tabsById.get(1).referrer,'');
+  const returned={tabId:1,frameId:0,url:yt};
+  api.webNavigation.onBeforeNavigate.emit(returned);
+  api.webNavigation.onCommitted.emit(returned);
+  await flush();
   assert.equal(live.snapshot().youtube.matchedTabCount,1);
   assert.equal(live.snapshot().exempt.matchedTabCount,0);
   // Before any content token returns, the restored page changes its route.
@@ -2349,6 +2559,73 @@ for (const stage of ['waiting','continue']) test(`an active-only Advanced delay 
   assert.equal(api.tabsById.get(1).url,yt);
 });
 
+for (const kind of ['entry','repeat']) test(`a background-only Website ${kind} wait can be started and continued in focus`,async t=>{
+  const config=fixture(), wait=config.rules.find(rule=>rule.kind===kind);
+  config.rules=[config.rules.find(rule=>rule.id==='yt-short'),wait];
+  config.sites[0].tabScope='background';
+  Object.assign(wait,{autoStart:false,requireFocus:true,autoContinue:false},
+    kind==='repeat' ? {interval:0.1,waitSeconds:8} : {seconds:8});
+  const outside='https://outside.invalid/';
+  const api=browserFixture([tab(1,yt,{audible:true}),tab(2,outside)]);
+  const {live,step,flush}=await setup(t,config,api);
+  const status=()=>api.gateAction(1,'status');
+  await step(10);
+  assert.equal(api.tabsById.get(1).url,yt,'a focused tab does not acquire a new background wait');
+  assert.equal(balances(live)[0],40);
+
+  api.activate(2);
+  await flush();
+  if (kind==='repeat') await step(6);
+  const address=api.tabsById.get(1).url;
+  assert.equal(gate(address).url,yt);
+  assert.equal((await status()).state,'click');
+  const balance=balances(live)[0];
+
+  api.activate(1);
+  await flush();
+  assert.equal(api.tabsById.get(1).url,address,'selecting the gate must not return to the website');
+  assert.equal((await api.gateAction(1,'start')).state,'waiting');
+  await step(3);
+  assert.equal((await status()).waitSeconds,5);
+  api.activate(2);
+  await flush();
+  await step(10);
+  assert.equal((await status()).state,'click','the wait still resets when focus is lost');
+  api.activate(1);
+  await flush();
+  assert.equal((await api.gateAction(1,'start')).waitSeconds,8);
+  await step(8);
+  assert.equal((await status()).state,'continue');
+  api.activate(2);
+  await flush();
+  api.activate(1);
+  await flush();
+  assert.equal((await status()).state,'continue','reselecting the tab can still reach Continue');
+  await api.gateAction(1,'continue');
+  await flush();
+  assert.equal(api.tabsById.get(1).url,yt);
+
+  api.change(1,{audible:true});
+  await flush();
+  await step(10);
+  assert.equal(balances(live)[0],balance,'focused use still does not count');
+  api.activate(2);
+  await flush();
+  await step(5);
+  assert.equal(api.tabsById.get(1).url,yt,'returning to background preserves admission to this visit');
+  assert.ok(balances(live)[0]<balance,'background audio counts again');
+  if (kind==='repeat') {
+    await step(1);
+    assert.equal((await status()).state,'click','a new interruption takes a full interval');
+  } else {
+    api.activate(1);
+    await flush();
+    api.activate(2);
+    await flush();
+    assert.equal((await status()).state,'click','the normal entry delay still applies to the next visit');
+  }
+});
+
 for (const variant of ['Website entry','Website repeat','converted entry']) for (const stage of ['waiting','continue'])
 test(`a scoped ${variant} wait preserves ${stage} across a window move without requiring focus`,async t=>{
   const repeat=variant==='Website repeat', outside='https://outside.invalid/';
@@ -2546,6 +2823,23 @@ test('disabled converted fixed allowances count body and referrer matches withou
   enabled.rules.find(candidate=>candidate.id===rule.id).enabled=true;
   await live.configure(enabled);
   assert.equal(gate(api.tabsById.get(1).url).url,yt,'enabling the rule preserves the exhausted allowance');
+});
+
+test('a custom page forecasts a fresh navigation even when an older tab may stay open',async t=>{
+  const destination='https://break.example/lb-custom';
+  const start=now()-15*minute;
+  const {config}=migrateLegacy({numSets:'1',sites1:'youtube.com',times1:'1400-1500',days1:Array(7).fill(true),
+    activeBlock1:false,blockURL1:destination},{now:start});
+  const api=browserFixture([tab(1,yt),tab(2,'about:blank')]);
+  const {live,step,flush}=await setup(t,config,api,{start});
+  await step(10*60);
+  api.navigate(2,other);
+  await flush();
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.equal(api.tabsById.get(2).url,destination);
+  const info=await live.customBlockInfo(2,destination);
+  const release=new Date(2026,11,10,15,0).toLocaleString(undefined,{weekday:'short',hour:'numeric',minute:'2-digit',second:'2-digit'});
+  assert.equal(info.unblockTime,release);
 });
 
 test('the gate forecast ignores a Classic password restriction admitted on this tab only',async t=>{

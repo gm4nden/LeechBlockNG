@@ -1,5 +1,5 @@
 import { simulate } from './simulation.mjs';
-import { allowanceText, durationText, refillText } from './refill.mjs';
+import { allowanceText, refillText } from './refill.mjs';
 import { scheduleLabel } from './schedule-labels.mjs';
 import { exampleDate, exampleTime, scenarioFor, useSnapshot, detachSnapshot } from './preview-scenario.mjs';
 import { usageSeed } from './sample.mjs';
@@ -9,6 +9,7 @@ const clockFormat = new Intl.DateTimeFormat(undefined, {
   weekday: 'short', month: 'short', day: 'numeric',
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 });
+const timelinePageSize = 50;
 const activity = (site, focused, audio) => ({type: 'activity', site, focused, audio});
 const advance = seconds => ({type: 'advance', seconds});
 const open = (site, focused = true, audio = true, context = {}) => ({type: 'open', site, focused, audio, ...context});
@@ -49,9 +50,17 @@ function warningText(site, now) {
   return `Advance warning: ${site.warning.ruleName} will block access in ${Math.ceil((site.warning.time - now) / 1000)} s (${clock(site.warning.time)}).`;
 }
 
-function timerText(site, now, overrideUntil) {
+function timerText(site, {time:now, sites, visit}, siteId, name) {
+  const {overrideUntil} = visit;
   const messages = [];
-  if (site?.lockdownUntil > now) messages.push(`Lockdown active until ${clock(site.lockdownUntil)}.`);
+  const selectedUntil = sites[siteId]?.lockdownUntil;
+  if (selectedUntil > now) {
+    const separate = visit.departure || visit.profiles.length !== 1 || visit.profiles[0] !== siteId;
+    messages.push(`${separate ? `${name}: ` : ''}Lockdown active until ${clock(selectedUntil)}.`);
+  }
+  let otherUntil = 0;
+  for (const id of visit.profiles) if (id !== siteId) otherUntil = Math.max(otherUntil, sites[id].lockdownUntil ?? 0);
+  if (otherUntil > now) messages.push(`${visit.departure ? 'Destination' : 'Matching profile'} lockdown active until ${clock(otherUntil)}.`);
   if (overrideUntil > now) messages.push(`Temporary override active until ${clock(overrideUntil)}.`);
   if (site?.overrideUntil > now && site.overrideUntil !== overrideUntil) {
     messages.push(`Site-specific override active until ${clock(site.overrideUntil)}.`);
@@ -99,16 +108,28 @@ const departureText = ({response,to}) => response.action === 'blank'
   ? 'The block response replaced the simulated document with a blank page.'
   : `The simulated tab redirected to ${to}. Preview did not open the address in Firefox.`;
 
-function revisitText({revisitTime, retryTime}) {
-  const opening = revisitTime == null ? 'No opening predicted if you return to the original page.'
-    : `Earliest access if you return to the original page: ${clock(revisitTime)}.`;
-  return retryTime == null ? opening : `${opening} Automatic retry from the custom block page: ${clock(retryTime)}.`;
+function revisitText({revisitTime, retryTime, returnWait, manualFileReturn}, now) {
+  let text = revisitTime == null ? 'No end to the hard block predicted for the original page.'
+    : revisitTime <= now ? 'No hard block predicted if you return to the original page now.'
+    : `Hard block clears on the original page: ${clock(revisitTime)}.`;
+  if (returnWait) {
+    if (returnWait.seconds > 0) {
+      const wait = `${Math.ceil(returnWait.seconds)}-second ${returnWait.kind === 'repeat' ? 'interruption' : 'entry'} wait`;
+      text += returnWait.autoStart ? ` Returning starts a ${wait} automatically.` : ` After returning, click Start wait to begin the ${wait}.`;
+      if (returnWait.requireFocus) text += ' The tab must stay focused for the wait.';
+    } else if (!returnWait.autoStart) text += ' After returning, click Start wait.';
+    if (!returnWait.autoContinue) text += returnWait.seconds > 0 ? ' Click Continue once the wait ends.' : ' Click Continue to finish.';
+  }
+  if (manualFileReturn) text += ' Firefox cannot automatically reopen a local file. Use Return to revisit it in Preview.';
+  else if (retryTime != null) text += ` Automatic retry from the custom block page: ${clock(retryTime)}.`;
+  return text;
 }
 
 const openingTime = time => time == null ? 'no predicted opening' : clock(time);
 const originalOpening = site => site.departure ? site.departure.revisitTime : site.state === 'blocked' ? site.nextTime : undefined;
 const sameBalance = (a, b) => a === b || (a != null && b != null && Math.abs(a - b) < 1e-7);
-const limitingBudgets = site => site.budgets.filter(rule => rule.active && sameBalance(rule.balance, site.remainingMinutes));
+const budgetApplies = (site, rule) => site.profiles.length > 0 && rule.active;
+const limitingBudgets = site => site.budgets.filter(rule => budgetApplies(site,rule) && sameBalance(rule.balance, site.remainingMinutes));
 
 function draftImpact(before, after, limiting) {
   if (!before) return ['This website is new in your draft.'];
@@ -119,7 +140,7 @@ function draftImpact(before, after, limiting) {
   if (before.departure || after.departure) {
     const oldTime = originalOpening(before), newTime = originalOpening(after);
     if (oldTime !== undefined && newTime !== undefined && oldTime !== newTime) {
-      lines.push(`Original page access if you return: ${openingTime(oldTime)} → ${openingTime(newTime)}.`);
+      lines.push(`Original page hard block clears: ${oldTime == null ? 'no predicted release' : clock(oldTime)} → ${newTime == null ? 'no predicted release' : clock(newTime)}.`);
     }
   }
   if (before.state === 'blocked' && after.state === 'blocked' && Boolean(before.departure) === Boolean(after.departure)) {
@@ -130,9 +151,10 @@ function draftImpact(before, after, limiting) {
       lines.push(`Unfiltered ${after.departure ? 'destination access' : 'access'}: ${openingTime(before.unfilteredTime)} → ${openingTime(after.unfilteredTime)}.`);
     }
   }
-  const active = new Map(before.budgets.filter(rule => rule.active).map(rule => [rule.id, rule]));
+  const active = new Map();
+  for (const rule of before.budgets) if (budgetApplies(before,rule)) active.set(rule.id,rule);
   const accessChanges = lines.length;
-  for (const rule of after.budgets) if (rule.active) {
+  for (const rule of after.budgets) if (budgetApplies(after,rule)) {
     const old = active.get(rule.id);
     if (!old) lines.push(`${rule.name}: now applies with ${duration(rule.balance)} left.`);
     else if (!sameBalance(old.balance, rule.balance)) lines.push(`${rule.name}: ${duration(old.balance)} → ${duration(rule.balance)} left.`);
@@ -161,12 +183,13 @@ function nextAccess(site) {
 }
 
 function limitText(site) {
+  if (site.state === 'closed' && site.response?.action !== 'close') return 'No simulated page is open.';
   if (site.bindings.length) {
     const label = site.state === 'closed' ? 'Would block on return' : site.response?.action === 'filter' ? 'Filtering now'
       : site.bindings.some(rule => rule.filterOnly) ? 'Restrictions now' : 'Blocking now';
     return `${label}: ${[...new Set(site.bindings.map(rule => rule.name))].join(' · ')}`;
   }
-  if (excluded(site) || site.departure && !site.profiles.length) return 'No matching restrictions apply to this tab.';
+  if (!site.profiles.length && site.tabOpen) return 'No matching restrictions apply to this tab.';
   if (site.overrideApplied || site.passwordGranted) return 'Access grant active; firm restrictions still apply.';
   if (site.remainingMinutes == null) return 'No time limit currently applies.';
   const limiting = limitingBudgets(site);
@@ -209,7 +232,8 @@ function visitResult(row, siteId) {
   const context = {departure, tabOpen, url, canReturn};
   if (!profiles.length) {
     const view = selected ?? row.sites[id];
-    return view && {...view,...context,state,profiles,...(departure && {response:row.visit.response,bindings:[]})};
+    return view && {...view,...context,state,profiles,response:row.visit.response,bindings:[],remainingMinutes:null,
+      gate,waitSeconds,warning:null,passwordAvailable:false,passwordSites,passwordGranted:false,overrideApplied:false};
   }
   const matches = profiles.map(id => row.sites[id]);
   const primary = row.sites[id], tab = mainTab(primary);
@@ -231,7 +255,6 @@ function visitResult(row, siteId) {
     matchedTabCount:Math.max(...matches.map(site=>site.matchedTabCount)),
     focused:tab?.focused ?? primary.focused,
     gate, waitSeconds,
-    lockdownUntil:Math.max(...matches.map(site=>site.lockdownUntil ?? 0)),
     overrideUntil:Math.max(...matches.map(site=>site.overrideUntil ?? 0)),
     countedMinutes:Math.max(...matches.map(site=>site.countedMinutes)),
     remainingMinutes:balances.length?Math.min(...balances):null,budgets,bindings:[...bindings.values()],
@@ -264,10 +287,11 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   const tab = tabActivity(scenario.actions);
   const currentRun = simulate(draft, {...args,actions:visitActions(scenario.actions,draft),syntheticSites:draftSyntheticSites,...(draftCheckpoint && {checkpoint:draftCheckpoint})});
   const savedRun = savedSite || tab.url ? simulate(saved, {...args,actions:visitActions(scenario.actions,saved),syntheticSites:savedSyntheticSites,...(snapshotMode && snapshot.checkpoint && {checkpoint:snapshot.checkpoint})}) : null;
-  const current = visitResult(currentRun.timeline.at(-1),siteId);
-  const previous = visitResult(savedRun?.timeline.at(-1),siteId);
-  const draftTimers = timerText(current, currentRun.end, currentRun.visit.overrideUntil);
-  const savedTimers = savedRun ? timerText(previous, savedRun.end, savedRun.visit.overrideUntil) : '';
+  const draftRow = currentRun.timeline.at(-1), savedRow = savedRun?.timeline.at(-1);
+  const current = visitResult(draftRow,siteId);
+  const previous = visitResult(savedRow,siteId);
+  const draftTimers = timerText(current, draftRow, siteId, name);
+  const savedTimers = savedRow ? timerText(previous, savedRow, siteId, savedSite?.name ?? name) : '';
 
   function el(tag, cls, text) {
     const node = doc.createElement(tag);
@@ -341,7 +365,8 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   function budgetCard(rule, now, config, site) {
     const item = el('li', 'preview-budget');
     const line = el('div', 'preview-budget-head');
-    const status = !rule.enabled ? 'Off · settings kept' : excluded(site) ? 'Outside page or tab scope' : rule.active ? 'Applies now' : 'Outside schedule';
+    const status = !rule.enabled ? 'Off · settings kept' : !site.profiles.length ? site.tabOpen ? 'Outside page or tab scope' : 'No open page'
+      : rule.active ? 'Applies now' : 'Outside schedule';
     line.append(el('strong', '', rule.name), el('span', 'muted', status));
     item.append(line);
     const configured = config.rules.find(candidate => candidate.id === rule.id);
@@ -370,9 +395,8 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       }
     }
     if (rule.seedNote) {
-      const period = durationText(configured.period);
-      const unknown = rule.method === 'anchored' ? 'The original first-use time is unknown.' : 'The exact times of earlier use are unknown.';
-      item.append(el('p', 'muted', `${unknown} The preview counts the assumed prior use for ${period} from the start of this scenario.`));
+      const release = rule.assumedDebitUntil == null ? '' : ` The assumed prior use counts until ${clock(rule.assumedDebitUntil)}.`;
+      item.append(el('p', 'muted', `${rule.seedNote}${release}`));
     }
     return item;
   }
@@ -406,7 +430,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     if (timers) card.append(el('p', 'preview-binding', timers));
     const warning = warningText(site, now);
     if (warning) card.append(el('p', 'preview-warning', warning));
-    if (site.departure) card.append(el('p', 'preview-binding', departureText(site.departure)), el('p', '', revisitText(site.departure)));
+    if (site.departure) card.append(el('p', 'preview-binding', departureText(site.departure)), el('p', '', revisitText(site.departure,now)));
     if (site.response?.action === 'filter') card.append(el('p', 'preview-binding', `Filter: ${filterLabel(site.response.filter)} · ${site.response.muted ? 'Audio muted' : 'Audio not muted'}`));
     else if (site.response?.muted) card.append(el('p', 'preview-binding', 'Audio muted.'));
     if (site.response?.filterUnavailable) card.append(el('p', 'preview-binding', 'Firefox cannot filter this address. It would show the block page instead.'));
@@ -471,7 +495,8 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   gate.append(gateTitle);
   if (gateMessage) gate.append(el('p', '', gateMessage));
   if (current.departure) {
-    gate.append(el('p', '', `${departureText(current.departure)} Use Return to revisit the original page.`), el('p', '', revisitText(current.departure)));
+    const returnHint = current.departure.manualFileReturn ? '' : ' Use Return to revisit the original page.';
+    gate.append(el('p', '', departureText(current.departure) + returnHint), el('p', '', revisitText(current.departure,currentRun.end)));
   } else if (tab.url || tab.private) gate.append(el('p', 'muted preview-context', `${tab.private ? 'Private tab' : 'Normal tab'} · ${current.url || tab.url || 'Synthetic page'}`));
   const profiles = profileNames(current,draft);
   if(profiles.length>1 || profiles.length && !current.profiles.includes(siteId)) gate.append(el('p','preview-binding',`Matching profiles: ${profiles.join(' · ')}`));
@@ -688,7 +713,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     temporary.body.append(el('p', '', `Draft: ${draftTimers || inactiveTimers}`), el('p', '', `Saved: ${savedTimers || inactiveTimers}`));
   } else temporary.body.append(el('p', '', draftTimers || inactiveTimers));
   temporary.body.append(timerForm);
-  const draftNotice = currentRun.timeline.at(-1).notice, savedNotice = savedRun?.timeline.at(-1).notice;
+  const draftNotice = draftRow.notice, savedNotice = savedRow?.notice;
   const timerNotice = savedRun && draftNotice !== savedNotice
     ? [draftNotice && `Draft: ${draftNotice}`,savedNotice && `Saved: ${savedNotice}`].filter(Boolean).join(' ') : draftNotice;
   if (timerNotice) temporary.body.append(el('p', 'preview-binding', timerNotice));
@@ -774,38 +799,80 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   }
   picker.after(setup.node);
 
-  function trace(run) {
+  function trace(run, siteName) {
     const list = el('ol', 'preview-timeline');
-    for (const row of run.timeline) {
-      const snapshot = visitResult(row,siteId);
-      if (!snapshot) continue;
-      const item = el('li', 'preview-timeline-event');
-      item.append(timeNode(row.time));
-      const event = el('div', 'preview-event-body');
-      const gateName = snapshot.gate === 'repeat' ? 'Re-entry interruption · ' : snapshot.gate === 'entry' ? 'Entry delay · ' : '';
-      event.append(el('strong', '', eventText(row.label)), el('p', '', `${gateName}${stateText(snapshot)}`),
-        el('p', 'muted', `Time counted: ${duration(snapshot.countedMinutes)} · ${limitText(snapshot)}`));
-      const timers = timerText(snapshot, row.time, row.visit.overrideUntil);
-      if (timers) event.append(el('p', 'muted', timers));
-      const warning = warningText(snapshot, row.time);
-      if (warning) event.append(el('p', 'preview-warning', warning));
-      const balances = snapshot.budgets.filter(rule => rule.active).map(rule => `${rule.name}: ${duration(rule.balance)}`);
-      if (balances.length) event.append(el('p', 'preview-trace-balances', balances.join(' · ')));
-      const predicted = nextAccess(snapshot);
-      if (predicted) event.append(el('p', '', predicted));
-      if (snapshot.departure) event.append(el('p', '', revisitText(snapshot.departure)));
-      item.append(event);
-      list.append(item);
+    const rows = run.sites[siteId] ? run.timeline : run.timeline.filter(row => row.sites[row.visit.id]);
+    function showRows(start, end) {
+      const batch = doc.createDocumentFragment();
+      for (let i = start; i < end; i++) {
+        const row = rows[i], snapshot = visitResult(row,siteId);
+        const item = el('li', 'preview-timeline-event');
+        item.append(timeNode(row.time));
+        const event = el('div', 'preview-event-body');
+        const gateName = snapshot.gate === 'repeat' ? 'Re-entry interruption · ' : snapshot.gate === 'entry' ? 'Entry delay · ' : '';
+        event.append(el('strong', '', eventText(row.label)), el('p', '', `${gateName}${stateText(snapshot)}`),
+          el('p', 'muted', `Time counted: ${duration(snapshot.countedMinutes)} · ${limitText(snapshot)}`));
+        const timers = timerText(snapshot, row, siteId, siteName);
+        if (timers) event.append(el('p', 'muted', timers));
+        const warning = warningText(snapshot, row.time);
+        if (warning) event.append(el('p', 'preview-warning', warning));
+        const balances = snapshot.budgets.filter(rule => budgetApplies(snapshot,rule)).map(rule => `${rule.name}: ${duration(rule.balance)}`);
+        if (balances.length) event.append(el('p', 'preview-trace-balances', balances.join(' · ')));
+        const predicted = nextAccess(snapshot);
+        if (predicted) event.append(el('p', '', predicted));
+        if (snapshot.departure) event.append(el('p', '', revisitText(snapshot.departure,row.time)));
+        item.append(event);
+        batch.append(item);
+      }
+      list.replaceChildren(batch);
     }
-    return list;
+    if (rows.length <= timelinePageSize) {
+      showRows(0, rows.length);
+      return list;
+    }
+    const wrapper = el('div', 'stack');
+    const controls = el('div', 'preview-controls preview-timeline-pagination');
+    const earlier = el('button', '', 'Earlier events'), later = el('button', '', 'Later events');
+    earlier.type = later.type = 'button';
+    const status = el('span', 'muted');
+    status.setAttribute('role', 'status');
+    let start = 0;
+    function showPage(offset) {
+      start = offset;
+      const end = Math.min(start + timelinePageSize, rows.length);
+      showRows(start, end);
+      earlier.disabled = start === 0;
+      later.disabled = end === rows.length;
+      status.textContent = `Events ${start + 1}–${end} of ${rows.length}`;
+    }
+    earlier.addEventListener('click', () => {
+      showPage(start - timelinePageSize);
+      if (earlier.disabled) later.focus();
+    });
+    later.addEventListener('click', () => {
+      showPage(start + timelinePageSize);
+      if (later.disabled) earlier.focus();
+    });
+    controls.append(earlier, later, status);
+    wrapper.append(list, controls);
+    showPage(0);
+    return wrapper;
   }
   const timeline = section('Timeline', 'Simulated events aren’t saved in configuration history.');
-  timeline.append(el('h4', '', 'Draft timeline'), trace(currentRun));
+  timeline.append(el('h4', '', 'Draft timeline'), trace(currentRun,name));
   if (savedRun) {
     const details = el('details');
     details.open = scenario.savedTimelineOpen ?? false;
-    details.addEventListener('toggle', () => { scenario.savedTimelineOpen = details.open; });
-    details.append(el('summary', '', 'Compare saved timeline'), trace(savedRun));
+    const showSaved = () => {
+      if (details.open && details.childElementCount === 1) details.append(trace(savedRun,savedSite?.name ?? name));
+    };
+    details.addEventListener('toggle', () => {
+      if (!root.contains(details)) return;
+      scenario.savedTimelineOpen = details.open;
+      showSaved();
+    });
+    details.append(el('summary', '', 'Compare saved timeline'));
+    showSaved();
     timeline.append(details);
   }
   page.append(timeline);

@@ -34,10 +34,9 @@ function syntheticPolicy(options, archive, set, general, managed, managedKeys) {
   return policy;
 }
 
-function materialize(policy) {
+function materialize(policy, name) {
   const p = policy, g = p.general;
   const id = legacyRuleId(p.timerId), siteId = legacySiteId(p.timerId);
-  const name = p.setName || `Block Set ${p.set}`;
   const tokens = [...new Set(p.sites.trim().split(/\s+/).filter(token => token && !token.startsWith('#')))];
   const prefixed = prefix => tokens.filter(token => token.startsWith(prefix)).map(token => token.slice(1));
   const basis = p.countAudio ? (p.countFocus ? 'focused-audio' : 'audio') : p.countFocus ? 'focused' : 'open';
@@ -131,10 +130,11 @@ export function compileInstalledRules(config, options=config.legacy?.options, ma
     if (!p.timerId) p.timerId = `00000000-0000-4000-8000-${String(set).padStart(12,'0')}`;
     const id = legacyRuleId(p.timerId);
     if (!p.managed && (ids.has(id) || converted.has(id))) continue;
-    const meaningful = p.setName || p.sites || p.sitesURL || p.regexpBlock || p.blockRE || p.referRE || p.times ||
+    const named = p.setName.trim() !== '';
+    const meaningful = named || p.sites || p.sitesURL || p.regexpBlock || p.blockRE || p.referRE || p.times ||
       p.limitMins || p.limitPeriod || PAGE_FLAGS.some(key=>p[key]);
     if (!managed.has(set) && !archived.has(set) && !meaningful) continue;
-    const {site,rule} = materialize(p);
+    const {site,rule} = materialize(p,named ? p.setName : `Block Set ${set}`);
     if (p.managed && (ids.has(id) || owners.has(id) && owners.get(id)!==set)) {
       const base=`${id}-managed-${set}`;
       rule.id=base;

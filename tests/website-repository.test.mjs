@@ -617,36 +617,48 @@ test('schema1 retired Advanced Statistics use their owning version’s offset, n
   assert.deepEqual(p.checkpoint().statistics[id],{start:at(8,15),total});
 });
 
-for(const [description,restarted,removed] of [
-  ['Restart All',true,false],
-  ['an unused Advanced set in a cleared slot',false,false],
-  ['an unused Advanced set whose slot was removed',false,true],
-  ['Restart All before removing a cleared slot',true,true]
+for(const [description,restarted,removedAt,clockOffset='60',currentOffset=clockOffset] of [
+  ['Restart All',true],
+  ['an unused Advanced set in a cleared slot',false],
+  ['an unused Advanced set whose slot was removed',false,at(10)],
+  ['Restart All before removing a cleared slot',true,at(10,4)],
+  ['an unused Advanced set whose cleared slot was removed later',false,at(11)],
+  ['Restart All after turning off a negative clock offset',true,null,'-60',''],
+  ['an unused Advanced set after turning off a positive clock offset',false,null,'60','']
 ]) test(`schema1 retired Statistics keep the start of ${description}`,async()=>{
-  const createdAt=at(9,55),clearedAt=at(10),shift=60*60_000,wallStart=restarted?at(10,2,7)+345:createdAt;
-  const original=migrateLegacy({numSets:'2',clockOffset:'60',sites2:'cleared.example',activeBlock2:true,
+  const createdAt=at(9,55),clearedAt=at(10),wallStart=restarted?at(10,2,7)+345:createdAt;
+  const shift=Number(clockOffset)*60_000,physicalShift=Number(currentOffset)*60_000;
+  const original=migrateLegacy({numSets:'2',clockOffset,sites2:'cleared.example',activeBlock2:true,
     closeTab2:true,days2:days,times2:'0000-0100'},{now:createdAt}).config;
   const {timerId1,timerId2}=original.legacy.options;
-  const cleared=migrateLegacy({numSets:'2',timerId1,timerId2,clockOffset:'60'},{now:clearedAt}).config;
-  const current=removed?migrateLegacy({numSets:'1',timerId1,clockOffset:'60'},{now:clearedAt}).config:cleared;
+  const cleared=migrateLegacy({numSets:'2',timerId1,timerId2,clockOffset},{now:clearedAt}).config;
+  const changedAt=removedAt ?? (currentOffset!==clockOffset?at(10,1):clearedAt);
+  const current=removedAt?migrateLegacy({numSets:'1',timerId1,clockOffset:currentOffset},{now:changedAt}).config:
+    currentOffset===clockOffset?cleared:migrateLegacy({...cleared.legacy.options,clockOffset:currentOffset},{now:changedAt}).config;
   const id=ruleId(original,2),checkpoint=createEngine(current,{start:clearedAt}).checkpoint();
   const retired={[id]:{config:{sites:[],rules:[{id,legacySet:2,members:[],kind:'block'}]},checkpoint:{
     ...checkpoint,statistics:{[id]:{start:wallStart+(restarted?0:shift),total:0}}
   }}};
   // Removing slot 2 leaves these old keys in storage, outside numSets.
-  const physical={...current.legacy.options,timerId2,timedata2:[Math.floor((wallStart+shift)/1000),0,0,0,0,0,0,0,0]};
+  const physical={...current.legacy.options,timerId2:timerId2.toUpperCase(),
+    timedata2:[Math.floor((wallStart+(restarted?physicalShift:shift))/1000),0,0,0,0,0,0,0,0]};
   const saved=previousProfile(current,checkpoint,retired),versions=saved[STATE].workspace.versions;
-  const clearedThenRemoved=removed && restarted;
-  versions[0].date=new Date(clearedThenRemoved?at(10,4):clearedAt).toISOString();
-  if(clearedThenRemoved) versions.unshift({
+  versions[0].date=new Date(changedAt).toISOString();
+  if(changedAt>clearedAt) versions.unshift({
     revision:6,date:new Date(clearedAt).toISOString(),summary:['Cleared Advanced set'],config:withCurrentAccess(cleared)
   });
   versions.unshift({
     revision:5,date:new Date(createdAt).toISOString(),summary:['Advanced set'],config:withCurrentAccess(original)
   });
-  await profile(current,saved,{readLegacyProfile:()=>physical});
-  const p=await profile(current,saved,{readLegacyProfile:()=>assert.fail('the upgraded row must not need the Classic slot')});
+  const currentTime=Math.max(start,changedAt+60_000);
+  const first=await profile(current,saved,{start:false,readLegacyProfile:()=>physical});
+  first.set(currentTime);
+  await first.repo.start();
+  const p=await profile(current,saved,{start:false,readLegacyProfile:()=>assert.fail('the upgraded row must not need the Classic slot')});
+  p.set(currentTime);
+  await p.repo.start();
   const [archived]=p.repo.retiredStatistics();
+  assert.equal(archived.id,id);
   assert.equal(archived.start-archived.clockShift,wallStart);
   assert.equal(archived.total,0);
   const draft=withCurrentAccess(p.repo.status(7,true).workspace.versions[0].config,p.repo.config());

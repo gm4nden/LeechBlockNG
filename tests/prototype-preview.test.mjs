@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {Worker} from 'node:worker_threads';
 import {savedBlockingRuleIds} from '../prototype/editor-locks.mjs';
 import {scenarioFor,detachSnapshot} from '../prototype/preview-scenario.mjs';
 import {createEngine, simulate} from '../prototype/simulation.mjs';
@@ -278,20 +280,23 @@ test('a projected close during Advanced grace does not open the requested URL',(
 
 test('a shared filter minimum follows the secondary tab after departure',()=>{
   const departureAt=new Date(2026,11,7,14).getTime(), start=departureAt-60_000;
-  const primary='https://example.com/primary', secondary='https://example.com/secondary';
-  const landing='https://landing.example/';
+  const primary='https://example.com/primary', landing='https://landing.example/';
   const schedule=(start,end)=>[{days:[1],start,end}];
   const nativeGate={...visit('native'),patterns:['example.com/primary']};
   for (const family of ['Advanced','native']) for (const destination of [null,'https://outside.example/',landing]) {
     const label=`${family} ${destination ?? 'close'}`, blockedUntil=departureAt+7*60_000;
+    // A redirect can establish contact with a shared set even when its
+    // source document has never matched that set.
+    const secondaryPattern=(destination===landing ? 'secondary.example' : 'example.com')+'/secondary';
+    const secondary='https://'+secondaryPattern;
     const minStartedAt=departureAt+(destination===landing ? 1 : 4)*60_000;
     const minUntil=minStartedAt+5*60_000;
     const sets=[{sites:'example.com/primary',times:'1359-1404'}];
     const sites=[nativeGate], rules=[block('native-gate',nativeGate.id,{schedule:schedule('13:59','14:07')})];
-    if (family==='Advanced') sets.push({sites:'example.com/secondary',times:'1400-1410',
+    if (family==='Advanced') sets.push({sites:secondaryPattern,times:'1400-1410',
       ...(destination ? {blockURL:destination} : {closeTab:true})});
     else {
-      sites.push({...visit('depart'),patterns:['example.com/secondary'],
+      sites.push({...visit('depart'),patterns:[secondaryPattern],
         blockAction:destination ? 'redirect' : 'close',redirectUrl:destination});
       rules.push(block('depart-rule','depart',{schedule:schedule('14:00','14:10')}));
     }
@@ -321,6 +326,108 @@ test('a shared filter minimum follows the secondary tab after departure',()=>{
       : {type:'close',site,tab:2}));
     live.advanceTo(minStartedAt,{sampled:false});
     assert.equal(live.snapshot()[filter].minBlockUntil,minUntil,label);
+  }
+});
+
+test('a secondary tab starts the shared filter minimum at its first successful automatic return',()=>{
+  const bandStart=new Date(2026,11,7,14).getTime(), start=bandStart-60_000, opening=bandStart+420_000;
+  const native={...visit('primary'),patterns:['example.com/primary']};
+  const schedule=[{days:[1],start:'13:59',end:'14:07'}];
+  for (const [retrySecs,redirectBand,returnedAfter] of [[90,'1400-1401',90],[17,'1400-1403',187]]) {
+    const cfg=withAdvanced([
+      {sites:'example.com/primary',times:'1359-1404'},
+      {sites:'example.com/secondary',times:redirectBand,blockURL:'https://outside.example/lb-custom',reloadSecs:String(retrySecs)},
+      {times:'1401-1405',applyFilter:true,minBlock:'5'},
+    ],[native],[block('primary-gate',native.id,{schedule})]);
+    const url='https://example.com/primary', filter=cfg.sites.find(site=>site.blockAction==='filter').id;
+    const returnedAt=bandStart+returnedAfter*1000, unfilteredAt=Math.max(opening,returnedAt+300_000);
+    const run=simulate(cfg,{start,visitSite:native.id,actions:[
+      {type:'open',site:native.id,url},
+      {type:'open',site:native.id,tab:'second',url:'https://example.com/secondary'},
+      {type:'advance',seconds:60},
+      {type:'advance',seconds:returnedAfter},
+      {type:'advance',seconds:540-returnedAfter},
+    ]});
+    assert.equal(run.timeline[2].visit.unfilteredTime,unfilteredAt);
+    const duringBreak=run.timeline.findLast(row=>row.time===bandStart);
+    assert.equal(duringBreak.visit.nextTime,opening);
+    assert.equal(duringBreak.visit.unfilteredTime,unfilteredAt);
+    assert.equal(run.timeline.findLast(row=>row.time===returnedAt).sites[filter].minBlockUntil,returnedAt+300_000);
+    assert.equal(run.visit.state,'allowed');
+  }
+});
+
+test('forecasting a permanent password gate does not run unrelated repeating waits',{timeout:5000},async t=>{
+  const password={blockURL:'password.html?$S&$U',passwordRequire:'3',passwordSetSpec:'sample'};
+  const delay={blockURL:'delayed.html?$S&$U',delaySecs:'5',delayCancel:false,delayAutoLoad:true};
+  const cfg=withAdvanced([
+    {sites:'gate.example',...password},
+    {sites:'first.example',delayAllowMins:'5',...delay},
+    {sites:'second.example',delayAllowMins:'10',...delay},
+    {sites:'redirect.example',blockURL:'https://away.example/',times:'0900-1700',activeBlock:false,minBlock:'5'},
+  ]);
+  const urls=['gate','first','second','redirect'].map(host=>`https://${host}.example/`);
+  const source=`
+    import {parentPort,workerData} from 'node:worker_threads';
+    const {createEngine}=await import(workerData.kernel);
+    const {cfg,urls,start}=workerData, ids=cfg.sites.map(site=>site.id);
+    const engine=createEngine(cfg,{start,requireGate:true});
+    engine.applyAll(ids.flatMap(site=>urls.map((url,index)=>({type:'open',site,tab:index+1,url,gated:true,waitGate:true}))));
+    parentPort.postMessage(engine.nextAccessTime(ids,{tabId:1}));
+  `;
+  const worker=new Worker(new URL('data:text/javascript,'+encodeURIComponent(source)),{workerData:{
+    kernel:new URL('../prototype/simulation.mjs',import.meta.url).href,cfg,urls,start:new Date(2026,11,7,18).getTime(),
+  }});
+  t.after(()=>worker.terminate());
+  const [opening]=await once(worker,'message',{signal:t.signal});
+  assert.equal(opening,null);
+});
+
+test('departing a blocked document re-arms a later navigation-only rule for the original page',()=>{
+  const url='https://example.com/', start=new Date(2026,11,7,13,59).getTime();
+  const native=visit('initial'), schedule=[{days:[1],start:'13:59',end:'14:00'}];
+  const cfg=withAdvanced([
+    {times:'1400-1402',blockURL:'about:blank'},
+    {times:'1400-1500',activeBlock:false},
+  ],[native],[block('initial-band',native.id,{schedule})]);
+  const opening=new Date(2026,11,7,15).getTime();
+  const run=simulate(cfg,{start,visitSite:native.id,actions:[
+    {type:'open',site:native.id,url},{type:'advance',seconds:60},
+    {type:'advance',seconds:3600},{type:'return',site:native.id},
+  ]});
+  assert.equal(run.timeline[1].visit.nextTime,opening);
+  assert.equal(run.timeline.findLast(row=>row.time===start+60_000).visit.departure.revisitTime,opening);
+  assert.equal(run.visit.state,'allowed');
+});
+
+test('a fresh request for a custom block token ignores another tab’s navigation eligibility',()=>{
+  const start=new Date(2026,11,7,13,59).getTime(), url='https://example.com/';
+  const cfg=withAdvanced([{sites:'example.com ~News',titleOnly:true,times:'1400-1500',activeBlock:false,
+    blockURL:'https://outside.example/lb-custom?keyword=$K'}]);
+  const [site]=cfg.sites, engine=createEngine(cfg,{start,requireGate:true});
+  engine.apply({type:'open',site:site.id,url,tab:2,title:'News'});
+  engine.advanceTo(start+360_000);
+  assert.equal(engine.snapshot()[site.id].state,'allowed');
+  assert.equal(engine.nextAccessTime([site.id],{revisit:{id:1,url,blockedSite:site.id,keyword:'News'}}),
+    new Date(2026,11,7,15).getTime());
+});
+
+test('Return forecasts preserve only a password admission still valid on the original page',()=>{
+  const start=new Date(2026,11,7,14,20).getTime(), url='https://example.com/article';
+  for (const [action,end,expected] of [['blank','14:22',120],['blank','14:31',null],['redirect','14:22',null]]) {
+    const site={...visit('departure'),blockAction:action,redirectUrl:'https://outside.example/'};
+    const schedule=[{days:[1],start:'14:21',end}];
+    const cfg=withAdvanced([{blockURL:'password.html?$S&$U',passwordRequire:'3',passwordSetSpec:'sample',delayAllowMins:'10'}],
+      [site],[block('departure-band',site.id,{schedule})]);
+    const password=cfg.sites.find(site=>site.blockAction==='password').id;
+    const run=simulate(cfg,{start,visitSite:site.id,actions:[
+      {type:'open',site:site.id,url},{type:'password',site:password,classicVerifiedSites:[password]},
+      {type:'advance',seconds:60},{type:'advance',seconds:end==='14:31'?600:60},{type:'return',site:site.id},
+    ]});
+    const departed=run.timeline.findLast(row=>row.time===start+60_000).visit;
+    assert.equal(departed.state,'departed');
+    assert.equal(departed.departure.revisitTime,expected==null ? null : start+expected*1000);
+    assert.equal(run.visit.state,expected==null ? 'blocked' : 'allowed');
   }
 });
 

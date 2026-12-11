@@ -884,6 +884,32 @@ test('preview uses the same Classic-significant non-HTTP host departures',()=>{
   assert.equal(engine.snapshot()[id].state,'waiting');
 });
 
+test('a redirect-loop gate forecasts from the destination that stays open',async t=>{
+  const a='https://first.example/',b='https://second.example/';
+  const {config:settings}=migrateLegacy(legacyOptions([
+    {sites:'second.example',times:'1401-1402',applyFilter:true,minBlock:'5'},
+    {sites:'second.example',times:'1402-1410',blockURL:'password.html?$S&$U',passwordRequire:'3',passwordSetSpec:'sample'},
+  ]),{source:'profile',now:start});
+  settings.sites.push({...site('first',['first.example']),blockAction:'redirect',redirectUrl:b},
+    {...site('second',['second.example']),blockAction:'redirect',redirectUrl:a});
+  const redirectBand = end => [{days:[0,1,2,3,4,5,6],start:'14:00',end}];
+  settings.rules.push({...block('first'),id:'first-redirect',allowPassword:false,schedule:redirectBand('24:00'),timer:undefined},
+    {...block('second'),id:'second-redirect',allowPassword:false,schedule:redirectBand('14:03'),timer:undefined});
+  const p=await liveFixture(t,settings,[tab(1,a)]);
+  await p.step(60);
+  if (p.url(1)===b) {
+    await p.go(1,b);
+    await p.flush();
+  }
+  assertGateTarget(p.url(1),b);
+  const gate=await p.gateAction(1,'status'), opening=start+240_000;
+  assert.equal(gate.state,'blocked');
+  assert.equal(gate.nextTime,opening);
+  for (let minute=0;minute<3;minute++) await p.step(60);
+  assert.equal(p.url(1),b);
+  assert.ok(p.messages.some(message=>message.id===1 && message.type==='website-filter' && message.filter));
+});
+
 test('imported passive delay waits for navigation while immediate scheduled delay still warns',async t=>{
   const passive='https://passive.example/',immediate='https://warning.example/';
   const saved=legacyOptions([

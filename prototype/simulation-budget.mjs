@@ -52,10 +52,11 @@ export class Budget {
     }
     if (this.method === 'anchored') {
       this.anchor = seed?.anchor != null ? toTime(seed.anchor) : this.spent > 0 ? start : null;
-      if (this.spent > 0 && seed?.anchor == null) this.seedNote = 'Known spend held until one full period from the preview start; first-use time is unknown.';
+      if (this.spent > 0 && seed?.anchor == null) this.seedNote = 'The original first-use time is unknown.';
       if (this.anchor != null && this.anchor + this.period <= start) {
         this.spent = 0;
         this.anchor = null;
+        this.seedNote = null;
       }
     }
     if (this.method === 'rolling') {
@@ -65,7 +66,7 @@ export class Budget {
       for (const [a, b] of history) if (b > a && b > start - this.period) this.record(Math.max(a, start - this.period), b);
       this.held = seed?.held !== undefined ? toMs(seed.held) : Math.max(0, this.spent - this.rollingSpent(start));
       this.heldUntil = this.held > 0 ? seed?.heldUntil ?? start + this.period : null;
-      if (this.held > 0) this.seedNote = 'Known spend without timestamps is held for one full rolling window. Exact release timing is unknown.';
+      if (this.heldUntil > start) this.seedNote = 'The exact timestamps of some earlier use are unknown.';
     }
     if (this.method === 'regen') {
       this.stock = Math.max(0, this.capacity - this.spent);
@@ -135,7 +136,10 @@ export class Budget {
       this.legacyTrackedCarry = this.capacity;
       this.legacyRolloverEnd = start + this.period;
     }
-    if (changed) this.spent = 0;
+    if (changed) {
+      this.spent = 0;
+      this.seedNote = null;
+    }
     this.legacyStart = start;
     this.reset = nextFixedReset(this.rule, time);
     return changed;
@@ -216,7 +220,7 @@ export class Budget {
     }
     if (budget.method === 'anchored') budget.anchor = checkpoint.spent > 0 ? time : null;
     if (budget.method === 'regen' || budget.method === 'scheduled') budget.stock = budget.capacity - checkpoint.spent;
-    budget.seedNote = 'Previous accounting changed; known consumption is carried forward conservatively.';
+    if (checkpoint.spent > 0 && budget.spent > 0) budget.seedNote ??= 'Known prior use was carried forward when this allowance changed.';
     return budget.checkpoint(time);
   }
 
@@ -426,6 +430,7 @@ export class Budget {
       } else {
         this.carry = this.rule.rollover ? Math.max(0, this.capacity - this.spent) : 0;
         this.spent = 0;
+        this.seedNote = null;
         this.reset = nextFixedReset(this.rule, wall);
         events.push('fixed reset');
       }
@@ -433,12 +438,14 @@ export class Budget {
     if (this.method === 'anchored' && this.anchor != null && time >= this.anchor + this.period) {
       this.anchor = null;
       this.spent = 0;
+      this.seedNote = null;
       events.push('first-use period expired');
     }
     if (this.method === 'rolling') {
       if (this.heldUntil != null && this.heldUntil <= time) {
         this.held = 0;
         this.heldUntil = null;
+        this.seedNote = null;
         events.push('seed debit released');
       }
       let discarded = 0;
@@ -480,6 +487,7 @@ export class Budget {
         ? following != null && following <= target ? this.capacity : Math.max(0, this.capacity - this.spent)
         : 0;
       this.spent = 0;
+      this.seedNote = null;
       this.reset = nextFixedReset(this.rule, target);
     } else if (this.method === 'scheduled') {
       if (this.grant && this.grant.time <= target) {
@@ -491,12 +499,15 @@ export class Budget {
 
   snapshot(time, active, earning) {
     const spent = this.spentAt(time);
+    const assumedDebitUntil = this.method === 'rolling' ? this.heldUntil
+      : this.method === 'anchored' && this.seedNote && this.anchor != null ? this.anchor + this.period : null;
     return {
       id: this.rule.id, name: this.rule.name, method: this.method, enabled: this.rule.enabled, active,
       spent: spent / MINUTE, balance: this.balance(time) / MINUTE,
       capacity: this.capacity / MINUTE,
       ...(this.method === 'fixed' && this.rule.legacyPeriod ? {carry: this.rule.rollover ? this.carry / MINUTE : 0} : {}),
       members: [...this.rule.members], seedNote: this.seedNote,
+      ...(assumedDebitUntil > time ? {assumedDebitUntil: this.wallTime(assumedDebitUntil)} : {}),
       nextTime: this.wallTime(this.nextIncrement(time, earning)), nextFiveTime: this.wallTime(this.timeForBalance(time, 5 * MINUTE, earning)),
       nextFullTime: this.wallTime(this.timeForBalance(time, this.capacity, earning)),
       nextGrant: this.grant ? {time: this.grant.time, amount: this.grant.amount / MINUTE, balance: Math.min(this.capacity, this.stock + this.grant.amount) / MINUTE} : null,

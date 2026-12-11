@@ -145,6 +145,48 @@ test('an overlapping automatic entry wait finishes under a physical hard gate', 
   assert.equal(run.visit.state, 'allowed');
 });
 
+for (const kind of ['entry','repeat']) test(`Preview completes a background-only ${kind} wait in focus without counting foreground use`, () => {
+  const config = {
+    sites: [site('a', {basis:'audio',tabScope:'background'})],
+    rules: [rule('wait', 'a', {kind, seconds:8, interval:0.1, waitSeconds:8, requireFocus:true,
+      autoStart:false, autoContinue:false})],
+  };
+  const focus = focused => ({type:'activity',site:'a',focused});
+  const click = {type:'click',site:'a'}, proceed = {type:'continue',site:'a'};
+  const initial = [{...open('a'),audio:true},advance(10)];
+  assert.equal(replay(config,'a',initial).visit.state,'allowed');
+  const waitAt = kind==='repeat' ? 16 : 10;
+  const run = replay(config,'a',[
+    ...initial,focus(false),...(kind==='repeat' ? [advance(6)] : []),
+    focus(true),advance(1),click,advance(3),focus(false),advance(4),
+    focus(true),advance(1),click,advance(8),advance(1),proceed,advance(10),focus(false),advance(5),
+  ]);
+  assert.equal(rowAt(run,waitAt).visit.state,'click');
+  assert.equal(rowAt(run,waitAt+1).visit.state,'waiting');
+  assert.equal(rowAt(run,waitAt+4).visit.state,'click');
+  assert.equal(rowAt(run,waitAt+17).visit.state,'continue');
+  assert.equal(rowAt(run,waitAt+18).visit.state,'allowed');
+  assert.equal(run.visit.state,'allowed');
+  assert.equal(run.sites.a.countedMinutes,(kind==='repeat' ? 11 : 5)/60);
+});
+
+test('a focused Preview wait does not extend a background-only Close into the foreground', () => {
+  const config = {
+    sites: [site('a', {tabScope:'background',blockAction:'close'})],
+    rules: [
+      rule('wait', 'a', {kind:'entry',seconds:40,requireFocus:true,autoStart:false,autoContinue:true}),
+      rule('close', 'a', {schedule:[{days:[1],start:'13:01',end:'24:00'}]}),
+    ],
+  };
+  const run = replay(config,'a',[
+    {...open('a'),focused:false},{type:'activity',site:'a',focused:true},{type:'click',site:'a'},
+    advance(40),advance(1),{type:'activity',site:'a',focused:false},
+  ]);
+  assert.equal(rowAt(run,30).visit.state,'waiting');
+  assert.equal(rowAt(run,40).visit.state,'allowed');
+  assert.equal(run.visit.state,'closed','Close starts applying again when the tab goes to the background');
+});
+
 test('redirect and blank pages stay away beyond release until Return starts a fresh entry wait', () => {
   for (const [blockAction,url] of [['redirect',outside], ['blank','about:blank']]) {
     const config = overlappingWait({blockAction, redirectUrl:outside});
@@ -158,6 +200,7 @@ test('redirect and blank pages stay away beyond release until Return starts a fr
       assert.equal(visit.url, url);
       assert.equal(visit.departure.from, target);
       assert.equal(visit.departure.revisitTime, start + 30_000);
+      assert.deepEqual(visit.departure.returnWait,{kind:'entry',seconds:10,autoStart:true,autoContinue:true,requireFocus:false});
       assert.equal(visit.departure.retryTime, null);
       assert.equal(visit.response.action, blockAction);
       assert.equal(sites.entry.matchedTabCount, 0);
@@ -172,6 +215,18 @@ test('redirect and blank pages stay away beyond release until Return starts a fr
     assert.equal(run.visit.state, 'allowed');
     assert.equal(run.sites.entry.countedMinutes, 1 / 60);
   }
+});
+
+test('Return forecasts only the entry requirement active at the hard opening', () => {
+  const config = overlappingWait({blockAction:'blank'});
+  const entry = config.rules[1];
+  Object.assign(entry,{autoStart:false,autoContinue:false,requireFocus:true,
+    schedule:[{days:[1],start:'13:01',end:'13:02'}]});
+  const run = replay(config,'hard',[open('hard'),advance(30),{type:'return',site:'hard'}]);
+  assert.deepEqual(rowAt(run,0).visit.departure.returnWait,{kind:'entry',seconds:10,autoStart:false,autoContinue:false,requireFocus:true});
+  assert.equal(run.visit.state,'click');
+  entry.schedule = config.rules[0].schedule;
+  assert.equal(replay(config,'hard',[open('hard')]).visit.departure.returnWait,undefined);
 });
 
 test('Preview matches and accounts for the redirect destination independently of the saved visit', () => {
@@ -258,6 +313,51 @@ test('custom page retries recheck a still-active block and stop on replacement o
   assert.equal(gated.visit.state,'blocked');
   assert.equal(gated.visit.url,custom);
   assert.equal(gated.visit.departure.retryTime,null);
+});
+
+test('a local file stays offsite after a custom retry deadline until the user reopens it', () => {
+  const file = 'file:///tmp/notes.html', custom = outside+'lb-custom';
+  const config = retainedClassic({sites1:'FILE',times1:'1300-1301',blockURL1:custom,reloadSecs1:'5'});
+  const run = replay(config,classicSite,[advance(27),open(classicSite,file),advance(8),{type:'return',site:classicSite},advance(2)]);
+  const away = run.timeline.find(row=>row.time === start+35_000);
+  assert.equal(away.visit.url,custom);
+  assert.equal(away.visit.departure.retryTime,null);
+  assert.equal(away.visit.departure.manualFileReturn,true);
+  assert.equal(away.sites[classicSite].countedMinutes,0);
+  assert.equal(run.visit.url,file);
+  assert.equal(run.sites[classicSite].countedMinutes,2/60);
+});
+
+test('Preview groups identical retries without drifting off the timer or skipping a release', () => {
+  const custom = outside+'lb-custom';
+  const config = retainedClassic({times1:'0000-2400',blockURL1:custom,reloadSecs1:'1'});
+  const day = replay(config,classicSite,[open(classicSite),advance(86400)]);
+  assert.equal(day.visit.url,custom);
+  assert.equal(day.visit.departure.retryTime,start+86_401_000);
+  assert.equal(day.sites[classicSite].countedMinutes,0);
+  assert.ok(day.timeline.length < 20,'identical retries must not generate a day of one-second snapshots');
+  const staggered = replay(config,classicSite,[open(classicSite),advance(.5),{...open(classicSite),tab:'other'},advance(3600)]);
+  assert.ok(staggered.timeline.length < 20,'staggered retries must not keep waking each other');
+  assert.equal(staggered.visit.departure.retryTime,start+3_601_000);
+  Object.assign(config.legacy.options,{times1:'1300-1301',reloadSecs1:'7'});
+  const run = replay(config,classicSite,[open(classicSite),advance(38)]);
+  assert.equal(rowAt(run,30).visit.departure.retryTime,start+35_000);
+  assert.equal(rowAt(run,35).visit.url,target);
+  assert.equal(run.sites[classicSite].countedMinutes,3/60);
+});
+
+test('a fresh activity sample or balance change can end a recurring redirect', () => {
+  const custom = outside+'lb-custom';
+  const config = retainedClassic({times1:'0000-2400',activeTabMode1:'1',blockURL1:custom,reloadSecs1:'2'});
+  const away = replay(config,classicSite,[open(classicSite),advance(15),{type:'activity',focused:false},advance(2)]);
+  assert.equal(rowAt(away,15).visit.departure.retryTime,start+16_000);
+  assert.equal(away.visit.url,target);
+  config.sites.push(site('break',{patterns:['outside.test']}));
+  config.rules.push(rule('limit','break',{kind:'budget',method:'fixed',amount:1,period:120}));
+  const capped = replay(config,classicSite,[open(classicSite),advance(90)]);
+  assert.equal(rowAt(capped,60).visit.state,'blocked');
+  assert.equal(capped.visit.departure.retryTime,null);
+  assert.equal(capped.sites.break.countedMinutes,1);
 });
 
 test('ordinary redirects do not gain a custom page timer from the host or fragment', () => {

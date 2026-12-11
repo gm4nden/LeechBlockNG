@@ -191,7 +191,10 @@ test('T9: seeded exact rolling history and conservative unknown history survive 
   const unknown = run(c, [advance(15)], {seeds: {roll: {spent: 10.5}}});
   assert.equal(unknown.sites.yt.budgets[0].spent, 10.5);
   assert.equal(unknown.sites.yt.budgets[0].nextTime, clock('15:10'));
-  assert.match(unknown.sites.yt.budgets[0].seedNote, /timestamps/);
+  assert.equal(unknown.sites.yt.budgets[0].assumedDebitUntil, clock('15:10'));
+  assert.equal(exact.sites.yt.budgets[0].assumedDebitUntil, undefined);
+  const released = run(c, [advance(180)], {seeds: {roll: {spent: 10.5}}});
+  assert.equal(released.sites.yt.budgets[0].assumedDebitUntil, undefined);
 });
 
 test('S1/S3: time band schedules apply and count independently, daily keeps earlier usage', () => {
