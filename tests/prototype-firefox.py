@@ -647,7 +647,12 @@ def preview_parity(browser, url):
     browser.navigate(url+'test-blocklist.txt')
     rendered=browser.execute_async_script("""
       const done=arguments[0], module=file=>import(new URL(file,document.baseURI).href);
-      Promise.all([module('preview.mjs'),module('installed-rules.mjs')])
+      const styles=new Promise((resolve,reject)=>{
+        const link=document.createElement('link');
+        link.rel='stylesheet'; link.href='preview.css'; link.onload=resolve; link.onerror=()=>reject(Error('Preview stylesheet failed to load'));
+        document.head.append(link);
+      });
+      Promise.all([module('preview.mjs'),module('installed-rules.mjs'),styles])
         .then(([{renderPreview},{compileInstalledRules}])=>{
           const days=[0,1,2,3,4,5,6], always=[{days,start:'00:00',end:'24:00'}];
           const until=end=>[{days:[1],start:'14:00',end}];
@@ -667,7 +672,9 @@ def preview_parity(browser, url):
           mount('later-opening','hard',{sites:[sites[0]],rules:[rule('hard',until('14:50'))]},
             {sites:[sites[0]],rules:[hard]});
           const quota={...site('limited'),blockAction:'block'};
-          mount('quota','limited',{sites:[quota],rules:[rule('limited',always,{allowOverride:true})],classicGeneral:{orln:1,orlp:3600}});
+          const limited={sites:[quota],rules:[rule('limited',always,{allowOverride:true})]};
+          mount('quota','limited',{...limited,classicGeneral:{orln:1,orlp:3600,orm:'5'}},
+            {...limited,classicGeneral:{orln:1,orlp:3600,orm:'9'}});
           mount('local-file','local',{sites:[{...site('local','filter'),patterns:[],legacyMatch:true,regexBlock:'.*'}],rules:[rule('local',always)]});
           mount('waits','manual',{sites:[site('manual'),site('auto')],
             rules:[rule('manual',always,{kind:'entry',seconds:3,autoStart:false,autoContinue:true}),
@@ -708,6 +715,9 @@ def preview_parity(browser, url):
     assert css('#blank-response [aria-label="Simulated blank page"]')
     assert not browser.find_elements(By.CSS_SELECTOR,'#blank-response [data-preview-control=password-submit]')
     css('#blank-response [data-preview-control=advance-10m]').click()
+    assert css('#blank-response [aria-label="Simulated blank page"]').is_displayed()
+    assert not browser.find_elements(By.CSS_SELECTOR,'#blank-response [data-preview-control=password-submit]')
+    css('#blank-response [data-preview-control=return]').click()
     assert css('#blank-response [data-preview-control=password-submit]').is_displayed()
     assert 'Start the 20-second entry wait' in text('#waits .preview-gate-title')
     css('#waits [data-preview-control=start-wait]').click()
@@ -734,7 +744,8 @@ def preview_parity(browser, url):
     assert 'file:///lb-custom.html' in text('#local-file .preview-page')
     css('#quota [data-preview-detail=timed-access] > summary').click()
     css('#quota [data-preview-control=timer-override]').click()
-    assert 'Temporary override active until' in text('#quota [data-preview-detail=timed-access]')
+    timer=text('#quota [data-preview-detail=timed-access]')
+    assert local_time(25) in timer and 'Draft: Temporary override for 5 min' in timer and 'Saved: Temporary override for 9 min' in timer, timer
     css('#quota [data-preview-control=timer-cancel]').click()
     css('#quota [data-preview-control=timer-override]').click()
     message=text('#quota [data-preview-detail=timed-access]')

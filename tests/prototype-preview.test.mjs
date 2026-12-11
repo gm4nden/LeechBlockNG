@@ -215,6 +215,49 @@ test('a future Advanced filter minimum changes Preview and live access forecasts
   }
 });
 
+test('an automatic Advanced delay hands the tab to the next filter at completion, not at schedule end',()=>{
+  const native=visit('native'), start=new Date(2026,11,7,14).getTime();
+  const opening=start+7*60_000;
+  const cfg=withAdvanced([
+    {times:'1400-1405',blockURL:'delayed.html?$S&$U',delaySecs:'60',delayCancel:false,delayAutoLoad:true},
+    {times:'1400-1406',applyFilter:true,minBlock:'5'},
+  ],[native],[block('native-gate',native.id,{schedule:[{days:[1],start:'14:00',end:'14:07'}]})]);
+  const filter=cfg.sites.find(site=>site.blockAction==='filter').id;
+  for (const path of ['/article','/lb-custom']) {
+    const {timeline,visit:result}=simulate(cfg,{start,visitSite:native.id,actions:[
+      {type:'open',site:native.id,url:'https://example.com'+path,focused:true},
+      {type:'advance',seconds:60},{type:'advance',seconds:360},
+    ]});
+    assert.equal(timeline[1].visit.nextTime,opening,path);
+    assert.equal(timeline[1].visit.unfilteredTime,opening,path);
+    assert.equal(timeline[1].sites[filter].minBlockUntil,null,path);
+    assert.equal(timeline.find(row=>row.time===start+60_000).sites[filter].minBlockUntil,start+360_000,path);
+    assert.equal(result.state,'allowed',path);
+  }
+});
+
+test('another tab can start the Advanced filter minimum while the queried tab waits',()=>{
+  const native=visit('native'), bandStart=new Date(2026,11,7,14).getTime();
+  const start=bandStart-60_000, opening=bandStart+7*60_000;
+  const cfg=withAdvanced([
+    {sites:'example.com/delayed',times:'1400-1405',blockURL:'delayed.html?$S&$U',delaySecs:'240',delayCancel:false,delayAutoLoad:true},
+    {times:'1400-1405',applyFilter:true,minBlock:'5'},
+  ],[native],[block('native-gate',native.id,{schedule:[{days:[1],start:'13:59',end:'14:07'}]})]);
+  const filter=cfg.sites.find(site=>site.blockAction==='filter').id;
+  const {timeline,visit:result}=simulate(cfg,{start,visitSite:native.id,actions:[
+    {type:'open',site:native.id,url:'https://example.com/delayed',focused:true},
+    {type:'open',site:native.id,tab:'second',url:'https://example.com/other'},
+    {type:'advance',seconds:300},{type:'advance',seconds:180},
+  ]});
+  assert.equal(timeline[1].visit.unfilteredTime,bandStart+9*60_000);
+  assert.equal(timeline[2].sites[filter].minBlockUntil,null,'neither tab has started the minimum yet');
+  assert.equal(timeline[2].visit.nextTime,opening);
+  assert.equal(timeline[2].visit.unfilteredTime,opening);
+  assert.equal(timeline.find(row=>row.time===bandStart).sites[filter].minBlockUntil,bandStart+5*60_000);
+  assert.equal(timeline.find(row=>row.time===bandStart+4*60_000).sites[filter].minBlockUntil,bandStart+5*60_000);
+  assert.equal(result.state,'allowed');
+});
+
 test('an Advanced filter bypassed for its entire band never starts a forecast minimum',()=>{
   const native=visit('native');
   const cfg=withAdvanced([{times:'1430-1431',applyFilter:true,minBlock:'10',allowOverride:true}],[native],
@@ -227,17 +270,27 @@ test('an Advanced filter bypassed for its entire band never starts a forecast mi
   assert.equal(engine.nextAccessTime(ids,{includeFilters:true,tabId:1}),opening);
 });
 
-test('the filter forecast carries the weekly minimum through a distant lockdown release',()=>{
+test('a distant lockdown release remains known across the US Eastern spring clock change',t=>{
+  const previousTZ=process.env.TZ;
+  process.env.TZ='America/New_York';
+  t.after(()=>{
+    if (previousTZ === undefined) delete process.env.TZ;
+    else process.env.TZ=previousTZ;
+  });
   const native=visit('native');
   const cfg=withAdvanced([{times:'1430-1431',applyFilter:true,minBlock:'10'}],[native],
     [block('native-gate',native.id,{schedule:[]})]);
-  const start=new Date(2026,11,7,14,20).getTime(), opening=new Date(2027,0,11,14,35).getTime();
-  const engine=createEngine(cfg,{start,requireGate:true});
-  const ids=cfg.sites.map(site=>site.id);
-  engine.applyAll(ids.map(site=>({type:'open',site,tab:1,url:'https://example.com/',gated:true})));
-  engine.apply({type:'lockdown',site:native.id,minutes:(opening-start)/60_000});
-  assert.equal(engine.nextAccessTime(ids,{tabId:1}),opening);
-  assert.equal(engine.nextAccessTime(ids,{tabId:1,includeFilters:true}),opening+5*60_000);
+  const start=Date.parse('2026-02-01T14:20:00-05:00');
+  const ids=cfg.sites.map(site=>site.id), filter=cfg.sites.find(site=>site.blockAction==='filter').id;
+  const unfiltered=Date.parse('2026-04-01T14:40:00-04:00');
+  for (const opening of [Date.parse('2026-04-01T14:35:00-04:00'),Date.parse('2026-04-01T15:00:00-04:00')]) {
+    const engine=createEngine(cfg,{start,requireGate:true});
+    engine.applyAll(ids.map(site=>({type:'open',site,tab:1,url:'https://example.com/',gated:true,waitGate:true})));
+    engine.apply({type:'lockdown',site:native.id,minutes:(opening-start)/60_000});
+    assert.equal(engine.nextAccessTime(ids,{tabId:1}),opening);
+    assert.equal(engine.nextAccessTime(ids,{tabId:1,includeFilters:true}),Math.max(opening,unfiltered));
+    assert.equal(engine.nextAccessTime(ids,{tabId:1,filterGates:new Set([filter])}),Math.max(opening,unfiltered));
+  }
 });
 
 test('an uninterrupted visit does not owe a second navigation-only band in its opening forecast',()=>{

@@ -134,6 +134,23 @@ test('a shorter override replaces the current expiry, but a denied request canno
   assert.equal(run.sites.a.state,'blocked');
 });
 
+test('under saved and draft rules a global override uses each configured duration, not the selected site', () => {
+  const saved = {sites:[website()],rules:[rule('flex','block',{allowOverride:true})],classicGeneral:{orm:'5'}};
+  const draft = {...saved,sites:[...saved.sites,website('new')],classicGeneral:{orm:'9'}};
+  const steps = [open({url:'https://a.example/'},'new'),action('override',{minutes:15},'new')];
+  const run = (config, ...extra) => simulate(config,{start:baseStart,visitSite:'new',actions:[...steps,...extra]});
+  for (const [config,minutes] of [[saved,5],[draft,9]]) {
+    const initial = run(config);
+    assert.equal(initial.visit.state,'allowed');
+    assert.equal(initial.sites.a.overrideUntil,clock('13:00:00')+minutes*60000);
+    assert.match(initial.timeline.at(-1).notice,new RegExp(`override for ${minutes} min`));
+    assert.equal(run(config,action('cancel-override',{},'new')).visit.state,'blocked');
+  }
+  assert.equal(run(saved,advance(5)).visit.state,'blocked');
+  assert.equal(run(draft,advance(5)).visit.state,'allowed');
+  assert.equal(run(draft,advance(9)).visit.state,'blocked');
+});
+
 test('a refused file redirect falls back to the block page and keeps overlapping password admission available', () => {
   const options={numSets:'1',timerId1:'99999999-9999-4999-8999-000000000001',sites1:'a.example',
     days1:Array(7).fill(true),times1:'0000-2400',activeBlock1:true,blockURL1:'file:///break.html'};

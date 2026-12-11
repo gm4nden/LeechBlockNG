@@ -211,7 +211,9 @@ test('saved scan and persistence intervals do not postpone a known deadline or a
     for(let i=0;i<seconds;i++) {f.step(1000);t.mock.timers.tick(1000);await new Promise(setImmediate);}
   }
   await tick(4);
-  assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'),'three-second restriction must not wait for the five-second tab scan');
+  // Gate proof hashing is asynchronous. Wait for the actual tab update
+  // without advancing the fake clock to the five-second discovery scan.
+  await t.waitFor(()=>assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'),'expected a gate before the next discovery scan'));
   assert.equal(scans,initialScans);assert.equal(writes.length,initialWrites);
   await tick(1);assert.equal(scans,initialScans+1);
   await tick(2);assert.equal(writes.length,initialWrites+1);
@@ -234,7 +236,7 @@ test('a one-second heartbeat delivers the pending gate when an inactive-earned a
   assert.equal(f.tabs.get(1).url,original);
   f.step(1000);
   t.mock.timers.tick(1000);
-  await new Promise(setImmediate);
+  await t.waitFor(()=>assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#')));
   assert.equal((await f.gateAction(1,'status'))?.state,'blocked');
   assert.equal(live.snapshot().usage.budgets[0].balance,0);
 });
@@ -295,7 +297,7 @@ test('an observed audible tab is physically blocked at its deadline before a sta
       t.mock.timers.tick(1000);
       await new Promise(setImmediate);
     }
-    assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
+    await t.waitFor(()=>assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'),'the stalled scan must not hold up the gate'));
     assert.deepEqual(paused,[1]);
     assert.equal(live.checkpoint().budgets.usage.spent,2000);
   } finally { release.resolve(); }
@@ -533,6 +535,61 @@ test('an unavailable filter that has fallen back to a navigation gate remains in
   assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
   assert.equal(f.tabs.get(2).url,sharedURL);
   f.step(60*minute);await live.flush();
+  assert.equal(f.tabs.get(1).url,sharedURL);
+});
+
+test('a navigation-only filter renews across two bands when its minimum bridges their gap',async t=>{
+  const cfg=overlapConfig([rule('hard','block',{schedule:[band('14:02','14:13')]})]);
+  cfg.legacy={sets:[1],options:{numSets:'1',sites1:'shared.example',days1:Array(7).fill(true),
+    activeBlock1:false,applyFilter1:true,waitSecs1:'10',minBlock1:'5',times1:'1400-1406,1407-1412'}};
+  const f=clockFixture(time('13:59'),['https://away.example/','https://away.example/']);
+  f.browser.tabs.sendMessage=async(id,message)=>id===2 && message.type==='website-filter'?{accepted:true}:undefined;
+  const live=createEnforcement(f.browser,f.options);
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+
+  f.step(minute);
+  f.navigate(1,sharedURL);
+  f.navigate(2,sharedURL);
+  await live.flush();
+  assert.equal(f.tabs.get(1).url,sharedURL,'the initial post-load grace has not elapsed');
+  f.step(10_000);await live.flush();
+  assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
+  assert.equal(f.tabs.get(2).url,sharedURL);
+  const release=time('14:15:10');
+  assert.equal((await f.gateAction(1,'status')).nextTime,release,'the initial forecast spans both bands');
+
+  f.step(110_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).nextTime,release);
+  const supported=await f.gateAction(2,'status');
+  assert.equal(supported.nextTime,time('14:13'));
+  assert.equal(supported.filterMayDelayAccess,true);
+  f.step(11*minute);await live.flush();
+  assert.equal(f.tabs.get(2).url,sharedURL);
+  assert.equal((await f.gateAction(1,'status')).nextTime,release,'the second band has renewed the same obligation');
+  f.step(129_000);await live.flush();
+  assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
+  f.step(1000);await live.flush();
+  assert.equal(f.tabs.get(1).url,sharedURL);
+});
+
+test('a running Advanced wait can hand ownership to a filter before the native gate opens',async t=>{
+  const cfg=overlapConfig([rule('hard','block',{schedule:[band('14:00','14:07')]})]);
+  cfg.legacy={sets:[1,2],options:{numSets:'2',sites1:'shared.example',sites2:'shared.example',
+    days1:Array(7).fill(true),days2:Array(7).fill(true),activeBlock1:true,activeBlock2:true,
+    times1:'1400-1405',blockURL1:'delayed.html?$S&$U',delaySecs1:'60',delayCancel1:false,delayAutoLoad1:true,
+    times2:'1400-1406',applyFilter2:true,minBlock2:'5'}};
+  const f=clockFixture(time('14:00'),[sharedURL]), live=createEnforcement(f.browser,f.options);
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  await live.flush();
+  const initial=await f.gateAction(1,'status');
+  assert.equal(initial.nextTime,time('14:07'));
+  assert.equal(initial.filterMayDelayAccess,false,'the filter minimum expires at 14:06, not 14:10');
+  f.step(minute);await live.flush();
+  const filter=Object.values(live.snapshot()).find(view=>view.blockAction==='filter');
+  assert.equal(filter.minBlockUntil,time('14:06'));
+  f.step(6*minute);await live.flush();
   assert.equal(f.tabs.get(1).url,sharedURL);
 });
 

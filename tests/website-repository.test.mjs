@@ -561,6 +561,38 @@ test('a schema1 Classic-only archive restores its saved allowance and Statistics
   assert.deepEqual(p.checkpoint().statistics[id],statistics);
 });
 
+test('schema1 upgrades an exhausted converted hourly allowance after a +15-minute Advanced clock handoff',async()=>{
+  const original=migrateLegacy({numSets:'1',sites1:'hourly.example',activeBlock1:true,days1:days,
+    limitMins1:'10',limitPeriod1:'3600',rollover1:true},{now:start}).config;
+  const [rule]=original.rules, {id}=rule, lifetime=legacyFixedStart({period:60},start)-86_400_000;
+  const native=createEngine({...original,legacy:undefined},{start,seeds:{
+    [id]:{statistics:{start:lifetime,total:900_000},spent:10,carry:0,trackedCarry:0}
+  }}).checkpoint();
+  const shift=15*60_000;
+  const advanced=migrateLegacy({...original.legacy.options,clockOffset:'15'},{now:start}).config;
+  const currentPeriod=legacyFixedStart({period:60,classicClockShift:shift},start);
+  // The hybrid writer kept the retired native checkpoint on its old clock
+  // but projected the reached debit into the new Classic period.
+  const retired={[id]:{config:{sites:original.sites.map(({id,basis})=>({id,basis})),rules:[rule]},
+    checkpoint:{...native,sites:{}}}};
+  const physical={...advanced.legacy.options,timedata1:[lifetime/1000,900,(currentPeriod+shift)/1000,600,0,0,0,
+    (currentPeriod+shift)/1000+3600,0]};
+  const saved=previousProfile(advanced,native,retired);
+  saved[STATE].workspace.versions.unshift({
+    revision:6,date:new Date(start-60_000).toISOString(),summary:['Converted hourly allowance'],config:withCurrentAccess(original)
+  });
+  const p=await profile(advanced,saved,{readLegacyProfile:()=>physical});
+  const [installed]=p.repo.effectiveConfig().rules;
+  assert.equal(saved[STATE].schema,2);
+  assert.equal(p.checkpoint().budgets[id].spent,600_000);
+  assert.equal(p.checkpoint().budgets[id].balance,0);
+  assert.equal(p.checkpoint().budgets[id].reset,currentPeriod+3_600_000);
+  p.open(installed,'https://hourly.example/');
+  assert.equal(p.snapshot()[installed.members[0]].state,'blocked');
+  p.advance(currentPeriod+3_600_000);
+  assert.equal(p.snapshot()[installed.members[0]].state,'allowed');
+});
+
 test('schema1 retired Advanced Statistics use their owning version’s offset, not the cleared slot’s current offset',async()=>{
   const original=migrateLegacy({numSets:'1',clockOffset:'60',sites1:'advanced.example',activeBlock1:true,
     closeTab1:true,days1:days,times1:'0000-0100'},{now:start}).config;
@@ -583,6 +615,30 @@ test('schema1 retired Advanced Statistics use their owning version’s offset, n
   draft.legacy.options.clockOffset='15';
   await p.save(draft);
   assert.deepEqual(p.checkpoint().statistics[id],{start:at(8,15),total});
+});
+
+for(const restarted of [true,false]) test(`schema1 retired Statistics keep the start of ${restarted?'Restart All':'an unused Advanced set'}`,async()=>{
+  const clearedAt=at(10),shift=60*60_000,wallStart=restarted?at(10,2,7)+345:at(9,55);
+  const original=migrateLegacy({numSets:'1',clockOffset:'60',sites1:'cleared.example',activeBlock1:true,
+    closeTab1:true,days1:days,times1:'0000-0100'},{now:clearedAt}).config;
+  const cleared=migrateLegacy({numSets:'1',timerId1:original.legacy.options.timerId1,clockOffset:'60'},{now:clearedAt}).config;
+  const id=ruleId(original,1),checkpoint=createEngine(cleared,{start:clearedAt}).checkpoint();
+  const retired={[id]:{config:{sites:[],rules:[{id,legacySet:1,members:[],kind:'block'}]},checkpoint:{
+    ...checkpoint,statistics:{[id]:{start:wallStart+(restarted?0:shift),total:0}}
+  }}};
+  const physical={...cleared.legacy.options,timedata1:[Math.floor((wallStart+shift)/1000),0,0,0,0,0,0,0,0]};
+  const saved=previousProfile(cleared,checkpoint,retired);
+  saved[STATE].workspace.versions.unshift({
+    revision:6,date:new Date(clearedAt-60_000).toISOString(),summary:['Advanced set'],config:withCurrentAccess(original)
+  });
+  await profile(cleared,saved,{readLegacyProfile:()=>physical});
+  const p=await profile(cleared,saved,{readLegacyProfile:()=>assert.fail('the upgraded row must not need the Classic slot')});
+  const [archived]=p.repo.retiredStatistics();
+  assert.equal(archived.start-archived.clockShift,wallStart);
+  assert.equal(archived.total,0);
+  const draft=withCurrentAccess(p.repo.status(7,true).workspace.versions[0].config,p.repo.config());
+  await p.save(draft);
+  assert.deepEqual(p.checkpoint().statistics[id],{start:wallStart+shift,total:0});
 });
 
 test('a schema1 sample in an already reached period survives a correction into the preceding period',async()=>{

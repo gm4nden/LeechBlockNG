@@ -90,9 +90,38 @@ test('a real or virtual gate ends overlapping Classic post-load grace; a redirec
     const preview = simulate(config, {start, visitSite: 'hard',
       actions: [open('hard'), advance(5), advance(1), open('hard'), advance(1)]});
     const nativeRelease = preview.timeline.findLast(row => row.time === start + 5000);
-    assert.equal(nativeRelease.visit.state, expected);
+    assert.equal(nativeRelease.visit.state, blockAction === 'redirect' ? 'departed' : expected);
     assert.equal(nativeRelease.sites[classicSite].state, expected);
     assert.equal(preview.visit.state, 'allowed');
+  }
+});
+
+test('Preview restores Classic filter grace at the native gate release boundary', () => {
+  const start = new Date(2026, 11, 7, 13, 0, 55).getTime();
+  const options = {times1: '0000-2400', waitSecs1: '30', applyFilter1: true};
+  const native = rule('hours', 'hard', {schedule: [{days: [1], start: '13:00', end: '13:01'}]});
+  const later = legacySiteId('22222222-2222-4222-8222-222222222222');
+  for (const competing of [false, true]) {
+    const config = retainedClassic(options);
+    if (competing) {
+      config.legacy.sets.push(2);
+      Object.assign(config.legacy.options, {
+        numSets:'2', timerId2:'22222222-2222-4222-8222-222222222222', sites2:'example.test',
+        days2:Array(7).fill(true), times2:'0000-2400', activeBlock2:true, countFocus2:false,
+      });
+    }
+    config.sites.push(site('hard'));
+    config.rules.push(native);
+    const run = simulate(config, {start, visitSite:'hard', actions:[open('hard'), advance(5), advance(1), advance(24)]});
+    assert.equal(run.timeline[1].visit.id, 'hard');
+    for (const seconds of [5, 6]) {
+      const row = run.timeline.findLast(row => row.time === start + seconds * 1000);
+      assert.equal(row.sites[classicSite].state, 'allowed');
+      assert.equal(row.visit.state, competing ? 'blocked' : 'allowed');
+      assert.equal(row.visit.id, competing ? later : 'hard');
+    }
+    assert.equal(run.visit.id, classicSite);
+    assert.equal(run.visit.response.action, 'filter');
   }
 });
 
@@ -116,16 +145,76 @@ test('an overlapping automatic entry wait finishes under a physical hard gate', 
   assert.equal(run.visit.state, 'allowed');
 });
 
-test('an offsite redirect is not a physical gate for an overlapping automatic entry wait', () => {
-  const config = overlappingWait({blockAction: 'redirect', redirectUrl: outside});
-  const run = replay(config, 'hard', [open('hard'), advance(20), advance(10), advance(10)]);
-  const redirected = rowAt(run, 20).sites.entry;
-  assert.equal(redirected.state, 'click');
-  assert.equal(redirected.waitReady, false);
-  assert.equal(redirected.waitSeconds, 10);
-  assert.equal(rowAt(run, 30).visit.state, 'waiting');
-  assert.equal(rowAt(run, 30).visit.waitSeconds, 10);
-  assert.equal(run.visit.state, 'allowed');
+test('redirect and blank pages stay away beyond release until Return starts a fresh entry wait', () => {
+  for (const [blockAction,url] of [['redirect',outside], ['blank','about:blank']]) {
+    const config = overlappingWait({blockAction, redirectUrl:outside});
+    const run = replay(config, 'hard', [
+      open('hard'), advance(20), advance(10), {type:'activity',site:'hard',focused:false}, advance(9),
+      {type:'return',site:'hard'}, advance(11),
+    ]);
+    for (const seconds of [0, 20, 30]) {
+      const {visit,sites} = rowAt(run, seconds);
+      assert.equal(visit.state, 'departed');
+      assert.equal(visit.url, url);
+      assert.equal(visit.departure.from, target);
+      assert.equal(visit.response.action, blockAction);
+      assert.equal(sites.entry.matchedTabCount, 0);
+      assert.equal(sites.entry.waitSeconds, null);
+      assert.equal(sites.entry.countedMinutes, 0);
+    }
+    const returned = rowAt(run, 39);
+    assert.equal(returned.visit.state, 'waiting');
+    assert.equal(returned.visit.url, target);
+    assert.equal(returned.sites.hard.tabs[0].focused, false);
+    assert.equal(returned.visit.waitSeconds, 10);
+    assert.equal(run.visit.state, 'allowed');
+    assert.equal(run.sites.entry.countedMinutes, 1 / 60);
+  }
+});
+
+test('Preview matches and accounts for the redirect destination independently of the saved visit', () => {
+  const draft = overlappingWait({blockAction:'redirect',redirectUrl:outside});
+  const saved = {...draft,sites:[site('hard'),draft.sites[1]]};
+  const destination = site('break', {patterns:['outside.test']});
+  const steps = [open('hard'),advance(40)];
+  const onBreak = replay({...draft,sites:[...draft.sites,destination]},'hard',steps);
+  assert.deepEqual(onBreak.visit.profiles,['break']);
+  assert.equal(onBreak.sites.break.tabs[0].url,outside);
+  assert.equal(onBreak.sites.break.countedMinutes,40 / 60);
+  assert.equal(onBreak.sites.hard.countedMinutes,0);
+  const back = [...steps,{type:'return',site:'hard'}];
+  assert.equal(replay(draft,'hard',back).visit.waitSeconds,10);
+  const unchanged = replay(saved,'hard',back);
+  assert.equal(unchanged.visit.state,'allowed');
+  assert.equal(unchanged.sites.hard.tabs[0].loadedTime,start);
+  assert.equal(unchanged.sites.hard.countedMinutes,10 / 60);
+});
+
+test('refused and self redirects stay on the source gate', () => {
+  for (const redirectUrl of [target,'https://EXAMPLE.test/article','file:///break.html','not an address','https://']) {
+    const run = replay(overlappingWait({blockAction:'redirect',redirectUrl}),'hard',[open('hard'),advance(10),advance(20)]);
+    const gated = rowAt(run, 0);
+    assert.equal(gated.visit.state,'blocked');
+    assert.equal(gated.visit.response.action,'block');
+    assert.equal(gated.visit.url,target);
+    assert.equal(gated.sites.entry.state,'waiting');
+    assert.equal(run.visit.state,'allowed');
+  }
+});
+
+test('a redirect back to the source falls back to a gate at the destination', () => {
+  const config = {
+    sites:[site('source',{blockAction:'redirect',redirectUrl:outside}),
+      site('break',{patterns:['outside.test'],blockAction:'redirect',redirectUrl:target})],
+    rules:[rule('leave','source'),rule('loop','break')],
+  };
+  const run = replay(config,'source',[open('source'),advance(1)]);
+  assert.equal(run.visit.state,'blocked');
+  assert.equal(run.visit.response.action,'block');
+  assert.equal(run.visit.departure.from,target);
+  assert.equal(run.visit.url,outside);
+  assert.deepEqual(run.visit.profiles,['break']);
+  assert.equal(run.sites.source.matchedTabCount,0);
 });
 
 test('a password admits only hard rules still binding under a temporary override', () => {

@@ -244,17 +244,36 @@ function historicStatisticsShift(versions,id) {
   return 0;
 }
 
-function upgradeRetired(rows,versions,cp) {
+function schemaOneStatisticsShift(rule,stat,versions,archivedAt,physical,physicalShift) {
+  if(rule.classicClockShift!=null || rule.classicPolicy?.general?.clockOffset!=null) return statisticsShift(rule);
+  const shift=historicStatisticsShift(versions,rule.id);
+  if(!shift || stat.total!==0) return shift;
+  // The old retired restart wrote wall time, while the same Restart All
+  // wrote shifted whole seconds to the numbered storage slot. An unused
+  // Classic sample also has zero total, but already matches the slot.
+  if(physical?.[1]===0) {
+    const second=Math.floor(stat.start/1000);
+    if(physical[0]===second) return shift;
+    if(physical[0]===second+physicalShift/1000) return 0;
+  }
+  // If the slot is gone, a zero row at or after retirement can be the old
+  // reset. Earlier rows still use the historical owner's clock.
+  return stat.start>=archivedAt?0:shift;
+}
+
+function upgradeRetired(rows,versions,cp,physical,physicalShift) {
   const retired={},observed=new Map();
   for(const [id,row] of Object.entries(rows ?? {})) {
     const {classicBudget,classicBudgets,...old}=row;
-    old.config={sites:accountingSites(old.config.sites),rules:old.config.rules.map(rule=>{
-      const accounting=accountingRule(rule);
-      if(rule.legacySet && old.checkpoint.statistics?.[rule.id] && rule.classicClockShift==null &&
-          rule.classicPolicy?.general?.clockOffset==null)
-        accounting.classicClockShift=historicStatisticsShift(versions,rule.id);
-      return accounting;
-    })};
+    const rule=old.config.rules.find(rule=>rule.id===id),stat=old.checkpoint.statistics?.[id];
+    if(rule?.legacySet && stat) {
+      const shift=schemaOneStatisticsShift(rule,stat,versions,old.checkpoint.time,physical.get(id),physicalShift);
+      // Rebase Statistics alone. Changing the archived rule's clock would
+      // reinterpret its fixed allowance boundaries and invalidate aging.
+      const rebased=shiftStatistics(stat,shift,statisticsShift(rule));
+      if(rebased!==stat) old.checkpoint={...old.checkpoint,statistics:{...old.checkpoint.statistics,[id]:rebased}};
+    }
+    old.config={sites:accountingSites(old.config.sites),rules:old.config.rules.map(accountingRule)};
     const samples=legacySamples(row);
     // Prefer a truly observed reached period to an age-inferred future
     // sample. Consolidate any other reached debit before discarding it.
@@ -403,7 +422,7 @@ function upgradeUsage(saved,usage,effective,raw,at,authored,managedSets) {
   source.overrideUsage=overrideUsage(priorSettings,at);
   mergeCalendarSeeds(seeds,previous,priorSettings,at,highWater);
   const checkpoint=createEngine(previous,{start:at,seeds,checkpoint:source}).checkpoint();
-  const {retired,observed}=upgradeRetired(saved.retired,saved.workspace.versions,checkpoint);
+  const {retired,observed}=upgradeRetired(saved.retired,saved.workspace.versions,checkpoint,physical,shift);
   archiveClearedStatistics(old,effective,raw,checkpoint,managedSets,retired);
   for(const rule of classicRules) if(seeds[rule.id] && checkpoint.budgets[rule.id]) {
     const archive=nativeArchive(retired[rule.id],rule.id);

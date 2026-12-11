@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import {webcrypto} from 'node:crypto';
 import {createEnforcement} from '../website/enforcement.mjs';
 import {createEngine} from '../prototype/simulation.mjs';
+import {legacyRuleId} from '../prototype/installed-rules.mjs';
 import {migrateLegacy,validateConfig} from '../website/migration.mjs';
 import {makePasswordVerifier} from '../prototype/demo-credentials.mjs';
 import {timerId} from './fixtures/website-legacy.mjs';
@@ -55,15 +56,15 @@ function browserFixture(initial) {
   };
 }
 
-async function liveFixture(t,settings,initial,customize) {
+async function liveFixture(t,settings,initial,customize,{checkpoint,onStart} = {}) {
   const api=browserFixture(initial),errors=[];
   let wall=start;
   customize?.(api);
   const launch=()=>createEnforcement(api.browser,{clock:()=>wall,tickMs:2**30,sleepCutoffMs:60_000,onError:error=>errors.push(error)});
   let live=launch();
   t.after(async()=>{await live.stop();assert.deepEqual(errors,[]);});
-  await live.configure(validateConfig(settings));
-  await live.start();
+  await live.configure(validateConfig(settings),{checkpoint});
+  await live.start(onStart && (()=>onStart(api)));
   return {...api,get live(){return live;},async flush(){await live.flush();},async step(seconds){wall+=seconds*1000;await live.flush();},
     async commit(settings){await live.transaction(checkpoint=>({config:validateConfig(settings),checkpoint}));await live.flush();},
     async restart(settings,placeholder,seconds=0){
@@ -203,6 +204,80 @@ function delayConfig(...targets) {
   const partition=targets.length>1 ? targets.map(sites=>({sites,disable:true})) : [];
   return migrateLegacy(legacyOptions([...partition,{sites:targets.join(' '),...classicDelay}]),{source:'profile',now:start}).config;
 }
+
+for (const cold of [false,true]) test(`Classic Count allowed does not arm a history route (${cold?'cold':'warm'} commit)`,async t=>{
+  const settings=migrateLegacy(legacyOptions([{sites:'media.example +media.example/public',countAllowed:true,
+    activeBlock:false,waitSecs:'10',limitMins:'1',limitPeriod:'3600'}]),{source:'profile',now:start}).config;
+  const commit=api=>api.go(1,excluded);
+  const p=await liveFixture(t,settings,[tab(1,outside)],undefined,{onStart:cold?commit:undefined});
+  if (!cold) {await commit(p);await p.flush();}
+  await p.step(3);
+  const id=legacyRuleId(timerId(1));
+  assert.equal(p.live.checkpoint().budgets[id].spent,3000);
+  p.records.get(1).url=watch;
+  p.browser.webNavigation.onHistoryStateUpdated.emit({tabId:1,frameId:0,url:watch});
+  await p.flush();
+  await p.step(7);
+  assert.equal(p.url(1),watch,'pushState does not create a navigation obligation');
+  const cp=p.live.checkpoint();
+  assert.equal(cp.statistics[id].total,10_000);
+  assert.equal(cp.budgets[id].spent,10_000);
+
+  await p.go(1,watch);await p.flush();
+  await p.step(9);
+  assert.equal(p.url(1),watch);
+  await p.step(1);
+  assertGateTarget(p.url(1),watch);
+});
+
+for (const mode of ['warm','cold','buffered before startup']) test(`late Classic referrer cannot arm a commit under override (${mode})`,async t=>{
+  const settings=migrateLegacy(legacyOptions([{sites:'>source.example',activeBlock:false,waitSecs:'10',
+    activeTabMode:'1',allowOverride:true}]),{source:'profile',now:start}).config;
+  const buffered=mode==='buffered before startup', source='https://source.example/';
+  const seed=createEngine(settings,{start:buffered?start-3000:start});
+  seed.setOverride(start+(buffered?-1000:5000));
+  const commit=api=>{
+    Object.assign(api.records.get(1),{url:watch,status:'loading',documentId:'overridden',referrer:source});
+    const detail={tabId:1,frameId:0,url:watch};
+    api.browser.webNavigation.onCommitted.emit(detail,buffered?{at:start-2000}:undefined);
+  };
+  const p=await liveFixture(t,settings,[tab(1,outside),tab(2,outside)],api=>{
+    const send=api.browser.tabs.sendMessage;
+    api.browser.tabs.sendMessage=async(id,message)=>{
+      if (message.type!=='website-page-info') return send(id,message);
+      const raw=api.records.get(id);
+      if (raw.status==='complete') return {url:raw.url,documentId:raw.documentId,title:raw.title,referrer:raw.referrer ?? ''};
+    };
+  },{checkpoint:seed.checkpoint(),onStart:mode==='warm'?undefined:commit});
+  if (mode==='warm') {commit(p);await p.flush();}
+  await p.step(6);
+  await p.browser.tabs.update(1,{status:'complete'});await p.flush();
+  await p.step(4);
+  assert.equal(p.url(1),watch,'the expired override cannot retroactively arm this commit');
+  assert.equal(p.live.checkpoint().statistics[legacyRuleId(timerId(1))].total,4000);
+
+  const load=async documentId=>{
+    Object.assign(p.records.get(1),{status:'loading',documentId});
+    await p.go(1,watch);await p.flush();
+  };
+  const finishLoad=async()=>{
+    await p.browser.tabs.update(1,{status:'complete'});await p.flush();
+  };
+  p.activate(2);await p.flush();
+  await load('out-of-scope-at-commit');
+  p.activate(1);await p.flush();
+  await finishLoad();
+  await p.step(10);
+  assert.equal(p.url(1),watch,'current scope cannot arm a commit made out of scope');
+
+  await load('eligible-at-commit');
+  p.activate(2);await p.flush();
+  await finishLoad();
+  await p.step(10);
+  assert.equal(p.url(1),watch,'the originally eligible document is not gated outside its current scope');
+  p.activate(1);await p.flush();
+  assertGateTarget(p.url(1),watch);
+});
 
 // This is the previously converted native mode captured from an older
 // build, rather than a navigation-only set newly assigned to Classic.

@@ -25,7 +25,7 @@ function classicPassword(site) {
   return mode===1 ? policy.general.orp : mode===2 ? policy.general.password : policy.passwordSetSpec;
 }
 
-// Retain the attempted page/activity for a return after automatic tab closure.
+// Keep the page test inputs separate from the documents each version visits.
 function tabActivity(actions) {
   const current = {focused: true, audio: true, private: false, url: '', title: '', text: '', referrer: ''};
   const keys = Object.keys(current);
@@ -87,9 +87,14 @@ function stateText(site) {
     case 'waiting': return `Waiting · ${Math.ceil(site.waitSeconds)} s left`;
     case 'continue': return 'Wait finished · click Continue';
     case 'closed': return site.response?.action === 'close' ? 'Blocked · tab closed automatically' : 'Site closed';
+    case 'departed': return site.departure.response.action === 'blank' ? 'Showing a blank page' : 'Tab redirected';
     default: return site.state;
   }
 }
+
+const departureText = ({response,to}) => response.action === 'blank'
+  ? 'The block response replaced the simulated document with a blank page.'
+  : `The simulated tab redirected to ${to}. No address was opened.`;
 const sameBalance = (a, b) => a === b || (a != null && b != null && Math.abs(a - b) < 1e-7);
 const limitingBudgets = site => site.budgets.filter(rule => rule.active && sameBalance(rule.balance, site.remainingMinutes));
 
@@ -97,6 +102,8 @@ function draftImpact(before, after, limiting) {
   if (!before) return ['This website is new in your draft.'];
   const lines = [];
   if (stateText(before) !== stateText(after)) lines.push(`Access: ${stateText(before)} → ${stateText(after)}.`);
+  if (before.departure && after.departure && before.departure.to !== after.departure.to)
+    lines.push(`Redirect destination: ${before.departure.to} → ${after.departure.to}.`);
   if (before.state === 'blocked' && after.state === 'blocked') {
     const opening = time => time == null ? 'no predicted opening' : clock(time);
     if (before.nextTime !== after.nextTime) lines.push(`Page access: ${opening(before.nextTime)} → ${opening(after.nextTime)}.`);
@@ -139,7 +146,7 @@ function limitText(site) {
       : site.bindings.some(rule => rule.filterOnly) ? 'Restrictions now' : 'Blocking now';
     return `${label}: ${[...new Set(site.bindings.map(rule => rule.name))].join(' · ')}`;
   }
-  if (excluded(site)) return 'No matching restrictions apply to this tab.';
+  if (excluded(site) || site.departure && !site.profiles.length) return 'No matching restrictions apply to this tab.';
   if (site.overrideApplied || site.passwordGranted) return 'Access grant active; firm restrictions still apply.';
   if (site.remainingMinutes == null) return 'No time limit currently applies.';
   const limiting = limitingBudgets(site);
@@ -178,8 +185,12 @@ function canonicalActions(site) {
 function visitResult(row, siteId) {
   if (!row) return null;
   const selected = row.sites[siteId];
-  const {id, state, profiles, nextTime, unfilteredTime, gate, waitSeconds, passwordSites} = row.visit;
-  if (!profiles.length) return selected;
+  const {id, state, profiles, nextTime, unfilteredTime, gate, waitSeconds, passwordSites, departure, tabOpen, url, canReturn} = row.visit;
+  const context = {departure, tabOpen, url, canReturn};
+  if (!profiles.length) {
+    const view = selected ?? row.sites[id];
+    return view && {...view,...context,state,profiles,...(departure && {response:row.visit.response,bindings:[]})};
+  }
   const matches = profiles.map(id => row.sites[id]);
   const primary = row.sites[id], tab = mainTab(primary);
   const blocked = matches.filter(site => mainTab(site)?.state === 'blocked' || state === 'closed' && site.id === id);
@@ -194,8 +205,7 @@ function visitResult(row, siteId) {
   }
   const balances = matches.map(site=>site.remainingMinutes).filter(value=>value!=null);
   const warnings = matches.map(site=>site.warning).filter(Boolean);
-  return {...primary, state,
-    response: state === 'closed' ? primary.response : row.visit.response,
+  return {...primary, ...context, state, response:row.visit.response,
     tabs:selected?.tabs ?? primary.tabs,
     tabCount:state === 'closed' ? 0 : Math.max(...matches.map(site=>site.tabCount)),
     matchedTabCount:Math.max(...matches.map(site=>site.matchedTabCount)),
@@ -374,7 +384,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     if (timers) card.append(el('p', 'preview-binding', timers));
     const warning = warningText(site, now);
     if (warning) card.append(el('p', 'preview-warning', warning));
-    if (site.response?.action === 'redirect') card.append(el('p', 'preview-binding', `Would redirect to: ${site.response.redirectUrl}`));
+    if (site.departure) card.append(el('p', 'preview-binding', departureText(site.departure)));
     if (site.response?.action === 'filter') card.append(el('p', 'preview-binding', `Filter: ${filterLabel(site.response.filter)} · ${site.response.muted ? 'Audio muted' : 'Audio not muted'}`));
     else if (site.response?.muted) card.append(el('p', 'preview-binding', 'Audio muted.'));
     if (site.response?.filterUnavailable) card.append(el('p', 'preview-binding', 'Firefox cannot filter this address. It would show the block page instead.'));
@@ -407,41 +417,42 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
 
   const interaction = section('Visit controls', 'All matching profiles contribute to this simulated visit.');
   const gate = el('section', `preview-gate preview-gate-${current.state} stack`);
+  const visitName = current.departure ? 'the destination' : name;
   let gateHeading = `${name}: ${stateText(current)}`, gateMessage = '';
   if (current.state === 'click' || current.state === 'waiting' || current.state === 'continue') {
     const reason = current.gate === 'repeat' ? 'interruption' : current.gate === 'entry' ? 'entry' : 'access';
-    gateHeading = current.state === 'click' ? `Start the ${Math.ceil(current.waitSeconds)}-second ${reason} wait to ${reason === 'repeat' ? 'resume' : 'open'} ${name}.`
-      : current.state === 'waiting' ? `${name} is waiting: ${Math.ceil(current.waitSeconds)} seconds left.`
-      : `The wait is over. Continue to ${name}.`;
+    gateHeading = current.state === 'click' ? `Start the ${Math.ceil(current.waitSeconds)}-second ${reason} wait to ${reason === 'repeat' ? 'resume' : 'open'} ${visitName}.`
+      : current.state === 'waiting' ? `${current.departure ? 'Waiting on the destination' : `${name} is waiting`}: ${Math.ceil(current.waitSeconds)} seconds left.`
+      : `The wait is over. Continue to ${visitName}.`;
     gateMessage = current.state === 'waiting' ? 'Advance the simulated clock to finish the wait. Waiting doesn’t spend your allowance.'
       : !current.focused && current.state === 'click' ? 'If the wait requires focus, bring the tab into focus to start.' : '';
   } else if (current.state === 'blocked') {
     const action = current.response?.action ?? 'block';
     const outcome = {
-      block: current.response?.filterUnavailable ? 'Firefox cannot filter this address. It would show the block page instead.' : `${name} would stop access and playback now.`,
-      redirect: `Would redirect the simulated tab to ${current.response?.redirectUrl}. No address is opened.`,
-      blank: 'Would replace the page with a blank page.',
+      block: current.response?.filterUnavailable ? 'Firefox cannot filter this address. It would show the block page instead.' :
+        `${current.departure ? 'The destination' : name} would stop access and playback now.`,
       password: current.passwordAvailable ? `${live?'A correct password':'A sample password'} can grant simulated access for the currently binding, opted-in rules.` : 'Password access is unavailable. A firm restriction, lockdown or missing verifier prevents it.',
       filter: 'Firefox would apply the filter if this page permits it; otherwise it shows the block page.',
     };
     const reasons = current.bindings.filter(rule => Boolean(rule.filterOnly) === (action === 'filter'));
-    gateHeading = `${name} is ${action === 'filter' ? 'filtered' : 'blocked'}${reasons.length ? ` by ${reasons.map(rule => rule.name).join(' and ')}` : ''}.`;
+    gateHeading = `${current.departure ? 'The destination' : name} is ${action === 'filter' ? 'filtered' : 'blocked'}${reasons.length ? ` by ${reasons.map(rule => rule.name).join(' and ')}` : ''}.`;
     gateMessage = `${outcome[action] ?? outcome.block} ${nextAccess(current) ?? ''}`;
   } else if (current.state === 'closed') {
     gateMessage = current.response?.action === 'close'
       ? `The configured block response${current.bindings.length ? ` (${current.bindings.map(rule=>rule.name).join(' and ')})` : ''} closed the simulated tab automatically. Return to test access again.`
       : 'The simulated tab is closed. Time away does not complete an unstarted wait. Return to see which restrictions apply.';
-  } else if (excluded(current)) {
+  } else if (!current.departure && excluded(current)) {
     gateMessage = `${mainTab(current)?.excludedReason ?? 'The simulated page is excluded'}. No matching restrictions apply to this tab.`;
   }
   const gateTitle = el('h2', 'preview-gate-title', gateHeading);
   gateTitle.tabIndex = -1;
   gate.append(gateTitle);
   if (gateMessage) gate.append(el('p', '', gateMessage));
-  if (tab.url || tab.private) gate.append(el('p', 'muted preview-context', `${tab.private ? 'Private tab' : 'Normal tab'} · ${tab.url || 'Synthetic page'}`));
+  if (current.departure) gate.append(el('p', '', `${departureText(current.departure)} Return to revisit the previous page.`));
+  else if (tab.url || tab.private) gate.append(el('p', 'muted preview-context', `${tab.private ? 'Private tab' : 'Normal tab'} · ${current.url || tab.url || 'Synthetic page'}`));
   const profiles = profileNames(current,draft);
   if(profiles.length>1 || profiles.length && !current.profiles.includes(siteId)) gate.append(el('p','preview-binding',`Matching profiles: ${profiles.join(' · ')}`));
-  if(!tab.url) gate.append(el('p','setting-help','The synthetic page assumes a match to the selected profile and its associated restrictions. Enter an address to evaluate actual matching, including other overlapping targets.'));
+  if(!tab.url && !current.departure) gate.append(el('p','setting-help','The synthetic page assumes a match to the selected profile and its associated restrictions. Enter an address to evaluate actual matching, including other overlapping targets.'));
   const gateWarning = warningText(current, currentRun.end);
   if (gateWarning) gate.append(el('p', 'preview-warning', gateWarning));
   const gateTimers = timerText(current, currentRun.end);
@@ -475,8 +486,10 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   const waiting = choose('waiting');
   if (waiting) gates.append(button(`Finish wait · advance ${Math.ceil(waiting.waitSeconds)} s${waiting !== current ? ' (saved)' : ''}`, 'finish-wait', () => add(advance(Math.ceil(waiting.waitSeconds))), {primary: true}));
   const toContinue = choose('continue');
-  if (toContinue) gates.append(button(`Continue to ${name}${toContinue !== current ? ' (saved)' : ''}`, 'continue', () => add({type: 'continue', site: siteId}), {primary: true}));
-  if (!current.tabCount || previous && !previous.tabCount) gates.append(button(`Return to ${name}${current.tabCount ? ' (saved)' : ''}`, 'return', () => add(open(siteId, tab.focused, tab.audio, tab)), {primary: true}));
+  if (toContinue) gates.append(button(`Continue to ${toContinue.departure ? 'the destination' : name}${toContinue !== current ? ' (saved)' : ''}`, 'continue', () => add({type: 'continue', site: siteId}), {primary: true}));
+  const returning = current.canReturn ? current : previous?.canReturn ? previous : null;
+  if (returning) gates.append(button(`Return to ${returning.departure?.from ? 'previous page' : name}${returning !== current ? ' (saved)' : ''}`,
+    'return', () => add({type:'return',site:siteId}), {primary: true}));
   if (gates.childElementCount) gate.append(gates);
   if (current.passwordAvailable || previous?.passwordAvailable) {
     const form = el('form', 'preview-controls preview-custom-step');
@@ -522,7 +535,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     });
     gate.append(form, el('p', 'setting-help', live?'This checks the password in the simulation only. It cannot admit a real tab or unlock editing.':'Use a sample password only. Admission is limited to rules allowing password access for this visit.'));
   }
-  if ([click, waiting, toContinue].some(site => site && site !== current)) {
+  if ([click, waiting, toContinue, returning].some(site => site && site !== current)) {
     gate.append(el('p', 'muted', 'Actions marked (saved) still replay in both versions; they cannot bypass a restriction in the draft.'));
   }
   const limiting = limitingBudgets(current);
@@ -556,7 +569,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   if (scenario.preset === 'canonical-fresh') {
     playback.append(button('Replay interruption example', 'canonical-run', () => { scenario.actions = canonicalActions(siteId); }));
   }
-  if (current.tabCount || previous?.tabCount) playback.append(button(`Close ${name}${!current.tabCount ? ' (saved)' : ''}`, 'close', () => add({type: 'close', site: siteId})));
+  if (current.tabOpen || previous?.tabOpen) playback.append(button(`Close ${current.departure ? 'simulated tab' : name}${!current.tabOpen ? ' (saved)' : ''}`, 'close', () => add({type: 'close', site: siteId})));
   interaction.append(playback);
 
   const activityLabel = el('h4', '', 'What are you doing in the tab?');
@@ -566,12 +579,13 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   const toggle = el('div', 'preview-controls');
   toggle.setAttribute('role', 'group');
   toggle.setAttribute('aria-label', 'Tab activity to simulate');
+  const activityTab = current.tabOpen ? mainTab(current) ?? tab : mainTab(previous) ?? tab;
   for (const [label, key, focused, audio] of [
     ['Focused, audio playing', 'active-audio', true, true], ['Background audio', 'background-audio', false, true],
     ['Focused, audio paused', 'paused', true, false], ['Silent background', 'silent-background', false, false],
   ]) {
     toggle.append(button(label, key, () => add(activity(siteId, focused, audio)), {
-      disabled: !current.tabCount && !previous?.tabCount, pressed: (!!current.tabCount || !!previous?.tabCount) && tab.focused === focused && tab.audio === audio,
+      disabled: !current.tabOpen && !previous?.tabOpen, pressed: (!!current.tabOpen || !!previous?.tabOpen) && activityTab.focused === focused && activityTab.audio === audio,
     }));
   }
   interaction.append(toggle);
@@ -624,7 +638,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   pageTest.body.append(contextForm);
   interaction.append(pageTest.node);
 
-  const temporary = disclosure('Lockdown and temporary override', 'timed-access', 'Starting another lockdown can extend it, not shorten it. An override applies only to rules that allow it and never unlocks editing. An accepted request replaces the previous override, even if the new duration is shorter.');
+  const temporary = disclosure('Lockdown and temporary override', 'timed-access', 'Starting another lockdown can extend it, not shorten it. An override uses the duration in General settings if one is set; otherwise it uses the duration below. It replaces any previous override, applies only to rules that allow it, and never unlocks editing.');
   const timerForm = el('form', 'preview-controls preview-custom-step');
   const minutesField = field('Duration (minutes, up to 7 days)', 'timer-minutes', 'number', scenario.timerMinutes ?? 15, {min: .01, max: 10080, step: 'any'});
   timerForm.append(minutesField.label);

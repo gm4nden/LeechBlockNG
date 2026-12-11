@@ -106,6 +106,53 @@ test('post-load grace preserves a navigation-only obligation, including late met
   }
 });
 
+for (const direct of [false,true]) test(`an accounting-only ${direct?'Preview':'browser'} visit cannot arm a later history route`, () => {
+  const config = profile([{sites:'example.test +example.test/free',countAllowed:true,times:'1420-1421',
+    waitSecs:'10',activeBlock:false,limitMins:'1',limitPeriod:'3600'}]);
+  const engine = createEngine(config,{start:at,requireGate:true});
+  const free = 'https://example.test/free', restricted = 'https://example.test/restricted';
+  const observation = {tab:1,site:site(1),focused:true,loadedTime:at};
+  if (direct) visit(engine,free,observation);
+  else engine.applyAll([{...observation,type:'open',url:free}],[{id:1,url:free,navigation:1}]);
+  assert.equal(view(engine).tabs[0].countOnly,true);
+  seconds(engine,3);
+  engine.applyAll([{...observation,type:'activity',url:restricted}],
+    [{id:1,url:restricted,navigation:direct?undefined:1}]);
+  seconds(engine,7);
+  assert.equal(view(engine).state,'allowed');
+  assert.equal(engine.checkpoint().statistics[rule(1)].total,10_000);
+  assert.equal(engine.checkpoint().budgets[rule(1)].spent,10_000);
+
+  engine.applyAll([{...observation,type:'activity',url:restricted,loadedTime:engine.time}],
+    [{id:1,url:restricted,navigation:2}]);
+  seconds(engine,9);
+  assert.equal(view(engine).state,'allowed');
+  seconds(engine,1);
+  assert.equal(view(engine).state,'blocked');
+});
+
+test('referrer evidence cannot arm a commit made under a Classic override with no matching tab yet', () => {
+  const config = profile([{sites:'>source.test',times:'1420-1421',waitSecs:'10',activeBlock:false,allowOverride:true}]);
+  const engine = createEngine(config,{start:at,requireGate:true});
+  const url = 'https://example.test/', referrer = 'https://source.test/';
+  engine.setOverride(at+5000);
+  engine.applyAll([],[{id:1,url,navigation:1,pendingSites:[site(1)]}]);
+  seconds(engine,6);
+  const observation = {site:site(1),tab:1,url,referrer,focused:true};
+  engine.applyAll([{...observation,type:'open',loadedTime:at}],[{id:1,url,navigation:1}]);
+  seconds(engine,4);
+  assert.equal(view(engine).state,'allowed');
+  assert.equal(engine.checkpoint().statistics[rule(1)].total,4000);
+
+  const reload = engine.time;
+  engine.applyAll([{...observation,type:'activity',referrer:'',metadataUnknown:true,loadedTime:reload}],
+    [{id:1,url,navigation:2,pendingSites:[site(1)]}]);
+  seconds(engine,6);
+  engine.applyAll([{...observation,type:'activity',metadataUnknown:false}],[{id:1,url,navigation:2}]);
+  seconds(engine,4);
+  assert.equal(view(engine).state,'blocked');
+});
+
 test('deferred navigation-only checks neither survive nor arm in a later binding band', () => {
   const engine=createEngine(profile([{times:'1420-1421,1422-1423',waitSecs:'140',activeBlock:false}]),{start:at-20_000});
   visit(engine,'https://example.test/grandfathered',{tab:1});
@@ -275,8 +322,12 @@ test('Preview cannot replay a Classic password while a native blank page or redi
     const run=()=>simulate(config,{start:at,visitSite:site(1),actions});
     const result=run();
     assert.deepEqual(result.timeline[1].visit.passwordSites,[]);
-    assert.equal(result.visit.state,'blocked');
-    assert.deepEqual(result.visit.passwordSites,[site(1)]);
+    assert.equal(result.visit.state,'departed');
+    assert.deepEqual(result.visit.passwordSites,[]);
+    actions.push({type:'return',site:site(1)});
+    const returned=run();
+    assert.equal(returned.visit.state,'blocked');
+    assert.deepEqual(returned.visit.passwordSites,[site(1)]);
     actions.push(password);
     assert.equal(run().visit.state,'allowed');
   }

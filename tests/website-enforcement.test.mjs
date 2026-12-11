@@ -1,8 +1,10 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {createEnforcement} from '../website/enforcement.mjs';
 import {sampleConfig} from '../prototype/sample.mjs';
 import {makePasswordVerifier} from '../prototype/demo-credentials.mjs';
+import {compileInstalledRules} from '../prototype/installed-rules.mjs';
 import {migrateLegacy} from '../website/migration.mjs';
 
 const minute = 60_000;
@@ -12,6 +14,8 @@ const yt = 'https://www.youtube.com/watch?v=one';
 const other = 'https://www.youtube.com/watch?v=two';
 const thirdRoute = 'https://www.youtube.com/watch?v=three';
 const gateSessionKey = 'website-gate-match-v1';
+const customBlockSessionKey = 'website-custom-block-v1';
+const fullPolicyRedirectKey = policy => createHash('sha256').update(JSON.stringify(policy)).digest('hex');
 const tab = (id,url,options={}) => ({id,url,title:'Test page',windowId:1,active:id===1,audible:false,incognito:false,mutedInfo:{muted:false},...options});
 const gate = url => JSON.parse(decodeURIComponent(url.slice(gateURL.length+1)));
 const fixture = () => {
@@ -84,7 +88,7 @@ function browserFixture(initial) {
         if (message.type==='website-resume-media' || message.type==='website-filter') return {accepted:true};
         if (message.type==='website-document-id' && t.url===message.url) return documentIds.get(id);
         if (message.type==='website-page-info' && t.status!=='loading') return {url:t.url,documentId:documentIds.get(id),
-          title:t.title,text:t.text??'',referrer:t.referrer??'',focus:t.documentFocused};
+          title:t.title,text:message.text ? t.text??'' : '',referrer:t.referrer??'',focus:t.documentFocused};
       },
     },
     windows:{onFocusChanged:signal(),async getLastFocused() { return {id:1,focused:api.focused}; }},
@@ -996,6 +1000,46 @@ test('advanced custom filter, history and redirects retain their selected effect
   assert.equal(await live.customBlockInfo(2,destination),null,'a new direct visit in the same tab has no redirect proof');
 });
 
+for (const invalid of [null,'selector','redirect template','destination','privacy']) test(`custom block migration validates an old proof (${invalid ? 'mismatched '+invalid : 'unchanged settings'})`,async t=>{
+  const target='https://redirect.example/report';
+  const template='https://elsewhere.example/lb-custom?keyword=$K';
+  const {config}=migrateLegacy({
+    numSets:'1',sites1:'redirect.example ~RedirectMarker',titleOnly1:true,showKeyword1:false,incogMode1:'2',
+    days1:Array(7).fill(true),times1:'0000-2400',activeBlock1:true,blockURL1:template,reloadSecs1:'5',
+    customMsg1:'Custom redirect message',
+  },{source:'profile',now:now()});
+  const site=compileInstalledRules(config).sites.find(site=>site.classicPolicy?.set===1);
+  const redirectKey=fullPolicyRedirectKey(site.classicPolicy);
+  const keyword='RedirectMarker';
+  const destination=template.replace('$K',invalid==='destination' ? 'DifferentMarker' : keyword);
+  const old={destination,target,siteId:site.id,redirectKey,keyword,createdAt:now()-2000};
+  const api=browserFixture([tab(1,destination,{status:'complete',title:keyword,incognito:invalid!=='privacy'})]);
+  await api.sessions.setTabValue(1,customBlockSessionKey,old);
+  if (invalid==='selector') config.legacy.options.regexpKeyword1='ReplacementMarker';
+  if (invalid==='redirect template') config.legacy.options.blockURL1='https://different.example/lb-custom?keyword=$K';
+
+  const {live,step}=await setup(t,config,api);
+  const info=await live.customBlockInfo(1,destination);
+  const saved=await api.sessions.getTabValue(1,customBlockSessionKey);
+  if (invalid) {
+    assert.equal(info,null);
+    assert.equal(saved,undefined);
+    assert.equal(await live.retryCustomBlock(1,destination),false);
+  } else {
+    assert.equal(info.blockedURL,target);
+    assert.equal(info.customMsg,'Custom redirect message');
+    assert.equal(info.keywordMatch,null);
+    assert.equal(info.reloadSecs,3);
+    assert.notEqual(saved.redirectKey,redirectKey);
+    assert.deepEqual(saved,{...old,redirectKey:saved.redirectKey});
+    await step(2);
+    assert.equal(await live.retryCustomBlock(1,destination),false);
+    await step(1);
+    assert.equal(await live.retryCustomBlock(1,destination),true);
+    assert.ok(api.updates.some(update=>update.id===1 && update.url===target));
+  }
+});
+
 test('Classic rules also restrict the underlying URL of Firefox source-view tabs',async t=>{
   const target='view-source:https://source.example/article';
   const advanced='view-source:https://advanced.example/article';
@@ -1064,7 +1108,9 @@ for (const showKeyword of [true,false]) test(`an Advanced delay shows only the s
   assert.equal(session().includes('Firstmarker'),false);
 });
 
-for (const change of ['none','appearance','destination','selector','privacy']) test(`a hidden keyword binds to its custom redirect (${change} edit)`,async t=>{
+for (const previousPolicy of [false,true])
+for (const change of ['none','appearance','destination','selector','privacy'])
+test(`a hidden keyword binds to its custom redirect (${previousPolicy?'old full-policy proof, ':''}${change} edit)`,async t=>{
   const target='https://delay.example/';
   const redirect='https://redirect.example/lb-custom?keyword=$K';
   const unrelated='https://different.example/lb-custom?keyword=$K', fallback='https://unused.example/';
@@ -1081,26 +1127,32 @@ for (const change of ['none','appearance','destination','selector','privacy']) t
   const address=api.tabsById.get(1).url;
   assert.equal(gate(address).url,target);
   assert.equal((await api.gateAction(1,'status')).keyword,null);
-  const proof=()=>JSON.stringify(api.sessionValues.get(1).get(gateSessionKey));
-  assert.match(proof(),/RedirectMarker/);
-  assert.doesNotMatch(proof(),/Private title|OtherMarker/);
+  const proof=()=>api.sessionValues.get(1).get(gateSessionKey);
+  assert.match(JSON.stringify(proof()),/RedirectMarker/);
+  assert.doesNotMatch(JSON.stringify(proof()),/Private title|OtherMarker/);
   assert.doesNotMatch(decodeURIComponent(address),/RedirectMarker|OtherMarker/);
   await first.live.stop();
-  const restarted=await setup(t,config,api,{start:first.clock(),checkpoint:first.live.checkpoint()});
+  const edited=structuredClone(config), options=edited.legacy.options;
+  if (change === 'appearance') Object.assign(options,{theme:'dark',customStyle:'body { color: blue; }',customMsg2:'New message'});
+  if (change === 'destination') options.blockURL2=unrelated;
+  if (change === 'selector') options.regexpKeyword2='ReplacementMarker';
+  if (change === 'privacy') options.incogMode2='2';
+  const destinationEntry=proof().matches.find(entry=>entry[6]==='RedirectMarker');
+  const redirectKey=destinationEntry[5];
+  if (previousPolicy) {
+    const site=compileInstalledRules(config).sites.find(site=>site.id===destinationEntry[0]);
+    destinationEntry[5]=fullPolicyRedirectKey(site.classicPolicy);
+  }
+  const restarted=await setup(t,previousPolicy ? edited : config,api,{start:first.clock(),checkpoint:first.live.checkpoint()});
   assert.equal(api.tabsById.get(1).url,address);
   assert.equal((await api.gateAction(1,'status')).keyword,null);
-  const stays = change === 'none' || change === 'appearance';
-  if (change !== 'none') {
-    const edited=structuredClone(config), options=edited.legacy.options;
-    if (change === 'appearance') Object.assign(options,{theme:'dark',customStyle:'body { color: blue; }',customMsg2:'New message'});
-    if (change === 'destination') options.blockURL2=unrelated;
-    if (change === 'selector') options.regexpKeyword2='ReplacementMarker';
-    if (change === 'privacy') options.incogMode2='2';
-    await restarted.live.configure(edited);
-    assert.equal(proof().includes('RedirectMarker'),stays);
-  }
+  if (!previousPolicy && change!=='none') await restarted.live.configure(edited);
+  const stays = change === 'none' || change === 'appearance' && !previousPolicy;
+  assert.equal(JSON.stringify(proof()).includes('RedirectMarker'),stays);
+  if (previousPolicy && stays) assert.equal(proof().matches.find(entry=>entry[0]===destinationEntry[0])[5],redirectKey);
   await restarted.step(60);
-  const destination=stays ? redirect.replace('$K','RedirectMarker') : change === 'destination' ? unrelated.replace('$K','') : fallback;
+  const destination=change==='selector' || change==='privacy' ? fallback
+    : (change==='destination' ? unrelated : redirect).replace('$K',stays ? 'RedirectMarker' : '');
   assert.equal(api.tabsById.get(1).url,destination);
   const info=await restarted.live.customBlockInfo(1,destination);
   assert.equal(info.blockedSet,destination === fallback ? 3 : 2);
@@ -1124,6 +1176,8 @@ test('a normal tab gate does not store private-only keyword redirect or display 
   assert.doesNotMatch(proof(1),/PrivateRedirectMarker|PrivateDisplayMarker/);
   assert.match(proof(2),/PrivateRedirectMarker/);
   assert.match(proof(2),/PrivateDisplayMarker/);
+  assert.equal(api.messages.some(message=>message.id===1 && message.type==='website-page-info' && message.text),false);
+  assert.equal(api.messages.some(message=>message.id===2 && message.type==='website-page-info' && message.text),true);
 });
 
 test('Classic password admission is an extension gate action for that set only',async t=>{
@@ -2309,17 +2363,59 @@ test('an Advanced URL regex gates about:config and only offers a manual return',
   assert.equal(api.tabsById.get(1).url,url);
 });
 
-test('a disabled Advanced keyword selector does not leave an enabled block visible while loading',async t=>{
-  const {config}=migrateLegacy({numSets:'2',sites1:'youtube.com',sites2:'youtube.com ~Keyword',times1:'0000-2400',times2:'0000-2400',
-    days1:Array(7).fill(true),days2:Array(7).fill(true),disable2:true,activeBlock1:true,activeBlock2:true},{now:now()});
-  const api=browserFixture([tab(1,yt,{status:'loading'})]);
+for (const status of ['loading','complete']) test(`a disabled Advanced keyword does not delay an enabled block or read its body (${status})`,async t=>{
+  const {config}=migrateLegacy({numSets:'2',sites1:'youtube.com',sites2:'youtube.com ~BodyMarker',times1:'0000-2400',times2:'0000-2400',
+    days1:Array(7).fill(true),days2:Array(7).fill(true),disable2:true,showKeyword2:true,activeBlock1:true,activeBlock2:true,
+    blockURL2:'https://redirect.example/lb-custom?keyword=$K'},{now:now()});
+  const api=browserFixture([tab(1,yt,{status,text:'Private text with BodyMarker'})]);
   await setup(t,config,api);
   assert.equal(gate(api.tabsById.get(1).url).url,yt);
   assert.equal((await api.gateAction(1,'status')).state,'blocked');
+  assert.equal(api.messages.some(message=>message.type==='website-page-info' && message.text),false);
+  const session=await api.sessions.getTabValue(1,gateSessionKey);
+  assert.doesNotMatch(JSON.stringify(session ?? null),/Private text|BodyMarker/);
+});
+
+test('saving or restarting a disabled Advanced set keeps only its referrer decision in an overlapping gate',async t=>{
+  const {config}=migrateLegacy({
+    numSets:'2',sites1:'youtube.com ~GateMarker',sites2:'youtube.com >source.invalid ~DisabledMarker',
+    showKeyword1:true,showKeyword2:true,blockURL2:'https://redirect.example/lb-custom?keyword=$K',
+    activeBlock1:true,activeBlock2:true,times1:'0000-2400',times2:'0000-2400',days1:Array(7).fill(true),days2:Array(7).fill(true),
+  },{now:now()});
+  const document={status:'complete',text:'Private body with GateMarker and DisabledMarker',referrer:'https://source.invalid/ref'};
+  const api=browserFixture([tab(1,yt,document)]);
+  const first=await setup(t,config,api);
+  const address=api.tabsById.get(1).url;
+  const old=await api.sessions.getTabValue(1,gateSessionKey);
+  const evidence=old.matches.find(entry=>entry[6]==='DisabledMarker');
+  assert.equal(evidence[4],'DisabledMarker');
+  const check=async (id,target)=>{
+    assert.equal(gate(api.tabsById.get(id).url).url,target);
+    assert.equal((await api.gateAction(id,'status')).keyword,'GateMarker');
+    const proof=await api.sessions.getTabValue(id,gateSessionKey);
+    assert.deepEqual(proof.matches.find(entry=>entry[0]===evidence[0]),[evidence[0],evidence[1],null,true]);
+    assert.doesNotMatch(JSON.stringify(proof),/DisabledMarker|Private body|source\.invalid/);
+  };
+  const disabled=structuredClone(config);
+  disabled.legacy.options.disable2=true;
+  await first.live.transaction(()=>({config:disabled}));
+  assert.equal(api.tabsById.get(1).url,address);
+  await check(1,yt);
+  api.open(tab(2,other,document));
+  await first.flush();
+  assert.ok(api.messages.some(message=>message.id===2 && message.type==='website-page-info' && message.text),
+    'the enabled selector still reads the new document');
+  await check(2,other);
+
+  await first.live.stop();
+  await api.sessions.setTabValue(1,gateSessionKey,old);
+  await setup(t,disabled,api,{checkpoint:first.live.checkpoint()});
+  assert.equal(api.tabsById.get(1).url,address);
+  await check(1,yt);
 });
 
 test('disabled Advanced referrer decisions count already-open tabs on restart without holding enabled blocks',async t=>{
-  const {config}=migrateLegacy({numSets:'2',sites1:'>source.invalid',limitMins1:'10',limitPeriod1:'3600',disable1:true,
+  const {config}=migrateLegacy({numSets:'2',sites1:'>source.invalid ~CountingMarker',limitMins1:'10',limitPeriod1:'3600',disable1:true,
     sites2:'youtube.com',times2:'0000-2400',days1:Array(7).fill(true),days2:Array(7).fill(true),
     activeBlock1:true,activeBlock2:true},{now:now()});
   const first=await setup(t,config,browserFixture([]));
@@ -2329,6 +2425,8 @@ test('disabled Advanced referrer decisions count already-open tabs on restart wi
     tab(2,yt,{status:'loading'})]);
   const {live,step}=await setup(t,config,api,{checkpoint:first.live.checkpoint()});
   assert.equal(gate(api.tabsById.get(2).url).url,yt,'unavailable accounting metadata must not hold the enabled block');
+  const request=api.messages.find(message=>message.id===1 && message.type==='website-page-info');
+  assert.equal(request?.text,false,'disabled Advanced accounting requests the referrer but not the body');
   await step(3);
   const tracked=Object.values(live.snapshot()).find(site=>site.legacySet===1);
   assert.equal(api.tabsById.get(1).url,article);
@@ -2344,6 +2442,7 @@ test('disabled converted fixed allowances count body and referrer matches withou
   const article={status:'complete',text:'BodyAllowanceMarker'};
   const api=browserFixture([tab(1,yt,article)]);
   const {live,step,flush}=await setup(t,config,api);
+  assert.ok(api.messages.some(message=>message.type==='website-page-info' && message.text));
   await step(3);
   assert.equal(api.tabsById.get(1).url,yt,'exhaustion cannot enable the disabled rule');
   assert.equal(live.snapshot()[site.id].budgets[0].balance,0);
