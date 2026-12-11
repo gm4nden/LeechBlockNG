@@ -461,6 +461,26 @@ test('an overlapping future cosmetic filter does not delay document return after
   assert.deepEqual(filters,['grayscale']);
 });
 
+test('the installed gate forecasts the higher Advanced filter taking over a later all-day block',async t=>{
+  const cfg={sites:[],rules:[],legacy:{sets:[1,2],options:{numSets:'2',
+    sites1:'share.example',sites2:'share.example',days1:Array(7).fill(true),days2:Array(7).fill(true),
+    activeBlock1:true,activeBlock2:true,applyFilter1:true,filterName1:'grayscale',
+    times1:'1430-1500',times2:'0000-2400'}}};
+  const url='https://share.example/article',f=clockFixture(time('14:20'),[url]), filters=[];
+  f.browser.tabs.sendMessage=async(_id,msg)=>{
+    if (msg.type==='website-filter' && msg.filter) {filters.push(msg.filter);return {accepted:true};}
+  };
+  const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const gate=await f.gateAction(1,'status');
+  assert.equal(gate.state,'blocked');
+  assert.equal(gate.nextTime,time('14:30'));
+  assert.equal(gate.nextTimeIsLowerBound,true);
+  f.step(10*minute);await live.flush();
+  assert.equal(f.tabs.get(1).url,url);
+  assert.deepEqual(filters,['grayscale']);
+});
+
 test('an unavailable filter that has fallen back to a navigation gate remains in the common-opening forecast',async t=>{
   const cfg=overlapConfig([
     rule('hard','block',{schedule:[band('09:15','10:00')]}),

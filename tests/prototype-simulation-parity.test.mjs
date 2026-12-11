@@ -99,7 +99,7 @@ test('budget-only OR supports sub-minute usage and multiweek periods', () => {
   assert.equal(run.sites.a.nextTime, clock('13:00:00') + 30 * 86400000);
 });
 
-test('per-site override honors opt-in, expires independently of lockdown and never clears edit-protection bindings', () => {
+test('global override honors opt-in, expires independently of lockdown and never clears edit-protection bindings', () => {
   const sites = [website(), website('b')];
   const rules = [rule('flex', 'block', {allowOverride: true, members: ['a', 'b']}), rule('firm', 'block', {schedule: window('13:01', '13:02')})];
   const actions = [open(), open({}, 'b'), action('override', {minutes: 5}), advance(1), advance(1), action('lockdown', {minutes: 2}), advance(1), action('lockdown', {minutes: .5}), advance(1), advance(1)];
@@ -120,7 +120,7 @@ test('per-site override honors opt-in, expires independently of lockdown and nev
   assert.equal(run.sites.a.overrideUntil, null);
   assert.equal(run.sites.a.countedMinutes, 2);
   assert.equal(run.sites.b.state, 'blocked');
-  assert.equal(run.sites.b.countedMinutes, 0);
+  assert.equal(run.sites.b.countedMinutes, 5);
 });
 
 test('a deferred opted-in entry gate resumes without repeating the firm entry wait', () => {

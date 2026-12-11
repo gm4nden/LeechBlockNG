@@ -282,12 +282,12 @@ test('classic cancellation commands clear only their own persisted field and can
   assert.equal(ledger(engine).state, 'blocked');
   engine.apply(action('cancel-lockdown'));
   assert.equal(ledger(engine).state, 'allowed');
-  assert.equal(engine.checkpoint().sites.yt.overrideUntil, start + 10 * minute);
+  assert.equal(engine.checkpoint().overrideUsage.until, start + 10 * minute);
   advance(engine, 1);
   assert.deepEqual(ledger(engine).bindings.map(binding => binding.id), ['firm']);
   engine.apply(action('lockdown', {minutes: 3}));
   engine.apply(action('cancel-override'));
-  assert.equal(engine.checkpoint().sites.yt.overrideUntil, null);
+  assert.equal(engine.checkpoint().overrideUsage.until, null);
   assert.equal(engine.checkpoint().sites.yt.lockdownUntil, start + 4 * minute);
   assert.deepEqual(ledger(engine).bindings.map(binding => binding.id), ['lockdown', 'flex', 'firm']);
   engine.apply(action('set-lockdown',{until:start+2*minute}));

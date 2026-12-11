@@ -456,6 +456,7 @@ function finishTimerDrag(save) {
 		// Keep the dropped position through stale ticks until the saved update arrives.
 		browser.runtime.sendMessage({
 			type: "website-timer-position", ruleId: timer.data.ruleId,
+			url: document.URL, documentId: gWebsiteDocumentId,
 			anchor: pending.position.anchor, x: pending.position.x, y: pending.position.y
 		}).then(response => {
 			if (timer.pending != pending) {
@@ -668,10 +669,14 @@ function handleMessage(message, sender, sendResponse) {
 			if (message.url === document.URL) {
 				const ready = document.readyState !== "loading";
 				sendResponse({
-					url: document.URL, documentId: gWebsiteDocumentId, referrer: document.referrer,
+					url: document.URL, documentId: gWebsiteDocumentId, referrer: document.referrer, focus: document.hasFocus(),
 					...(ready ? { title: document.title, text: message.text ? document.body?.innerText ?? "" : "" } : {})
 				});
 			}
+			break;
+
+		case "website-document-id":
+			if (message.url === document.URL) sendResponse(gWebsiteDocumentId);
 			break;
 
 		case "website-pause-media":

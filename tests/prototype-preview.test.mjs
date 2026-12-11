@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {savedBlockingRuleIds} from '../prototype/editor-locks.mjs';
 import {scenarioFor,detachSnapshot} from '../prototype/preview-scenario.mjs';
 import {simulate} from '../prototype/simulation.mjs';
+import {compileInstalledRules, legacySiteId} from '../prototype/installed-rules.mjs';
 
 const monday = 86400;
 const at = (hour, min = 0, sec = 0) => monday + hour * 3600 + min * 60 + sec;
@@ -157,4 +158,70 @@ test('Preview forecasts page access separately from unfiltered access',()=>{
   const allDayFilter={...config,rules:[config.rules[0],{...config.rules[1], schedule:allDay}]};
   assert.equal(run(allDayFilter).nextTime,pageReturn);
   assert.equal(run(allDayFilter).unfilteredTime,null);
+});
+
+function withAdvanced(sets, sites = [], rules = []) {
+  const options = {numSets:String(sets.length)};
+  sets.forEach((set,i)=>{
+    const fields = {timerId:`88888888-8888-4888-8888-${String(i+1).padStart(12,'0')}`,sites:'example.com',
+      days:Array(7).fill(true),times:'0000-2400',activeBlock:true,...set};
+    for (const [key,value] of Object.entries(fields)) options[key+(i+1)] = value;
+  });
+  return compileInstalledRules({sites,rules,legacy:{sets:sets.map((_,i)=>i+1),options}});
+}
+
+test('a higher-priority Advanced filter can open a page while a later set still blocks',()=>{
+  const filter={times:'1430-1500',applyFilter:true}, hard={times:'0000-2400'};
+  const start=new Date(2026,11,7,14,20).getTime(), openAt=start+600_000;
+  for (const [sets,expected] of [[[filter,hard],openAt],[[hard,filter],null]]) {
+    const cfg=withAdvanced(sets), site=cfg.sites[0].id;
+    const run=simulate(cfg,{start,visitSite:site,actions:[
+      {type:'open',site,url:'https://example.com/'},{type:'advance',seconds:600}]});
+    assert.equal(run.timeline[1].visit.nextTime,expected);
+    assert.equal(run.visit.response.action,expected ? 'filter' : 'block');
+    assert.equal(run.visit.unfilteredTime,null);
+  }
+});
+
+test('an uninterrupted visit does not owe a second navigation-only band in its opening forecast',()=>{
+  const site=visit('native');
+  const cfg=withAdvanced([{times:'1400-1410,1430-1600',activeBlock:false}],[site],
+    [block('native-gate',site.id,{schedule:[{days:[1],start:'14:00',end:'15:00'}]})]);
+  const start=new Date(2026,11,7,14,5).getTime();
+  const actions=[{type:'open',site:site.id,url:'https://example.com/'},{type:'advance',seconds:55*60}];
+  const run=simulate(cfg,{start,visitSite:site.id,actions});
+  assert.equal(run.timeline[1].visit.nextTime,start+55*60_000);
+  assert.equal(run.visit.state,'allowed');
+  actions.push({type:'open',site:site.id,url:'https://example.com/another'});
+  assert.equal(simulate(cfg,{start,visitSite:site.id,actions}).visit.nextTime,start+115*60_000);
+});
+
+test('a fresh excluded filter URL uses the fallback gate; a fragment or a file does not match the manifest exclusion',()=>{
+  const site={...visit('soft'),blockAction:'filter',legacyMatch:true,patterns:[],regexBlock:'.*'};
+  const cfg={sites:[site],rules:[block('soft-rule',site.id)]};
+  for (const [url,fallback] of [['https://example.com/lb-custom',true],['https://example.com/?mode=lb-custom',true],
+    ['https://example.com/#lb-custom',false],['file:///lb-custom.html',false]]) {
+    const start=new Date(2026,11,7,14,20).getTime();
+    const run=simulate(cfg,{start,visitSite:site.id,actions:[{type:'open',site:site.id,url}]});
+    assert.equal(run.visit.response.action,fallback ? 'block' : 'filter',url);
+    assert.equal(run.visit.nextTime,fallback ? null : start,url);
+  }
+});
+
+test('Preview resolves the actual redirect and allows an overlapping password on a self-redirect gate',()=>{
+  const url='https://example.com/story', start=new Date(2026,11,7,14,20).getTime();
+  const cfg=withAdvanced([{sites:'example.com ~News',titleOnly:true,blockURL:'https://break.example/?set=$S&word=$K&article=$U'}]);
+  const site=cfg.sites[0].id;
+  const run=simulate(cfg,{start,visitSite:site,actions:[{type:'open',site,url,title:'News today'}]});
+  assert.equal(run.visit.response.redirectUrl,'https://break.example/?set=1&word=News&article='+url);
+  const self={...visit('self'),blockAction:'redirect',redirectUrl:url};
+  const password=withAdvanced([{blockURL:'password.html?$S&$U',passwordRequire:'3',passwordSetSpec:'sample'}],
+    [self],[block('self-rule','self')]);
+  const proof=legacySiteId(password.legacy.options.timerId1);
+  const replay=simulate(password,{start,visitSite:self.id,actions:[
+    {type:'open',site:self.id,url},{type:'password',site:self.id,classicVerifiedSites:[proof]}]});
+  assert.equal(replay.timeline[1].visit.response.action,'block');
+  assert.deepEqual(replay.timeline[1].visit.passwordSites,[proof]);
+  assert.equal(replay.sites[proof].passwordGranted,true);
+  assert.equal(replay.visit.state,'blocked','the native self-redirect is still firm');
 });

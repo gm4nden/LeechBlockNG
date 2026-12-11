@@ -18,6 +18,8 @@ The private package uses the UI assets from the [official LeechBlock NG 1.8 rele
 
 A fresh install has no website restrictions and no scheduled editing lock. An in-place update keeps the same add-on ID, compatible set and timer identities, counters and explicit protection choices. A delay brought over from Classic still applies separately to each tab and host; a new website entry delay covers the whole visit. All restrictions use one enforcement engine. Block sets with advanced settings appear under **Advanced restrictions**, including those that need the Classic editor for changes. Use **Preview** to simulate these restrictions alongside website rules; a specific page address also tests overlapping website profiles.
 
+Preview distinguishes the first time you can use a page from the time its filter ends. If Firefox cannot apply the filter, the block page stays in effect instead. For a redirect, enter the page address to see the destination the rule would use.
+
 If Firefox cannot identify an open Reader View article after a restart, LeechBlock keeps its referrer-based restrictions but does not assume a saved exemption still applies. Reopen the article from its referring page to re-establish that exemption.
 
 When a block or wait on a local file ends, reopen the file yourself: use Back if it was the previous page, or paste the file address shown on the gate into Firefox’s address bar. Even an automatic countdown cannot reopen a file in Firefox.

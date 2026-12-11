@@ -672,6 +672,10 @@ def preview_parity(browser, url):
             activeBlock1:true,blockURL1:'password.html?$S&$U',passwordRequire1:'3',passwordSetSpec1:'sample',
           }}});
           mount('blank-response','blank',blank);
+          const roles=[site('role-hard','block'),site('role-filter','filter')];
+          const shared=rule('shared',until('14:50'),{name:'Reading limit',members:roles.map(s=>s.id)});
+          mount('shared-roles','role-hard',{sites:roles,rules:[shared]},{sites:[...roles].reverse(),rules:[shared]});
+          mount('excluded-filter','only-filter',{sites:[site('only-filter','filter')],rules:[rule('only-filter',always)]});
         }).then(()=>done(true),error=>done(error.stack));
     """)
     assert rendered is True, rendered
@@ -690,7 +694,7 @@ def preview_parity(browser, url):
     assert 'Earliest possible access:' in saved and page_return in saved
     assert 'Earliest unfiltered access:' in saved and filter_end in saved
     css('#predictions [data-preview-control=advance-10m]').click()
-    assert 'The page is accessible now with filtering' in text('#predictions .preview-gate')
+    assert 'If Firefox can apply the filter, the page is accessible now' in text('#predictions .preview-gate')
     assert css('#predictions .preview-surface').is_displayed()
     assert css('#blank-response [aria-label="Simulated blank page"]')
     assert not browser.find_elements(By.CSS_SELECTOR,'#blank-response [data-preview-control=password-submit]')
@@ -702,6 +706,17 @@ def preview_parity(browser, url):
     css('#waits [data-preview-control=finish-wait]').click()
     css('#waits [data-preview-control=continue]').click()
     assert 'Access allowed' in text('#waits .preview-gate-title')
+    assert 'blocked by Reading limit' in text('#shared-roles .preview-gate-title')
+    css('#shared-roles [data-preview-detail=rule-details] > summary').click()
+    cards=browser.find_elements(By.CSS_SELECTOR,'#shared-roles .preview-comparison > section')
+    assert len(cards)==2
+    for card in cards:
+        assert 'Reading limit — Next possible opening' in card.text and 'Reading limit — Earliest filter end' in card.text
+    css('#excluded-filter [data-preview-detail=page-test] > summary').click()
+    css('#excluded-filter [data-preview-control=page-url]').send_keys('https://example.test/lb-custom')
+    css('#excluded-filter [data-preview-control=page-test-submit]').click()
+    assert 'Firefox cannot filter this address' in text('#excluded-filter .preview-gate')
+    assert not browser.find_elements(By.CSS_SELECTOR,'#excluded-filter .preview-surface')
     print('PASS Preview separates page return from filter release, suppresses a losing password, and shows the longest pending wait.')
 
 

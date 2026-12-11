@@ -22,6 +22,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from marionette_driver import By
 from marionette_driver.addons import Addons
+from marionette_driver.keys import Keys
 from marionette_driver.marionette import Marionette
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -315,7 +316,7 @@ def gates(w,port):
     w.commit(file_repeat)
     with tempfile.TemporaryDirectory() as folder:
         page=Path(folder)/'article.html'
-        page.write_text('<title>Local reading fixture</title>')
+        page.write_text('<title>Local reading fixture</title><main style="padding:5rem"><a id="chapter-link" href="#chapter">Next chapter</a><p id="chapter">Chapter two</p></main>')
         # Grant only this add-on the file access a user can enable in about:addons.
         # Without it Firefox can match a file tab but cannot inject its timer.
         with w.b.using_context('chrome'):
@@ -342,6 +343,13 @@ def gates(w,port):
         until(lambda:w.text('#title')=='You can reopen this file','finished file interruption did not offer manual return')
         w.b.navigate(page.as_uri())
         until(lambda:'1:00' in w.text('.leechblock-timer-row'),'manually reopened file did not resume its countdown')
+        w.click('#chapter-link')
+        until(lambda:w.b.get_url().endswith('#chapter'),'article did not navigate to its chapter')
+        w.css('.leechblock-timer-handle').send_keys(Keys.ARROW_RIGHT)
+        w.edit()
+        until(lambda:w.op('load')['workspace']['config']['rules'][0]['timer']['offsetX']=='3',
+              'Firefox did not save the keyboard timer move after the fragment navigation')
+        print('PASS moving the visible timer after a chapter link saves its new position.',flush=True)
     print('PASS file-access opt-in shows the countdown on a local page; its completed interruption allows manual return and the countdown resumes.',flush=True)
 
 

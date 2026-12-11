@@ -25,7 +25,7 @@ async function profile(seed=sampleConfig(),saved={},{
   const api={repo,saved,set:t=>instant=t,error:v=>refuse=v,wait:f=>delay=f,draft:()=>structuredClone(repo.config()),save:(draft,extra)=>repo.commit({actor:7,base:repo.revision(),draft,...extra})};
   api.checkpoint=()=>engine.checkpoint();
   api.open=(rule,url,site=rule.members[0],tab=rule.id)=>engine.apply({type:'open',site,tab,url,focused:true});
-  api.advance=t=>{instant=t;engine.advanceTo(t);};
+  api.advance=(t,options)=>{instant=t;engine.advanceTo(t,options);};
   api.snapshot=()=>engine.snapshot();
   api.setLockdowns=(ids,until)=>engine.setLockdowns(ids,until);
   api.restartStatistics=async ids=>{
@@ -77,6 +77,47 @@ test('changing a spent fixed budget to rolling needs informed consent; restoring
   assert.equal(p.repo.status(7,true).seeds[rule.id].spent,35);
   const deleted=p.draft();deleted.rules=deleted.rules.filter(r=>r.id!==rule.id);await p.save(deleted);await p.save(draft,{allowLossy:true});
   assert.equal(p.repo.status(7,true).seeds[rule.id].spent,35);
+});
+
+test('History restores omitted repeat members independently across a restart',async()=>{
+  const makeSite=id=>({id,name:id,patterns:[`${id}.example`],exceptions:[],basis:'open'});
+  const rule={id:'shared-repeat',name:'Shared repeat',kind:'repeat',shared:true,enabled:true,members:['owed','partial','remaining'],
+    schedule:[{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],interval:1,waitSeconds:30,autoStart:false,autoContinue:true,requireFocus:false};
+  const config={sites:rule.members.map(makeSite),rules:[rule],protection:{enabled:false,windows:[],surfaces:[]}};
+  const p=await profile(config),open=(profile,site)=>profile.open(rule,`https://${site}.example/`,site,site);
+  const time=seconds=>at(10,5)+seconds*1000;
+  open(p,'owed');
+  p.advance(time(30));open(p,'partial');
+  p.advance(time(45));open(p,'remaining');
+  p.advance(time(60));
+  const longer=p.draft();
+  longer.rules[0].interval=2;
+  await p.save(longer);
+  assert.equal(p.snapshot().owed.state,'click','raising the interval does not clear the pending wait');
+
+  for(const site of ['owed','partial']) {
+    const draft=p.draft();
+    draft.rules[0].members=draft.rules[0].members.filter(id=>id!==site);
+    await p.save(draft);
+    assert.equal(p.snapshot()[site].state,'allowed');
+  }
+  p.advance(time(80));
+  await p.repo.persist(p.checkpoint());
+
+  const restarted=await profile(config,p.saved,{start:false});
+  restarted.set(time(80));
+  await restarted.repo.start();
+  const prior=restarted.repo.status(7,true).workspace.versions[1].config;
+  await restarted.save(withCurrentAccess(prior,restarted.repo.config()));
+  for(const site of rule.members) open(restarted,site);
+  assert.equal(restarted.snapshot().owed.state,'click','the member still owes its full wait');
+  assert.equal(restarted.snapshot().partial.state,'allowed');
+  assert.equal(restarted.snapshot().remaining.state,'allowed');
+  restarted.advance(time(165));
+  assert.equal(restarted.snapshot().remaining.state,'click','the uninterrupted member kept accruing while the others were absent');
+  assert.equal(restarted.snapshot().partial.state,'allowed');
+  restarted.advance(time(170));
+  assert.equal(restarted.snapshot().partial.state,'click','the restored member kept exactly its pre-removal progress');
 });
 
 const days=Array(7).fill(true), start=at(10,5);
@@ -241,6 +282,30 @@ for(const previouslyClassic of [false,true]) test(`schema1 usage follows the pre
   assert.deepEqual(p.checkpoint().statistics[id],previouslyClassic?classicStat:nativeStat);
 });
 
+test('schema1 upgrade credits a scheduled grant crossed during downtime only once',async()=>{
+  const site={id:'grant',name:'Grant',patterns:['grant.example'],exceptions:[],basis:'open'};
+  const rule={id:'scheduled-grant',name:'Scheduled grant',kind:'budget',enabled:true,members:[site.id],
+    schedule:[{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],method:'scheduled',amount:5,
+    grants:[{days:[0,1,2,3,4,5,6],time:'12:00',amount:1}]};
+  const config={sites:[site],rules:[rule],protection:{enabled:false,windows:[],surfaces:[]}};
+  const checkpoint=createEngine(config,{start:at(11,55)}).checkpoint();
+  delete checkpoint.elapsedTime;
+  delete checkpoint.civilHighWater;
+  const saved=previousProfile(config,checkpoint);
+  const p=await profile(config,saved,{start:false});
+  p.set(at(12,5));
+  await p.repo.start();
+  assert.equal(p.checkpoint().budgets[rule.id].balance,60_000);
+
+  p.advance(at(11,55),{elapsed:0});
+  await p.repo.persist(p.checkpoint());
+  const restarted=await profile(config,saved,{start:false});
+  restarted.set(at(11,55));
+  await restarted.repo.start();
+  restarted.advance(at(12));
+  assert.equal(restarted.checkpoint().budgets[rule.id].balance,60_000,'rewinding and restarting cannot credit noon a second time');
+});
+
 test('schema1 upgrade imports a live physical override after a backward wall clock correction',async()=>{
   const now=at(10,3),until=at(10,12),oldTime=at(11);
   const config=migrateLegacy({numSets:'2',sites1:'native-override.example',activeBlock1:true,days1:days,times1:'0000-2400',
@@ -265,7 +330,35 @@ test('schema1 upgrade imports a live physical override after a backward wall clo
   assert.deepEqual(states(),['blocked','blocked']);
 });
 
-test('schema1 upgrade preserves per-site repeat waits and progress without a Statistics or budget row',async()=>{
+test('schema1 physical lockdown and minimum block last until their current wall deadlines after a rewind',async()=>{
+  const now=at(10,3),oldTime=at(11),lock=at(10,8),minimum=at(10,12);
+  const config=migrateLegacy({numSets:'2',
+    sites1:'native-hold.example',activeBlock1:true,days1:days,times1:'0000-0100',
+    sites2:'classic-hold.example',activeBlock2:true,days2:days,times2:'0000-0100',minBlock2:'1'},{now}).config;
+  config.legacy.options.clockOffset='15';
+  const cp=createEngine({...config,legacy:undefined},{start:oldTime}).checkpoint();
+  const physical={...config.legacy.options,
+    timedata1:[at(8,15)/1000,0,0,0,lock/1000+900,0,0,0,0],
+    timedata2:[at(8,15)/1000,0,0,0,lock/1000+900,0,0,0,minimum/1000+900]};
+  const p=await profile(config,previousProfile(config,cp),{start:false,readLegacyProfile:()=>physical});
+  p.set(now);
+  await p.repo.start();
+  const [native,classic]=p.repo.effectiveConfig().rules;
+  p.open(native,'https://native-hold.example/');
+  p.open(classic,'https://classic-hold.example/');
+  const states=()=>[native,classic].map(rule=>p.snapshot()[rule.members[0]].state);
+  assert.deepEqual(states(),['blocked','blocked']);
+  p.advance(lock-1000);
+  assert.deepEqual(states(),['blocked','blocked']);
+  p.advance(lock);
+  assert.deepEqual(states(),['allowed','blocked']);
+  p.advance(minimum-1000);
+  assert.deepEqual(states(),['allowed','blocked']);
+  p.advance(minimum);
+  assert.deepEqual(states(),['allowed','allowed']);
+});
+
+test('schema1 upgrade preserves native repeat waits and progress and recovers missing Statistics from Classic',async()=>{
   const config=migrateLegacy({numSets:'1',sites1:'pending.example',activeBlock1:true,days1:days,times1:'0000-2400'},{now:start}).config;
   const [pending]=config.sites,progress={...pending,id:'progress',name:'Progress',patterns:['progress.example']},[rule]=config.rules;
   config.sites.push(progress);
@@ -278,6 +371,7 @@ test('schema1 upgrade preserves per-site repeat waits and progress without a Sta
   cp.sites[progress.id].repeats[rule.id]={counted:90_000,due:false};
   const physical={...config.legacy.options,timedata1:[at(8)/1000,540,0,0,0,0,0,0,0]};
   const p=await profile(config,previousProfile(config,cp),{readLegacyProfile:()=>physical});
+  assert.deepEqual(p.checkpoint().statistics[rule.id],{start:at(8),total:540_000});
   p.open(rule,'https://pending.example/');
   p.open(rule,'https://progress.example/',progress.id,'progress-tab');
   assert.equal(p.snapshot()[pending.id].state,'click');
@@ -286,6 +380,18 @@ test('schema1 upgrade preserves per-site repeat waits and progress without a Sta
   assert.equal(p.snapshot()[progress.id].state,'allowed');
   p.advance(start+30_000);
   assert.equal(p.snapshot()[progress.id].state,'click');
+});
+
+test('schema1 upgrade recovers missing Statistics without replacing native budget debit',async()=>{
+  const config=migrateLegacy({numSets:'1',sites1:'native-budget.example',activeBlock1:true,days1:days,
+    limitMins1:'30',limitPeriod1:'3600'},{now:start}).config;
+  const [rule]=config.rules;
+  const cp=createEngine(config,{start,seeds:{[rule.id]:{spent:12}}}).checkpoint();
+  delete cp.statistics[rule.id];
+  const physical={...config.legacy.options,timedata1:[at(8)/1000,540,at(10)/1000,27*60,0,0,0,0,0]};
+  const p=await profile(config,previousProfile(config,cp),{readLegacyProfile:()=>physical});
+  assert.deepEqual(p.checkpoint().statistics[rule.id],{start:at(8),total:540_000});
+  assert.equal(p.checkpoint().budgets[rule.id].balance,18*60_000);
 });
 
 test('a removed managed non-budget retains its lockdown and shifted Statistics across restarts',async()=>{
@@ -342,6 +448,23 @@ test('a fresh physical profile keeps advanced usage, whereas an options-only imp
   assert.equal(other.checkpoint().statistics[id].total,0);
   assert.equal(other.checkpoint().lockdowns[id],undefined);
   assert.ok(!/timedata\d|classicPolicy|classicGeneral/.test(JSON.stringify(other.saved[STATE].workspace.versions)));
+});
+
+test('first Classic import archives lifetime Statistics from a cleared slot without installing a restriction',async()=>{
+  const physical={numSets:'1',timerId1:'01010101-0101-4101-8101-010101010101',clockOffset:'15',
+    sites1:'',timedata1:[at(8,15)/1000,540,0,0,0,0,0,0,0]};
+  const {config,seeds}=migrateLegacy(physical,{now:start});
+  const p=await profile(config,{}, {seeds,readLegacyProfile:()=>physical});
+  const id=ruleId(config,1),expected={id,start:at(8,15),total:540_000,clockShift:15*60_000,legacySet:1,name:undefined};
+  const assertArchived=profile=>{
+    assert.deepEqual(profile.repo.effectiveConfig().rules,[]);
+    assert.deepEqual(profile.checkpoint().budgets,{});
+    assert.deepEqual(profile.checkpoint().statistics,{});
+    assert.deepEqual([...profile.repo.retiredStatistics()],[expected]);
+  };
+  assertArchived(p);
+  const restarted=await profile(config,p.saved,{readLegacyProfile:()=>assert.fail('the archived Statistics must not require another Classic import')});
+  assertArchived(restarted);
 });
 
 test('a removed advanced allowance is archived by native identity and restored without a physical sample',async()=>{

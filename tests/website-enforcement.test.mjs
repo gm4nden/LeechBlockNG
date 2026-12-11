@@ -82,7 +82,9 @@ function browserFixture(initial) {
         messages.push({id,...structuredClone(message)});
         if (message.type==='website-pause-media' && t.url===message.url) return [{kind:'video',index:0,seconds:id*37,playing:t.audible}];
         if (message.type==='website-resume-media' || message.type==='website-filter') return {accepted:true};
-        if (message.type==='website-page-info' && t.status!=='loading') return {url:t.url,documentId:documentIds.get(id),title:t.title,text:t.text??'',referrer:t.referrer??''};
+        if (message.type==='website-document-id' && t.url===message.url) return documentIds.get(id);
+        if (message.type==='website-page-info' && t.status!=='loading') return {url:t.url,documentId:documentIds.get(id),
+          title:t.title,text:t.text??'',referrer:t.referrer??'',focus:t.documentFocused};
       },
     },
     windows:{onFocusChanged:signal(),async getLastFocused() { return {id:1,focused:api.focused}; }},
@@ -897,10 +899,40 @@ test('visible countdowns, badge eligibility and authorized position changes are 
   assert.deepEqual(rows.map(r=>[r.id,r.secsLeft,r.size,r.anchor,r.showLabel]),[['website:short-display',300,'3','8',true],['website:daily-display',10800,'1','0',false]]);
   assert.equal(api.badge.get(1),'');
   const move={type:'website-timer-position',ruleId:short.id,anchor:'4',x:8,y:12};
-  const request=async id=>Promise.all(api.runtime.onMessage.emit(move,{tab:api.tabsById.get(id),url:api.tabsById.get(id).url})).then(v=>v[0]);
+  const request=async id=>{
+    const {url}=api.tabsById.get(id);
+    const sender={frameId:0,tab:api.tabsById.get(id),url};
+    return Promise.all(api.runtime.onMessage.emit({...move,url,documentId:api.documentId(id)},sender)).then(v=>v[0]);
+  };
   assert.deepEqual(await request(2),{saved:false});
   assert.deepEqual(await request(1),{saved:true});
   assert.deepEqual(moves,[[short.id,{anchor:'4',offsetX:'8',offsetY:'12'},1]]);
+});
+
+test('timer moves follow hash and SPA routes only for the current top-frame document',async t=>{
+  const config=fixture();
+  const rule=config.rules.find(r=>r.kind==='budget');
+  rule.timer={visible:true};
+  config.rules=[rule];
+  const api=browserFixture([tab(1,yt)]);
+  const moves=[];
+  const {flush}=await setup(t,config,api,{moveTimer:(_id,position)=>{moves.push(position.offsetX);return true;}});
+  const original=api.documentId(1);
+  const request=(url,documentId,frameId=0,x=1)=>Promise.all(api.runtime.onMessage.emit({
+    type:'website-timer-position',ruleId:rule.id,anchor:'4',x,y:12,url,documentId,
+  },{frameId,url:yt,tab:structuredClone(api.tabsById.get(1))})).then(([reply])=>reply);
+  const fragment=yt+'#chapter';
+  api.tabsById.get(1).url=fragment;
+  assert.deepEqual(await request(fragment,original),{saved:true},'the URL can change before Firefox reports it');
+  api.webNavigation.onReferenceFragmentUpdated.emit({tabId:1,frameId:0,url:fragment});
+  api.navigate(1,other,true);
+  await flush();
+  assert.deepEqual(await request(other,original,0,2),{saved:true},'sender.url still names the original route');
+  assert.deepEqual(await request(other,original,3,3),{saved:false});
+  api.change(1,{status:'complete'},true);
+  assert.deepEqual(await request(other,original,0,4),{saved:false},'a replacement at the same URL cannot save the outgoing timer');
+  assert.deepEqual(await request(other,api.documentId(1),0,5),{saved:true});
+  assert.deepEqual(moves,['1','2','5']);
 });
 
 test('managed Classic and authored firm rules are evaluated together',async t=>{
@@ -1030,6 +1062,45 @@ for (const showKeyword of [true,false]) test(`an Advanced delay shows only the s
   assert.equal(api.tabsById.get(2).url,address,'the second matching set still gates the same visit');
   assert.equal((await api.gateAction(2,'status')).keyword,'Secondmarker');
   assert.equal(session().includes('Firstmarker'),false);
+});
+
+for (const changed of [false,true]) test(`a hidden keyword is retained only for the ${changed?'original, unchanged':'explicit'} custom redirect`,async t=>{
+  const target='https://delay.example/';
+  const redirect='https://redirect.example/lb-custom?keyword=$K';
+  const unrelated='https://different.example/lb-custom?keyword=$K';
+  const {config}=migrateLegacy({
+    numSets:'3',sites1:'delay.example',regexpBlock1:'^https://delay\\.example/',
+    sites2:'delay.example ~RedirectMarker',titleOnly2:true,showKeyword2:false,blockURL2:redirect,
+    sites3:'delay.example ~OtherMarker',titleOnly3:true,showKeyword3:false,blockURL3:'https://unused.example/',
+    activeBlock1:true,activeBlock2:true,activeBlock3:true,
+    days1:Array(7).fill(true),days2:Array(7).fill(true),days3:Array(7).fill(true),
+    times1:'0000-1411',times2:'0000-2400',times3:'0000-2400',
+  },{source:'profile',now:now()});
+  const api=browserFixture([tab(1,target,{status:'complete',title:'Private title with RedirectMarker and OtherMarker'})]);
+  const first=await setup(t,config,api);
+  const address=api.tabsById.get(1).url;
+  assert.equal(gate(address).url,target);
+  assert.equal((await api.gateAction(1,'status')).keyword,null);
+  const proof=()=>JSON.stringify(api.sessionValues.get(1).get(gateSessionKey));
+  assert.match(proof(),/RedirectMarker/);
+  assert.doesNotMatch(proof(),/Private title|OtherMarker/);
+  assert.doesNotMatch(decodeURIComponent(address),/RedirectMarker|OtherMarker/);
+  await first.live.stop();
+  const restarted=await setup(t,config,api,{start:first.clock(),checkpoint:first.live.checkpoint()});
+  assert.equal(api.tabsById.get(1).url,address);
+  assert.equal((await api.gateAction(1,'status')).keyword,null);
+  if (changed) {
+    const edited=structuredClone(config);
+    edited.legacy.options.blockURL2=unrelated;
+    await restarted.live.configure(edited);
+    assert.doesNotMatch(proof(),/RedirectMarker/);
+  }
+  await restarted.step(60);
+  const destination=(changed?unrelated:redirect).replace('$K',changed?'':'RedirectMarker');
+  assert.equal(api.tabsById.get(1).url,destination);
+  const info=await restarted.live.customBlockInfo(1,destination);
+  assert.equal(info.blockedSet,2);
+  assert.equal(info.keywordMatch,null);
 });
 
 test('Classic password admission is an extension gate action for that set only',async t=>{
@@ -1885,6 +1956,33 @@ for (const ordering of ['history event only','tabs URL only','tabs URL then hist
   assert.equal((await api.gateAction(1,'status')).state,'click');
 });
 
+for (const corroborate of ['content token','history event']) test(`a tabs URL update does not restart the Advanced grace confirmed by ${corroborate}`,async t=>{
+  const {config}=migrateLegacy({numSets:'1',sites1:'youtube.com',regexpBlock1:'^https://www\\.youtube\\.com/',
+    times1:'0000-2400',days1:Array(7).fill(true),waitSecs1:'10',activeBlock1:true},{source:'profile',now:now()});
+  const api=browserFixture([tab(1,yt,{status:'complete'}),tab(2,yt,{status:'complete'})]);
+  const waitingForHistory=corroborate==='history event';
+  const send=api.tabs.sendMessage;
+  if (waitingForHistory) api.tabs.sendMessage=(id,message,...args)=>
+    id===1 && message.type==='website-page-info' && message.url===other ? undefined : send(id,message,...args);
+  const {live,advance,step,flush}=await setup(t,config,api);
+  await step(8);
+  assert.equal(api.tabsById.get(1).url,yt);
+  api.change(1,{url:other},false);
+  api.navigate(2,other);
+  api.change(2,{status:'complete'});
+  await flush();
+  assert.equal(api.tabsById.get(1).url,other,'the original grace still has two seconds left');
+  const history=()=>api.webNavigation.onHistoryStateUpdated.emit({tabId:1,frameId:0,url:other});
+  if (waitingForHistory) history();
+  advance(2);
+  await live.customBlockInfo(1,other); // Evaluate without a scan or a delayed history event.
+  assert.equal(gate(api.tabsById.get(1).url).url,other);
+  if (!waitingForHistory) history();
+  assert.equal(api.tabsById.get(2).url,other,'a new document gets a fresh grace period');
+  await step(8);
+  assert.equal(gate(api.tabsById.get(2).url).url,other);
+});
+
 test('a late article commit adds a navigation delay to an existing filter fallback gate across restart',async t=>{
   const config=fixture();
   config.legacy={options:{activeBlock1:false}};
@@ -2049,6 +2147,47 @@ for (const [scope,classic] of [['background',false],['active',true]]) test(`an e
   assert.equal(api.tabsById.get(1).url,yt,'confirmed out-of-scope tabs can return');
 });
 
+for (const stage of ['waiting','continue']) test(`an active-only Advanced delay preserves ${stage} across a window move`,async t=>{
+  const {config}=migrateLegacy({numSets:'1',sites1:'youtube.com',times1:'0000-2400',days1:Array(7).fill(true),
+    activeBlock1:true,activeTabMode1:'1',blockURL1:'delayed.html?$S&$U',delaySecs1:'8',delayCancel1:true,delayAutoLoad1:false},
+  {source:'profile',now:now()});
+  const api=browserFixture([tab(1,yt,{status:'complete'}),tab(2,'https://outside.invalid/',{windowId:2,active:true})]);
+  const {live,step,flush}=await setup(t,config,api);
+  await step(stage==='waiting'?3:8);
+  const address=api.tabsById.get(1).url, status=()=>api.gateAction(1,'status');
+  assert.equal((await status()).state,stage);
+  const moved=api.tabsById.get(1);
+  api.tabsById.delete(1);
+  api.tabs.onDetached.emit(1,{oldWindowId:1});
+  await step(4); // A scan during detachment need not list the tab.
+  const query=holdFirstRead(api.tabs,'query');
+  api.tabsById.set(1,{...moved,windowId:2});
+  api.tabs.onAttached.emit(1,{newWindowId:2});
+  await query.entered;
+  try {
+    api.activate(1); // Activation may arrive before the new window focus.
+    assert.equal(await status(),null);
+    assert.equal(await api.gateAction(1,'continue'),null);
+    assert.equal(api.tabsById.get(1).url,address);
+    api.windows.getLastFocused=async()=>({id:2,focused:true});
+    api.windows.onFocusChanged.emit(2);
+    await live.customBlockInfo(1,yt);
+  } finally {
+    query.release();
+  }
+  await flush();
+  assert.equal(api.tabsById.get(1).url,address);
+  assert.equal((await status()).state,stage);
+  if (stage==='waiting') {
+    assert.equal((await status()).waitSeconds,5,'the move neither charges nor restarts the countdown');
+    await step(5);
+    assert.equal((await status()).state,'continue');
+  }
+  await api.gateAction(1,'continue');
+  await flush();
+  assert.equal(api.tabsById.get(1).url,yt);
+});
+
 test('an Advanced URL regex gates about:config and only offers a manual return',async t=>{
   const {config}=migrateLegacy({numSets:'1',regexpBlock1:'^about:config$',times1:'1400-1411',days1:Array(7).fill(true),
     activeBlock1:true,blockURL1:'blocked.html?$S&$U',reloadSecs1:'1'},{now:now()});
@@ -2159,6 +2298,27 @@ for (const order of ['history event first','tabs event first','blur before URL e
   await flush();
   await step(2);
   assert.equal(remaining(),596,'a late blur from the replaced document cannot stop accounting');
+});
+
+test('Android samples actual document focus after the background has restarted',async t=>{
+  const {config}=migrateLegacy({numSets:'1',sites1:'youtube.com',regexpBlock1:'^https://www\\.youtube\\.com/',
+    limitMins1:'10',limitPeriod1:'3600',days1:Array(7).fill(true),countFocus1:true,useDocFocus:true},{source:'profile',now:now()});
+  const api=browserFixture([tab(1,yt,{status:'complete', documentFocused:true})]);
+  api.runtime.getPlatformInfo=async()=>({os:'android'});
+  const remaining=live=>Math.round(Object.values(live.snapshot()).find(site=>site.legacySet===1).budgets[0].balance*60);
+  const first=await setup(t,config,api);
+  await first.step(2);
+  assert.equal(remaining(first.live),598);
+  await first.live.stop();
+  const current=api.tabsById.get(1);
+  current.documentFocused=false; // The blur happened before the new listener existed.
+  const {live,step}=await setup(t,config,api,{start:first.clock(),checkpoint:first.live.checkpoint()});
+  await step(3);
+  assert.equal(remaining(live),598,'the selected tab is not necessarily focused on Android');
+  current.documentFocused=true;
+  api.runtime.onMessage.emit({type:'website-focus',url:yt,documentId:api.documentId(1),focus:true},{frameId:0,url:yt,tab:current});
+  await step(2);
+  assert.equal(remaining(live),596);
 });
 
 test('correcting rejected custom CSS releases its gate but not an unavailable receiver',async t=>{

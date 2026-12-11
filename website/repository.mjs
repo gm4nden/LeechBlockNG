@@ -103,7 +103,8 @@ function pruneRetired(retired,config) {
     const id=rule.id,old=Object.hasOwn(retired,id) && retired[id];
     if(!old) continue;
     const archive=rule.kind!=='budget' && nativeArchive(old,id);
-    const sites=Object.fromEntries(Object.entries(old.checkpoint.sites).filter(([,site])=>rule.kind!=='repeat' && site.repeats?.[id])
+    const sites=Object.fromEntries(Object.entries(old.checkpoint.sites)
+      .filter(([site,state])=>state.repeats?.[id] && (rule.kind!=='repeat' || !rule.members.includes(site)))
       .map(([site,state])=>[site,{repeats:{[id]:state.repeats[id]}}]));
     if(!Object.keys(sites).length) {
       if(archive) retired[id]=budgetArchive(archive,id);
@@ -117,8 +118,24 @@ function pruneRetired(retired,config) {
 
 function retireRules(rows,previous,next,cp,prune=true) {
   const retired={...rows},active=new Map(next.rules.map(r=>[r.id,r]));
-  for(const rule of previous.rules) if(active.get(rule.id)?.kind!==rule.kind) {
-    const id=rule.id,old=Object.hasOwn(retired,id)?retired[id]:null,row=archiveRule(rule,previous,cp,next),allowance=!cp.budgets[id] && nativeArchive(old,id);
+  for(const rule of previous.rules) {
+    const id=rule.id,nextRule=active.get(id),old=Object.hasOwn(retired,id)?retired[id]:null;
+    if(nextRule?.kind===rule.kind) {
+      if(rule.kind!=='repeat') continue;
+      let sites;
+      for(const site of rule.members) {
+        if(nextRule.members.includes(site)) continue;
+        const repeat=cp.sites[site]?.repeats?.[id];
+        if(!repeat?.counted && !repeat?.due) continue;
+        (sites ??= {...old?.checkpoint.sites})[site]={repeats:{[id]:repeat}};
+      }
+      if(sites) retired[id]={
+        ...old,config:old?.config ?? {sites:[],rules:[]},
+        checkpoint:{...clockFields(cp),budgets:{},statistics:{},...old?.checkpoint,sites}
+      };
+      continue;
+    }
+    const row=archiveRule(rule,previous,cp,next),allowance=!cp.budgets[id] && nativeArchive(old,id);
     if(allowance) row.nativeBudget=budgetArchive(allowance,id);
     // A different kind has no live repeat row; it must not erase a dormant
     // repeat when this identity is used, then deleted or changed again.
@@ -169,7 +186,10 @@ function reconcilePolicy(saved,cp,effective) {
         offset:budget.offset/60_000,legacyPeriod:budget.legacyPeriod,rollover:budget.rollover}),
       classicClockShift:budget?.classicClockShift ?? (numbered.has(id)?(Number(options.clockOffset)||0)*60_000:0)});
   }
-  const removed=[...previous.values()].filter(rule=>active.get(rule.id)?.kind!==rule.kind);
+  const removed=[...previous.values()].filter(rule=>{
+    const next=active.get(rule.id);
+    return next?.kind!==rule.kind || rule.kind==='repeat' && rule.members.some(site=>!next.members.includes(site));
+  });
   const restoring=effective.rules.some(({id})=>Object.hasOwn(saved.retired,id));
   let retired=saved.retired;
   if(removed.length || restoring) retired=retireRules(retired,{rules:removed,sites:[...sites.values()]},effective,cp,false);
@@ -262,24 +282,41 @@ function mergeCalendarSeeds(seeds,effective,raw,at,highWater,sets) {
   }
 }
 
-function transferLegacyLockdowns(cp,native,classic,raw) {
-  const offset=(Number(raw.clockOffset)||0)*60, wallOffset=cp.time-elapsed(cp);
-  const deadlines=new Map();
-  for(let n=1;n<=Number(raw.numSets);n++) {
-    const timer=raw['timerId'+n],until=raw['timedata'+n]?.[4];
-    if(timer && until>0) deadlines.set(legacyRuleId(timer),(until-offset)*1000-wallOffset);
+function* numberedUsage(raw,identities=raw) {
+  for(let n=1;n<=Number(identities?.numSets);n++) {
+    const timer=identities['timerId'+n],data=raw['timedata'+n];
+    if(timer && Array.isArray(data)) yield [legacyRuleId(timer),n,data];
   }
-  const lockdowns={...cp.lockdowns},projected=new Map();
+}
+
+const physicalStatistics=data=>({start:data[0]*1000,total:data[1]*1000});
+
+function archiveClearedStatistics(config,effective,raw,cp,managedSets) {
+  const retired={},archive=config.legacy;
+  if(!archive) return retired;
+  const installed=new Set(effective.rules.map(rule=>rule.id));
+  const occupied=new Set([...archive.sets,...archive.converted,...managedSets]);
+  const classicClockShift=(Number(raw.clockOffset ?? archive.options.clockOffset)||0)*60_000;
+  for(const [id,legacySet,data] of numberedUsage(raw,archive.options)) {
+    if(!(data[1]>0) || installed.has(id) || occupied.has(legacySet)) continue;
+    retired[id]={config:{sites:[],rules:[{id,legacySet,classicClockShift}]},checkpoint:{
+      ...clockFields(cp),sites:{},budgets:{},statistics:{[id]:physicalStatistics(data)}}};
+  }
+  return retired;
+}
+
+function transferLegacyLockdowns(cp,native,classic,physical,shift,original) {
+  const wallOffset=cp.time-elapsed(cp),oldOffset=original.time-elapsed(original);
+  const projected=new Map();
   for(const rule of [...native,...classic]) {
-    const until=deadlines.get(rule.id);
-    if(until>elapsed(cp)) lockdowns[rule.id]=Math.max(lockdowns[rule.id] ?? 0,until);
-    if(!rule.classicPolicy && rule.enabled && until>elapsed(cp)) for(const site of rule.members)
-      projected.set(site,Math.max(projected.get(site) ?? 0,until));
+    const wall=physical.get(rule.id)?.[4]*1000-shift;
+    if(!(wall>cp.time)) continue;
+    cp.lockdowns[rule.id]=Math.max(cp.lockdowns[rule.id] ?? 0,wall-wallOffset);
+    if(!rule.classicPolicy && rule.enabled) for(const site of rule.members)
+      projected.set(site,Math.max(projected.get(site) ?? 0,wall-oldOffset));
   }
-  const sites={...cp.sites};
-  for(const [site,until] of projected) if(sites[site]?.lockdownUntil===until)
-    sites[site]={...sites[site],lockdownUntil:null};
-  return {...cp,sites,lockdowns};
+  for(const [site,until] of projected) if(cp.sites[site]?.lockdownUntil===until)
+    cp.sites[site].lockdownUntil=null;
 }
 
 function upgradeUsage(saved,usage,effective,raw,at,authored) {
@@ -295,11 +332,9 @@ function upgradeUsage(saved,usage,effective,raw,at,authored) {
   }));
   const priorSettings={...old.legacy?.options,...raw};
   const missingNative=new Set(old.rules.filter(rule=>!nativeIds.has(rule.id)).map(rule=>rule.id));
-  const fallbackSets=[];
-  for(let n=1;n<=Number(priorSettings.numSets);n++) {
-    const timer=priorSettings['timerId'+n];
-    if(!timer || !Array.isArray(priorSettings['timedata'+n])) continue;
-    const id=legacyRuleId(timer);
+  const fallbackSets=[],physical=new Map();
+  for(const [id,n,data] of numberedUsage(priorSettings)) {
+    physical.set(id,data);
     if(!nativeIds.has(id) && !tombstones.has(id) && (missingNative.has(id) ||
       old.legacy?.sets.some(set=>legacyRuleId(old.legacy.options['timerId'+set])===id))) fallbackSets.push(n);
   }
@@ -309,11 +344,27 @@ function upgradeUsage(saved,usage,effective,raw,at,authored) {
   const previous={...old,classicGeneral:classic.classicGeneral ?? {},
     sites:[...old.sites,...classic.sites.filter(site=>site.classicPolicy && classicRules.some(rule=>seeds[rule.id] && rule.members.includes(site.id)))],
     rules:[...native,...classicRules.filter(rule=>seeds[rule.id])]};
-  const source=transferLegacyLockdowns(original,native,classicRules,priorSettings);
-  const restored=convertCheckpoint(source,previous).checkpoint;
-  const highWater=archiveWatermark(saved.retired,seedWatermark(seeds,Math.max(wallHigh(source),at)));
+  const highWater=archiveWatermark(saved.retired,seedWatermark(seeds,Math.max(wallHigh(original),at)));
+  const nativeConfig={...previous,sites:old.sites,rules:native};
+  // Process crossed grants and resets before physical samples establish a
+  // later civil watermark. That extra reach is not elapsed downtime.
+  const engine=createEngine(nativeConfig,{start:at,checkpoint:convertCheckpoint(original,nativeConfig).checkpoint});
+  if(highWater>Math.max(wallHigh(original),at)) {
+    engine.advanceTo(highWater,{elapsed:0,idle:true});
+    engine.advanceTo(at,{elapsed:0,idle:true});
+  }
+  const source=engine.checkpoint(),shift=(Number(priorSettings.clockOffset)||0)*60_000;
+  for(const rule of native) {
+    const data=rule.legacySet && physical.get(rule.id);
+    if(data && !original.statistics?.[rule.id])
+      source.statistics[rule.id]=shiftStatistics(physicalStatistics(data),shift,statisticsShift(rule));
+  }
+  // Physical holds and overrides were sampled against today's wall clock,
+  // not the older wall-to-elapsed mapping in the native checkpoint.
+  transferLegacyLockdowns(source,native,classicRules,physical,shift,original);
+  source.overrideUsage=overrideUsage(priorSettings,at);
   mergeCalendarSeeds(seeds,previous,priorSettings,at,highWater);
-  const checkpoint=createEngine(previous,{start:at,seeds,checkpoint:{...restored,civilHighWater:highWater}}).checkpoint();
+  const checkpoint=createEngine(previous,{start:at,seeds,checkpoint:source}).checkpoint();
   const {retired,observed}=upgradeRetired(saved.retired,checkpoint);
   for(const rule of classicRules) if(seeds[rule.id] && checkpoint.budgets[rule.id]) {
     const archive=nativeArchive(retired[rule.id],rule.id);
@@ -321,9 +372,6 @@ function upgradeUsage(saved,usage,effective,raw,at,authored) {
       rule,checkpoint.budgets[rule.id],ageRetired(archive,checkpoint).budgets[rule.id],wallHigh(checkpoint),
       seeds[rule.id].observedStart ?? -Infinity,observed.get(rule.id) ?? archive.checkpoint.budgets[rule.id].legacyStart);
   }
-  // The physical override was sampled against the current wall clock, not
-  // the older native checkpoint. Interpret it only after aging that ledger.
-  checkpoint.overrideUsage=overrideUsage(priorSettings,at);
   return reconcilePolicy({...saved,workspace:{...saved.workspace,config:authored},retired,installed:installedAccounting(previous)},checkpoint,effective);
 }
 
@@ -448,12 +496,13 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       const plan=await initial(),raw=await readLegacyProfile(),now=clock(); validateCandidate(plan.config);
       nextEffective=compile(plan.config);
       const baseline={revision:0,date:new Date(now).toISOString(),summary:[plan.config.sites.length || plan.config.legacy?.sets?.length?'Upgraded existing block sets':'Initial website settings'],config:withCurrentAccess(plan.config)};
-      saved={schema:2,workspace:{format:2,revision:0,config:plan.config,versions:[baseline]},notices:plan.notices || [],retired:{},installed:installedAccounting(nextEffective)};
       const physicalSeeds=installedUsageSeeds(nextEffective,raw,now),highWater=seedWatermark(physicalSeeds,now);
       mergeCalendarSeeds(physicalSeeds,nextEffective,raw,now,highWater);
       const seeds={...plan.seeds,...physicalSeeds};
       const checkpoint=createEngine(nextEffective,{start:now,seeds,checkpoint:{
         time:now,elapsedTime:now,civilHighWater:highWater,budgets:{},sites:{},statistics:{},overrideUsage:overrideUsage(raw,now)}}).checkpoint();
+      const retired=archiveClearedStatistics(plan.config,nextEffective,raw,checkpoint,managedSets);
+      saved={schema:2,workspace:{format:2,revision:0,config:plan.config,versions:[baseline]},notices:plan.notices || [],retired,installed:installedAccounting(nextEffective)};
       usage={revision:0,checkpoint};
       await storage.set({...project(plan.config),[STATE]:saved,[USAGE]:usage});
     }
