@@ -21,6 +21,7 @@ function render(info) {
     text('title','Checking access…');
     text('reason','Waiting for the background extension to check this tab.');
     primary('');
+    for (const id of ['custom-message','keyword','retry','password']) $(id).hidden = true;
     return;
   }
   if (previousState !== info.state) text('notice','');
@@ -30,6 +31,12 @@ function render(info) {
   text('close',info.name && !info.name.startsWith('about:') ? `Close ${info.name}` : 'Close tab');
   $('clock').hidden = true;
   $('password').hidden = !info.password;
+  $('custom-message').hidden = !info.customMessage;
+  text('custom-message',info.customMessage ?? '');
+  $('keyword').hidden = !info.keyword;
+  text('keyword',info.keyword ? `Matched keyword: ${info.keyword}` : '');
+  $('retry').hidden = !(info.reloadSeconds > 0 && info.state === 'blocked');
+  text('retry',`LeechBlock will retry this page in ${Math.ceil(info.reloadSeconds || 0)} seconds.`);
   switch (info.state) {
     case 'management':
       primary('');

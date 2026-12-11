@@ -25,12 +25,10 @@ var gNumSets, gNumSetsMin;
 var gSetDisabled;
 var gSetOrdering, gSetReordered;
 var gTabIndex = 0;
-var gNewOpen = true;
 var gSimplified = false;
 var gClockTimeOpts;
-var gStorageArea;
-var gStoredTimerIds = {};
 var gWebsiteBase;
+var gAuthoredOptions = {};
 var gSavingOptions = false;
 
 // Initialize form (with specified number of block sets)
@@ -173,10 +171,13 @@ function initBlockSetControls(set) {
 			$(`#regexp${kind}${set}`).val(regexps[kind.toLowerCase()]);
 		});
 	}
-	$(`#cancelLockdown${set}`).click(function () {
-		browser.runtime.sendMessage({ type: "lockdown", set: set });
-		this.disabled = true;
-		$("#alertLockdownCancel").dialog("open");
+	$(`#cancelLockdown${set}`).click(async function () {
+		const id = "legacy-rule-" + getElement(`timerId${set}`).value.toLowerCase();
+		try {
+			await browser.runtime.sendMessage({ type: "lockdown", id, base: gWebsiteBase });
+			this.disabled = true;
+			$("#alertLockdownCancel").dialog("open");
+		} catch (error) { window.alert(error.message); }
 	});
 	$(`#advOpts${set}`).css("display", "none");
 }
@@ -723,19 +724,16 @@ function retrieveOptions() {
 	//log("retrieveOptions");
 
 	browser.runtime.sendMessage({type:"website-settings",op:"classic-read"}).then(reply=>{
-		gWebsiteBase=reply.base; gStorageArea="local"; onGot(reply.options);
+		gWebsiteBase = reply.base;
+		gAuthoredOptions = reply.authoredOptions ?? {};
+		onGot(reply);
 	},error=>{
 		const notice=document.createElement("p"),link=document.createElement("a");
 		notice.textContent=error.message+" "; link.href=browser.runtime.getURL("website/settings.html");link.textContent="Open website settings";notice.append(link);document.body.prepend(notice);
 	});
 
-	function onGot(options) {
+	function onGot({ options, lockedSets, generalLocked, activeLockdownSets }) {
 		cleanOptions(options);
-		cleanTimeData(options);
-		gStoredTimerIds = {};
-		for (let set = 1; set <= +options.numSets; set++) {
-			gStoredTimerIds[set] = options[`timerId${set}`];
-		}
 
 		// Initialize form
 		initForm(options["numSets"]);
@@ -751,101 +749,16 @@ function retrieveOptions() {
 			gClockTimeOpts.hour12 = (clockTimeFormat == 1);
 		}
 
-		// Get current time in seconds
-		let clockOffset = options["clockOffset"];
-		let now = Math.floor(Date.now() / 1000) + (clockOffset * 60);
-
-		// Get current time/date
-		let timedate = new Date(now * 1000);
-
-		// Get number of minutes elapsed since midnight
-		let mins = timedate.getHours() * 60 + timedate.getMinutes();
-
-		if (gNewOpen) {
-			// Check whether access to options is prevented at this time
-			let apt = options["apt"];
-			let aptMinPeriods = getMinPeriods(apt);
-			for (let mp of aptMinPeriods) {
-				if (mins >= mp.start && mins < mp.end) {
-					$("#alertAccessPreventTimes").html(apt);
-					$("#alertAccessPrevent").dialog("open");
-					$("#alertAccessPrevent").on("dialogclose", closeOptions);
-					return;
-				}
-			}
-		}
-
-		gNewOpen = false;
-
-		// Check whether a lockdown is currently active
+		const activeLockdowns = new Set(activeLockdownSets);
 		for (let set = 1; set <= gNumSets; set++) {
-			let timedata = options[`timedata${set}`];
-			let lockdown = (timedata[4] > now);
-			getElement(`cancelLockdown${set}`).disabled = !lockdown;
+			getElement(`cancelLockdown${set}`).disabled = !activeLockdowns.has(set);
 		}
-
-		// Check whether access to options should be prevented
-		for (let set = 1; set <= gNumSets; set++) {
-			// Do nothing if set is disabled
-			if (options[`disable${set}`]) continue;
-
-			// Get options
-			let timedata = options[`timedata${set}`];
-			let times = options[`times${set}`];
-			let minPeriods = getMinPeriods(times);
-			let limitMins = options[`limitMins${set}`];
-			let limitPeriod = options[`limitPeriod${set}`];
-			let limitOffset = options[`limitOffset${set}`];
-			let periodStart = getTimePeriodStart(now, limitPeriod, limitOffset);
-			let rollover = options[`rollover${set}`];
-			let conjMode = options[`conjMode${set}`];
-			let days = options[`days${set}`];
-
-			updateRolloverTime(timedata, limitMins, limitPeriod, periodStart);
-
-			// Check day
-			let onSelectedDay = days[timedate.getDay()];
-
-			// Check time periods
-			let withinTimePeriods = false;
-			if (onSelectedDay && times) {
-				// Check each time period in turn
-				for (let mp of minPeriods) {
-					if (mins >= mp.start && mins < mp.end) {
-						withinTimePeriods = true;
-					}
-				}
-			}
-
-			// Check time limit
-			let secsRollover = rollover ? timedata[5] : 0;
-			let afterTimeLimit = (onSelectedDay && limitMins && limitPeriod)
-					&& (timedata[2] == periodStart)
-					&& (timedata[3] >= secsRollover + (limitMins * 60));
-
-			// Check lockdown condition
-			let lockdown = (timedata[4] > now);
-
-			// Check minimum block time condition
-			let withinMinBlock = (timedata[8] > now);
-
-			// Disable options if specified block conditions are fulfilled
-			if (lockdown || withinMinBlock
-					|| (!conjMode && (withinTimePeriods || afterTimeLimit))
-					|| (conjMode && (withinTimePeriods && afterTimeLimit))) {
-				if (options[`prevOpts${set}`]) {
-					gNumSetsMin = set;
-					// Disable options for this set
-					disableSetOptions(set, true);
-					// Disable import options
-					disableImportOptions();
-				}
-				if (options[`prevGenOpts${set}`]) {
-					// Disable general options
-					disableGeneralOptions();
-				}
-			}
+		for (const set of lockedSets) {
+			gNumSetsMin = Math.max(gNumSetsMin, set);
+			disableSetOptions(set, true);
+			disableImportOptions();
 		}
+		if (generalLocked) disableGeneralOptions();
 
 		// Per-set options
 		for (let set = 1; set <= gNumSets; set++) {
@@ -974,6 +887,21 @@ function compileExportOptions(passwords) {
 			} else if (type == "string") {
 				options[name] = escape(getElement(id).value);
 			}
+		}
+	}
+
+	// The form displays enforced administrator controls as well as the
+	// user's current draft. Only the latter belongs in a portable backup.
+	// Replace protected values after collecting the draft, without adding
+	// fields excluded by the Export Passwords checkbox.
+	const authoredCount = +gAuthoredOptions.numSets;
+	for (const key of Object.keys(options)) {
+		const numbered = /^(.+?)(\d+)$/.exec(key);
+		if (numbered && PER_SET_OPTIONS[numbered[1]] && +numbered[2] > authoredCount) {
+			delete options[key];
+		} else if (Object.hasOwn(gAuthoredOptions, key)) {
+			const value = gAuthoredOptions[key];
+			options[key] = typeof value === "string" ? escape(value) : value;
 		}
 	}
 
@@ -1350,30 +1278,6 @@ function handleKeyDown(event) {
 	}
 }
 
-// Reflect saved drag positions without reloading the form or losing other edits.
-//
-function updateSavedTimerPositions(changes, areaName) {
-	if (areaName != gStorageArea) return;
-
-	for (let key in changes) {
-		let match = /^timerId(\d+)$/.exec(key);
-		if (match) gStoredTimerIds[match[1]] = changes[key].newValue;
-	}
-	for (let key in changes) {
-		let match = /^(timerAnchor|timerOffsetX|timerOffsetY)(\d+)$/.exec(key);
-		if (!match) continue;
-		let id = gStoredTimerIds[match[2]];
-		let value = changes[key].newValue;
-		if (!id || typeof value != "string") continue;
-		if (match[1] == "timerAnchor" ? !/^[0-8]$/.test(value) : !checkTimerOffsetFormat(value)) continue;
-		for (let set = 1; set <= gNumSets; set++) {
-			if (getElement(`timerId${set}`).value == id) {
-				getElement(`${match[1]}${set}`).value = match[1] == "timerAnchor" ? value : String(Number(value));
-				break;
-			}
-		}
-	}
-}
 
 /*** STARTUP CODE BEGINS HERE ***/
 
@@ -1398,4 +1302,3 @@ document.addEventListener("DOMContentLoaded", retrieveOptions);
 
 window.addEventListener("keydown", handleKeyDown);
 
-browser.storage.onChanged.addListener(updateSavedTimerPositions);

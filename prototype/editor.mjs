@@ -206,7 +206,7 @@ function ruleText(rule) {
   }
   if (rule.kind === 'entry') return `Wait ${rule.seconds ?? '—'} seconds before entering`;
   if (rule.kind === 'repeat') return `Every ${rule.interval ?? '—'} minutes of counted use`;
-  return `${allowanceText(rule)}${orBudget(rule) && rule.schedule.length ? ' or scheduled block' : ''}`;
+  return `${rule.classicPolicy ? `${rule.amount} min per ${rule.period} min` : allowanceText(rule)}${orBudget(rule) && rule.schedule.length ? ' or scheduled block' : rule.classicPolicy && rule.combine==='and' ? ' and scheduled block' : ''}`;
 }
 
 function newRule(config, siteId, kind) {
@@ -231,7 +231,8 @@ function h(tag, attrs, ...children) {
   return element;
 }
 
-export function renderEditor(root, { draft, siteId, groupId, locked = false, lockedSite = false, lockedRuleIds = new Set(), isCurrent = () => true, pendingCredential=()=>{}, changed, openGroup, dayOfWeek = 1, minuteOfDay = 605, live: production = false, snapshot, savedConfig, refreshSnapshot }) {
+export function renderEditor(root, { draft, siteId, groupId, locked = false, lockedSite = false, lockedRuleIds = new Set(), isCurrent = () => true, pendingCredential=()=>{}, changed, openGroup, dayOfWeek = 1, minuteOfDay = 605, live: production = false, snapshot, savedConfig, refreshSnapshot,
+  effective = draft, savedEffective = savedConfig, advancedOnly = false, advancedSites = [], savedAdvancedSites = [], openAdvanced, openPreview }) {
   let controlsLocked = locked;
   // Scope control creation, not the entire site: one saved blocking rule may
   // prohibit its own edits while unrelated rules remain independently editable.
@@ -657,15 +658,42 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
         numeric('Warn before blocking', `${site.id}-warningSeconds`, site.warningSeconds ?? 0, value => store(site, 'warningSeconds', value), 0, MAX_SECONDS, 'sec'),
         h('p', {class: 'ed-hint'}, production?'Set to 0 for no warning.':'Set to 0 for no warning. Warnings appear before a predictable block in the preview.')));
   }
-  function legacyRestrictions(site) {
-    const legacy=draft.legacy;
-    const retained=legacy?.sets?.filter(set=>legacy.members?.[set]?.includes(site.id)) ?? [];
-    if(!retained.length) return null;
-    return h('section',{class:'card stack'},h('h2',{},'Classic restrictions'),h('ul',{class:'panel-list'},
-      retained.map(set=>h('li',{},h('strong',{},legacy.options[`setName${set}`] || `Block set ${set}`),
-        ` · ${legacy.options[`disable${set}`]?'Off':'On'}`,h('p',{class:'ed-hint'},legacy.reasons?.[set] || 'Original block-set behavior retained')))),
-      h('p',{class:'ed-hint'},'These rules still use their classic settings and are not included in the preview.'),
-      h('a',{href:'/options.html'},'Open classic advanced settings'));
+  function advancedRestrictions() {
+    if(!advancedSites.length) return null;
+    return h('section',{class:'card stack'},h('h2',{},'Associated advanced restrictions'),
+      h('ul',{class:'panel-list'},advancedSites.map(site=>{
+        const rule=effective.rules.find(r=>r.members.includes(site.id));
+        return h('li',{},button(site.name,()=>openAdvanced(site.id),{disabled:false}),
+          h('p',{class:'ed-hint'},`${site.classicPolicy.managed?'Managed by administrator · ':''}${rule?.enabled?'On':'Off'}${rule ? ` · ${ruleText(rule)}` : ''}`));
+      })),
+      h('p',{class:'ed-hint'},'Each restriction has its own matching settings and is enforced alongside website rules. Preview includes these restrictions. Test a page address to include any other matching profiles.'),
+      button('Preview restrictions',openPreview,{disabled:false}));
+  }
+
+  function advancedDetails(site) {
+    const rule=effective.rules.find(r=>r.members.includes(site.id));
+    const info=h('section',{class:'card stack'},
+      h('h2',{},'Advanced restriction'),
+      h('p',{class:'ed-hint'},site.classicPolicy.managed?'Managed by your administrator. These effective settings are read-only.':'Edit this block set in Classic advanced settings. It uses the same enforcement engine as other website rules.'),
+      rule && h('div',{class:'ed-rule'},h('h3',{},rule.name),h('p',{},`${rule.enabled?'On':'Off'} · ${ruleText(rule)}`),
+        h('p',{},`${rule.kind==='budget' && rule.combine==='and' ? 'Blocks only within' : rule.kind==='budget' && rule.combine==='or' ? 'Also blocks during' : 'Schedule'}: ${scheduleLabel(rule.schedule)}`),
+        rule.classicClockShift!==0 && rule.classicClockShift!=null && h('p',{},`Clock offset: ${rule.classicClockShift/60000} minutes`),
+        rule.kind==='budget' && h('p',{},`Reset every ${rule.period} min (Classic alignment${rule.offset ? `, offset ${rule.offset} min` : ''})${rule.rollover?' · Unused time carries over':''}`),
+        h('p',{},`Count time: ${bases[rule.basis ?? site.basis]?.[0] ?? site.basis}`),
+        h('p',{},`When blocked: ${rule.legacyEntry?`Wait ${rule.seconds} sec`:choiceLabel(actionChoices,site.blockAction ?? 'block') ?? site.blockAction}`)),
+      h('h3',{},'Matching settings'),
+      site.patterns?.length > 0 && h('p',{},`Matching domains: ${site.patterns.join(', ')}`),
+      site.exceptions?.length > 0 && h('p',{},`Exceptions: ${site.exceptions.join(', ')}`),
+      site.regexBlock && h('p',{},`Block expression: ${site.regexBlock}`),
+      site.regexAllow && h('p',{},`Allow expression: ${site.regexAllow}`),
+      site.keywords?.length > 0 && h('p',{},`Keywords: ${site.keywords.join(', ')}`),
+      site.referrers?.length > 0 && h('p',{},`Referrer patterns: ${site.referrers.join(', ')}`),
+      site.remoteURL && h('p',{},`Hosted list: ${site.remoteURL}`),
+      h('p',{},`${choiceLabel(privacyChoices,site.privacy ?? 'any')} · ${choiceLabel(tabChoices,site.tabScope ?? 'any')}`),
+      h('p',{class:'ed-hint'},'Use Preview to test an address, page title, text and referrer against all matching restrictions.'),
+      button('Preview restriction',openPreview,{disabled:false}));
+    if(!site.classicPolicy.managed) info.append(h('a',{href:'/options.html'},'Open classic advanced settings'));
+    return info;
   }
 
   function scopeCard(rule) {
@@ -725,19 +753,28 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     const current=snapshot?.sites?.[site.id];
     const captured=snapshot && new Date(snapshot.capturedAt).toLocaleString();
     const card=h('section',{class:'card stack'},h('h2',{},'Saved enforcement'),
-      h('p',{class:'ed-hint'},current?`Captured ${captured}. Unsaved edits do not affect these results.`:'No usage snapshot available.'));
+      h('p',{class:'ed-hint'},current?`Captured ${captured}. Status is listed separately for each profile; unsaved edits do not affect it.`:'No usage snapshot available.'));
     if(current) {
       const state=current.bindings.length?`Blocked by ${current.bindings.map(binding=>binding.name).join(' and ')}`:
         current.state==='waiting'?`Waiting · ${current.gateName ?? 'Access delay'}`:current.state==='click'?`Click to start · ${current.gateName ?? 'Access delay'}`:
         current.state==='continue'?'Wait finished · click Continue':current.matchedTabCount===0?'No open matching tabs':'Access allowed';
-      card.append(h('p',{},state));
+      card.append(h('p',{},`${site.name} profile · ${state}`));
       if(Number.isFinite(current.remainingMinutes)) card.append(h('p',{},`Available allowance: ${balanceText(current.remainingMinutes)}`));
       if(Number.isFinite(current.remainingMinutes) && current.remainingMinutes>0) {
         const limiting=current.budgets.filter(rule=>rule.active && Math.abs(rule.balance-current.remainingMinutes)<1e-7);
         if(limiting.length) card.append(h('p',{class:'ed-hint'},`Smallest active balance: ${limiting.map(rule=>rule.name).join(' and ')}`));
       }
-      if(current.bindings.length) card.append(h('p',{},current.nextTime!=null ? `Earliest known access: ${new Date(current.nextTime).toLocaleString()}` : 'No known time when all current restrictions clear.'));
+      if(current.bindings.length) card.append(h('p',{},current.nextTime!=null ? `Earliest this profile clears: ${new Date(current.nextTime).toLocaleString()}` : 'No known time when this profile’s restrictions clear.'));
     }
+    for(const associated of savedAdvancedSites) {
+      const state=snapshot?.sites?.[associated.id];
+      if(!state) continue;
+      const status=state.bindings.length?`Blocked by ${state.bindings.map(binding=>binding.name).join(' and ')}`:
+        ['waiting','click','continue'].includes(state.state)?`Access delay · ${state.gateName ?? associated.name}`:state.matchedTabCount===0?'No open matching tabs':'Access allowed';
+      card.append(h('p',{},`${associated.name} · ${status}`));
+      if(Number.isFinite(state.remainingMinutes)) card.append(h('p',{class:'ed-hint'},`Available allowance: ${balanceText(state.remainingMinutes)}`));
+    }
+    card.append(h('p',{class:'ed-hint'},'Other profiles can restrict the same address. Test a specific page in Preview to see the combined visit.'));
     card.append(button('Refresh usage snapshot',refreshSnapshot,{disabled:!refreshSnapshot}));
     return card;
   }
@@ -745,19 +782,22 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
   function draw(focusKey = null) {
     const open = new Set([...root.querySelectorAll('details[open]')].map(el => el.dataset.editorDetail));
     const focused = focusKey || (root.contains(document.activeElement) ? document.activeElement.dataset.editorKey : null);
-    const site = draft.sites.find(s => s.id === siteId);
+    const site = (advancedOnly ? effective : draft).sites.find(s => s.id === siteId);
     const group = draft.rules.find(r => r.id === groupId);
     refreshers = [];
     const section = h('div', { class: 'ed-root' });
-    if (locked) section.append(h('p', { class: 'ed-locked' }, 'Locked · read-only inspection. Return during an editing window to change this draft.'));
-    if (groupId) {
+    if (locked && !advancedOnly) section.append(h('p', { class: 'ed-locked' }, 'Locked · read-only inspection. Return during an editing window to change this draft.'));
+    if (advancedOnly && site) {
+      section.append(advancedDetails(site));
+      if(savedEffective.sites.some(s=>s.id===siteId)) section.append(liveSiteSummary(site));
+    } else if (groupId) {
       if(production) section.append(button('Refresh usage snapshot',refreshSnapshot,{disabled:!refreshSnapshot}));
       if (group) inScope(lockedRuleIds.has(group.id), () => section.append(scopeCard(group), ruleCard(group, 'section')));
       else section.append(h('p', { class: 'card' }, 'This shared restriction was removed from the draft.'));
     } else if (site) {
       const owned = [], shared = [];
       for (const rule of draft.rules) {
-        if (rule.members.includes(siteId)) (isShared(rule) ? shared : owned).push(rule);
+        if (rule.members.includes(siteId) && !advancedSites.some(s=>s.classicPolicy.managed && s.classicPolicy.set===rule.legacySet)) (isShared(rule) ? shared : owned).push(rule);
       }
       if (lockedSite && !locked) section.append(h('p', {class: 'ed-locked'}, 'Website settings locked by a saved blocking rule.'));
       if (production && site.legacyMatch) section.append(h('p', {class: 'ed-hint'}, 'Uses the original LeechBlock domain matching behavior. Matching controls are in Edit domains.'));
@@ -766,9 +806,9 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
         siteRuleList(site, owned, false, tracking), shared.length > 0 && siteRuleList(site, shared, true)),
         inScope(lockedSite, () => blockingOptions(site)), errorList(() => siteErrors(site)));
       if(production) {
-        const retained=legacyRestrictions(site);
-        if(retained) section.append(retained);
-        if (savedConfig.rules.some(rule => rule.members.includes(siteId))) section.append(liveSiteSummary(site));
+        const advanced=advancedRestrictions();
+        if(advanced) section.append(advanced);
+        if (savedConfig.rules.some(rule => rule.members.includes(siteId)) || savedAdvancedSites.length) section.append(liveSiteSummary(site));
       }
     } else section.append(h('p', { class: 'card' }, 'Choose a website or shared rule to inspect.'));
     root.replaceChildren(section);

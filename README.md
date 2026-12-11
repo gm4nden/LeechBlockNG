@@ -16,7 +16,7 @@ The private package uses the UI assets from the [official LeechBlock NG 1.8 rele
 
 **Settings** opens the website editor. Change an allowance directly in its restriction row. Use **Preview** to compare saved rules with the draft, including the current usage snapshot. **History → Restore as draft** restores settings, not time spent; nothing takes effect until **Save**.
 
-A fresh install has no website restrictions and no scheduled editing lock. An in-place update keeps the same add-on ID, compatible set and timer identities, counters and explicit protection choices. A delay brought over from Classic still applies separately to each tab and host; a new website entry delay covers the whole visit. Sets that need the original evaluator remain available in **Advanced / Classic settings**.
+A fresh install has no website restrictions and no scheduled editing lock. An in-place update keeps the same add-on ID, compatible set and timer identities, counters and explicit protection choices. A delay brought over from Classic still applies separately to each tab and host; a new website entry delay covers the whole visit. All restrictions use one enforcement engine. Block sets with advanced settings appear under **Advanced restrictions**, including those that need the Classic editor for changes. Use **Preview** to simulate these restrictions alongside website rules; a specific page address also tests overlapping website profiles.
 
 If Firefox cannot identify an open Reader View article after a restart, LeechBlock keeps its referrer-based restrictions but does not assume a saved exemption still applies. Reopen the article from its referring page to re-establish that exemption.
 

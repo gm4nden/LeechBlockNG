@@ -85,7 +85,7 @@ test('older unreachable settings boot unchanged and permit only an authorized va
     readReason:now>=at(10) && now<at(10,10)?'Classic access prevention is active.':'',
     generalLocked:now>=at(10,10) && now<at(10,20),
   })});
-  assert.deepEqual(saved,before,'boot must not change a formerly valid configuration or usage');
+  assert.deepEqual(saved[STATE].workspace,before[STATE].workspace,'upgrading the usage schema must not change settings or add a version');
   const rule=config.rules.find(r=>r.legacySet===1);
   f.open(rule,'https://blocked.example/');
   assert.equal(f.live.snapshot()[rule.members[0]].state,'blocked','website enforcement starts despite unreachable editing windows');
@@ -139,7 +139,7 @@ test('managed Classic General policy determines reachability without changing th
   };
   const project=cfg=>({prevGenOpts2:effectiveLegacyOptions(cfg).prevGenOpts2});
   const f=await fixture({saved,effectiveLegacyOptions,legacyPolicy,checkDraft,project});
-  assert.deepEqual(saved,before,'the overlay is not written back into the saved user archive');
+  assert.deepEqual(saved[STATE].workspace,before[STATE].workspace,'the overlay is not written back into saved settings or History');
   assert.match(f.repo.status(7,true).protectionRecovery,/Classic.*General/);
   const unreachable=f.draft(); unreachable.protection.windows=[schedule('10:05','10:10')];
   assert.throws(()=>f.repo.inspect(7,unreachable),/Classic.*General/);
@@ -181,9 +181,7 @@ test('restoring deleted converted Classic identities preserves lifetime start, t
   Object.assign(repeat,{kind:'repeat',interval:15,waitSeconds:30,autoStart:false,autoContinue:true,requireFocus:false});
   const seeds=Object.fromEntries(config.rules.map((r,i)=>[r.id,{statistics:{start:start-(i+1)*86_400_000,total:(i+1)*240_000}}]));
   seeds[budget.id].spent=10;
-  const projected=[];
-  const project=(_draft,_previous,cp)=>{if(cp) projected.push(structuredClone(cp));return {};};
-  const f=await fixture({plan:{config,seeds},now:start,project});
+  const f=await fixture({plan:{config,seeds},now:start});
   f.open(budget,'https://budget.example/'); f.open(repeat,'https://repeat.example/');
   f.advance(later);
   const counters=f.live.checkpoint();
@@ -195,7 +193,7 @@ test('restoring deleted converted Classic identities preserves lifetime start, t
   await f.commit(deleted);
   f.advance(restoredAt);
   await f.repo.persist(f.live.checkpoint());
-  const restarted=await fixture({saved:f.saved,now:restoredAt,project});
+  const restarted=await fixture({saved:f.saved,now:restoredAt});
   assert.equal(restarted.repo.config().rules.length,0);
   const restored=withCurrentAccess(restarted.repo.status(7,true).workspace.versions[0].config,restarted.repo.config());
   await restarted.commit(restored);
@@ -203,6 +201,5 @@ test('restoring deleted converted Classic identities preserves lifetime start, t
   for(const rule of [budget,repeat,block]) assert.deepEqual(checkpoint.statistics[rule.id],counters.statistics[rule.id]);
   assert.equal(checkpoint.budgets[budget.id].spent,counters.budgets[budget.id].spent);
   assert.deepEqual(checkpoint.sites[repeat.members[0]].repeats[repeat.id],counters.sites[repeat.members[0]].repeats[repeat.id]);
-  assert.deepEqual(projected.at(-1).statistics,counters.statistics,'Classic projection receives restored lifetime counters');
   assert.deepEqual(f.saved[USAGE].checkpoint.statistics,counters.statistics);
 });

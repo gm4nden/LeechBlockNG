@@ -2,161 +2,83 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-function log(message) { console.log("[LBNG] " + message); }
-function warn(message) { console.warn("[LBNG] " + message); }
-
 function getElement(id) { return document.getElementById(id); }
 
 var gFormHTML;
-var gNumSets;
+var gRows = [];
 var gClockOffset;
 var gClockTimeOpts;
 
-// Initialize form (with specified number of block sets)
-//
-function initForm(numSets) {
-	//log("initForm: " + numSets);
-
-	// Reset form to original HTML
+function initForm(rows) {
 	$("#form").html(gFormHTML);
-
-	gNumSets = +numSets;
-
-	// Use HTML for first row to create other rows
+	gRows = rows;
+	const count = rows.length;
 	let rowHTML = $("#statsRow1").html();
-	for (let set = 2; set <= gNumSets; set++) {
-		let nextRowHTML = rowHTML
-				.replace(/(Block Set) 1/g, `$1 ${set}`)
-				.replace(/id="(\w+)1"/g, `id="$1${set}"`);
+	for (let set = 2; set <= count; set++) {
+		let nextRowHTML = rowHTML.replace(/(Block Set) 1/g, `$1 ${set}`).replace(/id="(\w+)1"/g, `id="$1${set}"`);
 		$("#statsTable").append(`<tr id="statsRow${set}">${nextRowHTML}</tr>`);
 	}
-
+	if (!count) {
+		$("#statsRow1").remove();
+		$("#statsTable").append($("<tr>").append($("<td>").attr("colspan", 9).text("No installed restrictions.")));
+		getElement("restartAll").disabled = true;
+	}
 	$(":button").click(handleClick);
 }
 
-// Refresh page
-//
 function refreshPage() {
-	//log("refreshPage");
-
 	$("#form").hide();
+	browser.runtime.sendMessage({ type: "website-settings", op: "statistics" }).then(onGot, onError);
 
-	browser.runtime.sendMessage({type:"website-settings",op:"statistics"}).then(onGot,onError);
-
-	function onGot({options,native}) {
-		cleanOptions(options);
-		cleanTimeData(options);
-
-		// Initialize form
-		initForm(options["numSets"]);
-
-		setTheme(options["theme"]);
-
-		// Get clock time format
+	function onGot({ options, rows }) {
+		initForm(rows);
+		setTheme(options.theme);
 		gClockTimeOpts = {};
-		let clockTimeFormat = options["clockTimeFormat"];
-		if (clockTimeFormat > 0) {
-			gClockTimeOpts.hour12 = (clockTimeFormat == 1);
+		if (options.clockTimeFormat > 0) gClockTimeOpts.hour12 = options.clockTimeFormat == 1;
+		gClockOffset = (+options.clockOffset || 0) * 60000;
+		const now = Date.now();
+		for (let i = 0; i < rows.length; i++) {
+			const { name, start, total, balance, rollover, lockdownUntil } = rows[i];
+			const set = i + 1;
+			getElement(`blockSetName${set}`).innerText = name;
+			if (start != null) {
+				const days = Math.max(1, 1 + Math.floor((now + gClockOffset) / 86400000) - Math.floor((start + gClockOffset) / 86400000));
+				const weeks = Math.ceil(days / 7);
+				getElement(`startTime${set}`).innerText = getFormattedClockTime(start);
+				getElement(`totalTime${set}`).innerText = formatTime(total);
+				getElement(`perWeekTime${set}`).innerText = formatTime(total / weeks);
+				getElement(`perDayTime${set}`).innerText = formatTime(total / days);
+			}
+			if (balance != null) getElement(`timeLeft${set}`).innerText = formatTime(balance);
+			if (rollover != null) getElement(`rolloverTime${set}`).innerText = formatTime(rollover);
+			if (lockdownUntil > now) getElement(`ldEndTime${set}`).innerText = getFormattedClockTime(lockdownUntil);
 		}
-
-		// Get current time in seconds
-		gClockOffset = options["clockOffset"];
-		let now = Math.floor(Date.now() / 1000) + (gClockOffset * 60);
-
-		for (let set = 1; set <= gNumSets; set++) {
-			let live = native[set];
-			let setName = live?.name ?? options[`setName${set}`];
-			let timedata = options[`timedata${set}`];
-			let limitMins = options[`limitMins${set}`];
-			let limitPeriod = options[`limitPeriod${set}`];
-			let limitOffset = options[`limitOffset${set}`];
-			let periodStart = getTimePeriodStart(now, limitPeriod, limitOffset);
-			let rollover = options[`rollover${set}`];
-
-			if (!live) updateRolloverTime(timedata, limitMins, limitPeriod, periodStart);
-
-			if (setName) {
-				getElement(`blockSetName${set}`).innerText = setName;
-			}
-
-			let fs = getFormattedStats(now, timedata);
-			getElement(`startTime${set}`).innerText = fs.startTime;
-			getElement(`totalTime${set}`).innerText = fs.totalTime;
-			getElement(`perWeekTime${set}`).innerText = fs.perWeekTime;
-			getElement(`perDayTime${set}`).innerText = fs.perDayTime;
-
-			if (live) {
-				if (live.balance != null) getElement(`timeLeft${set}`).innerText = formatTime(live.balance);
-				if (live.rollover != null) getElement(`rolloverTime${set}`).innerText = formatTime(live.rollover);
-			} else if (limitMins && limitPeriod) {
-				// Calculate total seconds left in this time period
-				let secsRollover = rollover ? timedata[5] : 0;
-				let secsLeft = (timedata[2] == periodStart)
-						? Math.max(0, secsRollover + (limitMins * 60) - timedata[3])
-						: secsRollover + (limitMins * 60);
-				let timeLeft = formatTime(secsLeft);
-				getElement(`timeLeft${set}`).innerText = timeLeft;
-				if (rollover) {
-					let rolloverTime = formatTime(secsRollover);
-					getElement(`rolloverTime${set}`).innerText = rolloverTime;
-				}
-			}
-
-			if (timedata[4] > now) {
-				let ldEndTime = getFormattedClockTime(timedata[4] * 1000);
-				getElement(`ldEndTime${set}`).innerText = ldEndTime;
-			}
-		}
-
 		$("#form").show();
 	}
 
-	function onError(error) {
-		warn("Cannot get options: " + error);
-	}
+	function onError(error) { window.alert(error.message); }
 }
 
-// Return formatted times based on time data
-//
-function getFormattedStats(now, timedata) {
-	let days = 1
-			+ Math.floor(now / 86400)
-			- Math.floor(timedata[0] / 86400);
-	let weeks = Math.floor((days + 6) / 7);
-	return {
-		startTime: getFormattedClockTime(timedata[0] * 1000),
-		totalTime: formatTime(timedata[1]),
-		perWeekTime: formatTime(timedata[1] / weeks),
-		perDayTime: formatTime(timedata[1] / days)
-	};
-}
-
-// Return clock time in desired format (12/24-hour)
-//
 function getFormattedClockTime(time) {
-	return new Date(time).toLocaleString(undefined, gClockTimeOpts);
+	return new Date(time + gClockOffset).toLocaleString(undefined, gClockTimeOpts);
 }
 
-// Handle button click
-//
-function handleClick(e) {
-	let id = e.target.id;
-
-	if (id == "restartAll") {
-		// Request restart time data for all sets
-		let message = { type: "restart", set: 0 };
-		browser.runtime.sendMessage(message).then(refreshPage);
-	} else if (/restart\d+/.test(id)) {
-		// Request restart time data for specific set
-		let message = { type: "restart", set: +id.substr(7) };
-		browser.runtime.sendMessage(message).then(refreshPage);
+async function handleClick(event) {
+	const button = event.currentTarget;
+	let message;
+	if (button.id === "restartAll") message = { type: "restart", set: 0 };
+	else if (/^restart\d+$/.test(button.id)) message = { type: "restart", id: gRows[+button.id.slice(7) - 1].id };
+	if (!message) return;
+	button.disabled = true;
+	try {
+		await browser.runtime.sendMessage(message);
+		refreshPage();
+	} catch (error) {
+		button.disabled = false;
+		window.alert(error.message);
 	}
 }
 
-/*** STARTUP CODE BEGINS HERE ***/
-
-// Save original HTML of form
 gFormHTML = $("#form").html();
-
 document.addEventListener("DOMContentLoaded", refreshPage);
 document.addEventListener("focus", refreshPage);

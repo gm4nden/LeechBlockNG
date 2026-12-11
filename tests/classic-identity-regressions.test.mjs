@@ -35,7 +35,7 @@ function save(current,raw,previous=current.legacy.options,now=NOW) {
 const usage=(spent,now=NOW)=>[now/1000-3600,spent,globalThis.LeechBlockLegacy.getTimePeriodStart(now/1000,'3600',''),spent,0,0,0,0,0];
 const balance=(engine,site,id)=>engine.snapshot()[site].budgets.find(b=>b.id===id)?.balance;
 
-test('an expired migrated lockdown or minimum remains assigned to Classic until that set is edited',()=>{
+test('an expired migrated lockdown or minimum keeps its form and timer identity until that set is edited',()=>{
   for(const temporary of [4,8]) for(const reversed of [false,true]) {
     const protectedSet=budget(1,'locked.example'), unrelated=budget(2,'other.example');
     const raw=optionsFor([protectedSet,unrelated]);
@@ -60,8 +60,7 @@ test('an expired migrated lockdown or minimum remains assigned to Classic until 
     assert.equal(next.legacy.options['timerId'+n],timerId(1));
     assert.equal(next.legacy.options['limitMins'+n],'10');
     assert.equal(next.legacy.options['setName'+other],'Unrelated rename');
-    assert.equal(byId(next,id),undefined,'do not claim native ownership while dropping the actual restriction');
-    assert.match(next.legacy.reasons[n],/existing classic set retained in the original evaluator/i);
+    assert.equal(byId(next,id),undefined,'an unrelated save must not change the advanced form representation');
     assert.deepEqual(next.legacy.members[n],[beforeSite]);
     assert.deepEqual(patterns(next,beforeSite),['locked.example']);
 
@@ -183,7 +182,7 @@ test('deleted scheduled delay stays deleted across evaluator changes, backups, a
   current.rules=current.rules.filter(r=>r.id!==ruleId(1));
 
   const raw={...optionsFor([{...unrelated,setName:'Other renamed'},delay]),warnSecs:'60'};
-  assert.ok(migrateLegacy(raw,{previous:current,now:NOW}).config.legacy.sets.includes(2),'advance warnings would normally return the scheduled delay to Classic');
+  assert.ok(migrateLegacy(raw,{now:NOW}).config.legacy.sets.includes(2),'an undeleted scheduled delay with warnings would use advanced settings');
   const {draft,losses,notices}=classicDraft(current,current.legacy.options,raw,compile,NOW);
   assert.deepEqual(losses,[]);
   assert.ok(!notices.some(notice=>notice.startsWith('Block set 2 (')));
@@ -964,4 +963,31 @@ test('simultaneous native expansion and a Classic-only rule with the same entire
     assert.deepEqual(engine.snapshot()[site.id].response,{action:'filter',redirectUrl:null,filter:'grayscale',muted:true});
     engine.apply({type:'close',site:site.id});
   }
+});
+
+test('reaffirming a rule-specific usage choice in the advanced form keeps it independent of site defaults',()=>{
+  const raw=optionsFor([budget(1,'alpha.example')]);
+  const {config}=migrateLegacy(raw,{now:NOW});
+  const [rule]=config.rules,[site]=config.sites;
+  rule.basis='audio';site.basis='audio';
+  const reaffirmed=save(config,{...raw,countAudio1:true});
+  reaffirmed.sites[0].basis='open';
+  const engine=createEngine(reaffirmed,{start:NOW});
+  engine.apply({type:'open',site:site.id,url:'https://alpha.example/',focused:true,audio:false});
+  engine.apply({type:'advance',seconds:60});
+  assert.equal(balance(engine,site.id,rule.id),10,'silent use must not spend this audio-only rule');
+});
+
+test('a deleted timer cannot split an expanded site away from its saved filter',()=>{
+  const alpha=budget(1,'alpha.example'), beta=budget(2,'beta.example');
+  const {config}=migrateLegacy(optionsFor([alpha,beta]),{now:NOW});
+  const rule=byId(config,ruleId(1)), site=config.sites.find(s=>rule.members.includes(s.id));
+  Object.assign(site,{blockAction:'filter',filter:'grayscale',mute:true});
+  config.rules=[rule];config.sites=[site];
+  const expanded=save(config,optionsFor([{...alpha,sites:'alpha.example beta.example'},{...beta,prevAddons:true}]));
+  const engine=createEngine(expanded,{start:NOW,seeds:{[rule.id]:{spent:10}}});
+  engine.apply({type:'open',site:site.id,url:'https://beta.example/',focused:true});
+  assert.equal(engine.snapshot()[site.id].state,'blocked');
+  assert.deepEqual(engine.snapshot()[site.id].response,{action:'filter',redirectUrl:null,filter:'grayscale',muted:true});
+  assert.ok(!engine.checkpoint().statistics[ruleId(2)]);
 });

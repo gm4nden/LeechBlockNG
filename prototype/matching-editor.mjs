@@ -62,7 +62,7 @@ export function matchingEditor(container, site, {readOnly, onChange}) {
       const wrapper=el('label',undefined,'ed-check'); wrapper.append(input,label); compatibility.append(wrapper);
       legacyFlags[key]={input,fallback};
     }
-    compatibility.append(el('small','This site uses the original LeechBlock matching rules. Classic-only restrictions have a separate editor.'));
+    compatibility.append(el('small','This website uses the original LeechBlock matching rules. Advanced block sets can be edited in Classic advanced settings and use the same enforcement engine.'));
   }
 
   const hosted = group('hosted', 'Hosted blocklist', site.remoteURL);

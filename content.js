@@ -7,13 +7,11 @@ const TIMER_SNAP_DISTANCE = 12;
 const TIMER_EDGE_INSET = 2;
 
 var gTimers = new Map();
-var gTimerChannels = new Map();
 var gTimerGroups = new Map();
 var gHiddenTimers = new Set();
 var gTimerDrag = null;
 var gTimerLayoutFrame = null;
 var gAlert;
-var gAlertSource;
 var gMediaRestore;
 // The background can restart while this document is still open. A token
 // scoped to this content-script instance identifies that document without
@@ -23,11 +21,7 @@ const gWebsiteDocumentId = crypto.getRandomValues(new Uint32Array(4)).join("-");
 // Notify background script that page has loaded
 //
 function notifyLoaded() {
-	// Register that this script has now loaded
-	browser.runtime.sendMessage({ type: "loaded", url: document.URL });
-
-	// Send URL of referring page to background script
-	browser.runtime.sendMessage({ type: "referrer", referrer: document.referrer });
+	browser.runtime.sendMessage({type:"website-loaded",url:document.URL,focus:document.hasFocus()});
 }
 
 
@@ -158,9 +152,7 @@ function createTimer(data) {
 
 // Update rows by stable ID so ticks never replace a dragged or hidden countdown.
 //
-function updateTimer(timers, channel = "legacy") {
-	gTimerChannels.set(channel, timers);
-	timers = Array.from(gTimerChannels.values()).flat();
+function updateTimer(timers) {
 	let present = new Set();
 	for (let data of timers) {
 		present.add(data.id);
@@ -463,8 +455,7 @@ function finishTimerDrag(save) {
 		timer.pending = pending;
 		// Keep the dropped position through stale ticks until the saved update arrives.
 		browser.runtime.sendMessage({
-			type: timer.data.channel === "website" ? "website-timer-position" : "timer-position",
-			id: timer.data.id, ruleId: timer.data.ruleId,
+			type: "website-timer-position", ruleId: timer.data.ruleId,
 			anchor: pending.position.anchor, x: pending.position.x, y: pending.position.y
 		}).then(response => {
 			if (timer.pending != pending) {
@@ -487,9 +478,8 @@ function finishTimerDrag(save) {
 
 // Show alert message
 //
-function showAlert(text, source = "legacy") {
+function showAlert(text) {
 	let alertBox, alertIcon, alertText;
-	gAlertSource = source;
 
 	if (!gAlert) {
 		// Create container
@@ -526,52 +516,6 @@ function hideAlert() {
 	}
 }
 
-// Check page for keyword(s)
-//
-function checkKeyword(keywordRE, titleOnly) {
-	if (!keywordRE) {
-		return null; // nothing to find!
-	}
-
-	// Get all text from document (including title)
-	let text = document.title;
-	if (!titleOnly && document.body) {
-		text += "\n" + document.body.innerText;
-	}
-
-	// Search text for keywords
-	let matches = keywordRE.exec(text);
-	if (!matches) {
-		return null; // keyword(s) not found
-	}
-	return matches[0]; // keyword(s) found
-}
-
-// Apply filter
-//
-function applyFilter(filterName, filterCustom) {
-	let filters = {
-		"none": "none",
-		"blur (1px)": "blur(1px)",
-		"blur (2px)": "blur(2px)",
-		"blur (4px)": "blur(4px)",
-		"blur (8px)": "blur(8px)",
-		"blur (16px)": "blur(16px)",
-		"blur (32px)": "blur(32px)",
-		"fade (80%)": "opacity(20%)",
-		"fade (90%)": "opacity(10%)",
-		"fade (100%)": "opacity(0%)",
-		"grayscale": "grayscale(100%)",
-		"invert": "invert(100%)",
-		"sepia": "sepia(100%)",
-		"custom": filterCustom
-	};
-	if (filterName && filters[filterName]) {
-		document.documentElement.style.filter = filters[filterName];
-	} else {
-		document.documentElement.style.filter = "none";
-	}
-}
 
 
 // Website gates use independent presentation and per-document media state.
@@ -683,11 +627,19 @@ function restoreWebsiteMedia(message) {
 	return true;
 }
 
-function applyWebsiteFilter(name) {
-	const filters = {blur: "blur(16px)", grayscale: "grayscale(100%)", fade: "opacity(10%)"};
+function applyWebsiteFilter(name, custom) {
+	const filters = {
+		none:"none", blur:"blur(16px)", fade:"opacity(10%)",
+		"blur (1px)":"blur(1px)", "blur (2px)":"blur(2px)", "blur (4px)":"blur(4px)",
+		"blur (8px)":"blur(8px)", "blur (16px)":"blur(16px)", "blur (32px)":"blur(32px)",
+		"fade (80%)":"opacity(20%)", "fade (90%)":"opacity(10%)", "fade (100%)":"opacity(0%)",
+		grayscale:"grayscale(100%)", invert:"invert(100%)", sepia:"sepia(100%)",
+		custom
+	};
 	const root = document.documentElement;
 	if (!root) return false;
-	if (filters[name]) {
+	if (name != null && (!filters[name] || !CSS.supports("filter",filters[name]))) return false;
+	if (name != null) {
 		root.style.setProperty("--leechblock-website-filter", filters[name]);
 		root.classList.add("leechblock-website-filter");
 	} else {
@@ -702,34 +654,13 @@ function handleMessage(message, sender, sendResponse) {
 
 	switch (message.type) {
 
-		case "alert":
-			showAlert(message.text);
-			break;
-
-		case "filter":
-			applyFilter(message.filterName, message.filterCustom);
-			break;
-
-		case "keyword":
-			let keyword = checkKeyword(message.keywordRE, message.titleOnly);
-			sendResponse(keyword);
-			break;
-
-		case "ping":
-			notifyLoaded();
-			break;
-
-		case "timer":
+		case "website-timer":
 			updateTimer(message.timers);
 			break;
 
-		case "website-timer":
-			updateTimer(message.timers, "website");
-			break;
-
 		case "website-alert":
-			if (message.text) showAlert(message.text, "website");
-			else if (gAlertSource === "website") hideAlert();
+			if (message.text) showAlert(message.text);
+			else hideAlert();
 			sendResponse(true);
 			break;
 
@@ -752,7 +683,7 @@ function handleMessage(message, sender, sendResponse) {
 			break;
 
 		case "website-filter":
-			sendResponse({accepted: applyWebsiteFilter(message.filter)});
+			sendResponse({accepted: applyWebsiteFilter(message.filter,message.custom)});
 			break;
 
 	}
@@ -760,12 +691,12 @@ function handleMessage(message, sender, sendResponse) {
 }
 
 function onFocus(event) {
-	browser.runtime.sendMessage({ type: "focus", focus: true });
+	browser.runtime.sendMessage({ type:"website-focus", focus:true });
 }
 
 function onBlur(event) {
 	if (gTimerDrag && gTimerDrag.keyboard) finishTimerDrag(true);
-	browser.runtime.sendMessage({ type: "focus", focus: false });
+	browser.runtime.sendMessage({ type:"website-focus", focus:false });
 }
 
 function onPageHide(event) {
@@ -780,7 +711,6 @@ function onPageHide(event) {
 	}
 	gTimerGroups.clear();
 	gTimers.clear();
-	gTimerChannels.clear();
 
 	if (gAlert && gAlert.parentNode) {
 		gAlert.parentNode.removeChild(gAlert);

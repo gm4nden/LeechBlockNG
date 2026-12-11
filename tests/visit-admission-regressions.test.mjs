@@ -1,7 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {createContext,runInContext,constants} from 'node:vm';
 import {webcrypto} from 'node:crypto';
 import {createEnforcement} from '../website/enforcement.mjs';
 import {createEngine} from '../prototype/simulation.mjs';
@@ -810,35 +809,21 @@ test('preview uses the same Classic-significant non-HTTP host departures',()=>{
   assert.equal(engine.snapshot()[id].state,'waiting');
 });
 
-// The fallback must preserve behavior, not just a migration flag. Run the
-// actual Classic background and bridge on both delayed-page modes.
-test('Classic passive delay waits for navigation while immediate scheduled delay still warns',async t=>{
-  let wall=start,elapsed=0;
-  t.mock.method(Date,'now',()=>wall);
-  t.mock.method(performance,'now',()=>elapsed);
+test('imported passive delay waits for navigation while immediate scheduled delay still warns',async t=>{
   const passive='https://passive.example/',immediate='https://warning.example/';
   const saved=legacyOptions([
     {sites:'passive.example',times:'1400-1500',activeBlock:false,...classicDelay},
     {sites:'warning.example',times:'1400-1500',...classicDelay},
   ],{warnSecs:'30',warnImmediate:true});
-  const p=browserFixture([tab(1,passive),tab(2,immediate)]);
-  p.browser.storage={local:{async get(keys){if(keys==null)return structuredClone(saved);return Object.fromEntries((typeof keys==='string'?[keys]:keys).filter(key=>Object.hasOwn(saved,key)).map(key=>[key,structuredClone(saved[key])]));},async set(patch){Object.assign(saved,structuredClone(patch));},async remove(keys){for(const key of keys)delete saved[key];}},sync:{async get(){return {};},async set(){},async remove(){}},managed:{async get(){return {};}}};
-  const context=createContext({browser:p.browser,Date,crypto:webcrypto,console:{log(){},warn(){}},window:{setInterval(){return 1;},clearInterval(){}}});
-  const scripts=['common.js','background.js','website/background-entry.js'].map(name=>readFileSync(new URL('../'+name,import.meta.url),'utf8')).join('\n');
-  runInContext(scripts,context,{importModuleDynamically:constants.USE_MAIN_CONTEXT_DEFAULT_LOADER});
-  const service=await context.websiteService();
-  t.after(()=>service.live.stop());
-  assert.equal(context.gLegacySets.has(1),true);
-  assert.equal(context.gLegacySets.has(2),true);
-  for (const raw of p.records.values()) context.handleMessage({type:'loaded',url:raw.url},{tab:raw},()=>{});
-  async function tick(seconds){wall+=seconds*1000;elapsed+=seconds*1000;context.processTabs(false);await Promise.resolve();await service.live.flush();}
-  await tick(30);
-  assert.ok(p.messages.some(message=>message.id===2&&message.type==='alert'&&message.text.includes('30 seconds')));
-  assert.ok(!p.messages.some(message=>message.id===1&&message.type==='alert'));
-  await tick(30);
+  const {config:settings}=migrateLegacy(saved,{source:'profile',now:start});
+  const p=await liveFixture(t,settings,[tab(1,passive),tab(2,immediate)]);
+  await p.step(30);
+  assert.ok(p.messages.some(message=>message.id===2&&message.type==='website-alert'&&message.text.includes('0:30')));
+  assert.ok(!p.messages.some(message=>message.id===1&&message.type==='website-alert'));
+  await p.step(30);
   assert.equal(p.url(1),passive);
-  assert.ok(p.url(2).startsWith(root+'delayed.html?'),p.url(2));
-  await p.browser.tabs.update(1,{url:passive+'another',status:'complete'});
-  await service.live.flush();
-  assert.ok(p.url(1).startsWith(root+'delayed.html?'),p.url(1));
+  assertGateTarget(p.url(2),immediate);
+  await p.go(1,passive+'another');
+  await p.flush();
+  assertGateTarget(p.url(1),passive+'another');
 });

@@ -1,12 +1,13 @@
 import '../common.js';
-import {registerLegacyMatcher, targetErrors} from '../prototype/matching.mjs';
+import {targetErrors} from '../prototype/matching.mjs';
+import {compileInstalledRules, installedUsageSeeds, legacyRuleId} from '../prototype/installed-rules.mjs';
 import {validateRules} from '../prototype/editor.mjs';
 import {classicAccessFields, protectionErrors, SURFACES} from '../prototype/workspace.mjs';
 import {isPasswordVerifier} from '../prototype/demo-credentials.mjs';
 
-const {PER_SET_OPTIONS, GENERAL_OPTIONS, MAX_SETS, PARSE_URL, LEECHBLOCK_URL,
+const {PER_SET_OPTIONS, GENERAL_OPTIONS, MAX_SETS, LEECHBLOCK_URL,
   getRegExpSites, getTimePeriodStart, getMinPeriods, cleanTimePeriods,
-  decodeDays, updateRolloverTime, cleanOptions} = globalThis.LeechBlockLegacy;
+  decodeDays, cleanOptions} = globalThis.LeechBlockLegacy;
 const FORMAT = 'leechblock-website-settings';
 const VERSION = 1;
 const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
@@ -22,31 +23,6 @@ const previousConfig = previous => previous?.config ?? previous;
 const secretKey = key => ['password', 'orp', 'orcode'].includes(key) || /^passwordSetSpec\d+$/.test(key);
 const timeKey = key => /^timedata\d+$/.test(key) || RUNTIME_GENERAL.has(key);
 const error = reason => { throw new Error(reason); };
-
-// Match the original raw URL, including its deliberate prefix matching and
-// optional www prefix. Native website patterns use the stricter new matcher.
-// Cache only compiled patterns, not URLs or any browsing data.
-const matchCache = new Map();
-registerLegacyMatcher({
-  url(site, url) {
-    if (typeof url !== 'string' || site.legacyAllowLBWebsite !== false && url.startsWith(LEECHBLOCK_URL)) return null;
-    const parts = PARSE_URL.exec(url);
-    if (!parts) return null;
-    return parts[1] + (parts[8] || '') + (parts[9] && (!site.ignoreHash || parts[9].startsWith('#!')) ? parts[9] : '');
-  },
-  pattern(site, pattern, url) {
-    const key = `${!!site.matchSubdomains}:${pattern}`;
-    let regexp = matchCache.get(key);
-    if (!regexp) {
-      const source = getRegExpSites(pattern, !!site.matchSubdomains).block;
-      if (!source) return false;
-      regexp = new RegExp(source, 'i');
-      if (matchCache.size >= 2048) matchCache.clear();
-      matchCache.set(key, regexp);
-    }
-    return regexp.test(url);
-  }
-});
 
 function optionDefinition(key) {
   if (own(GENERAL_OPTIONS, key)) return GENERAL_OPTIONS[key];
@@ -342,26 +318,27 @@ function projection(options, set, timedata, now, previousDelays = false) {
   const hasLimit = !!(get('limitMins') && get('limitPeriod'));
   const delay = /^(?:\w+\/)?delayed\.html\?\$S&\$U$/.test(get('blockURL'));
   const block = /^(?:\w+\/)?blocked\.html\?\$S&\$U$/.test(get('blockURL'));
-  if (PAGE_FLAGS.some(get)) return reason('Explicit legacy settings or Firefox-page protection is retained in the original engine.');
-  if (timedata?.[2] < 0) return reason('The original usage counter is explicitly suspended.');
-  if (timedata?.[4] > now / 1000 + Number(options.clockOffset) * 60 || timedata?.[8] > now / 1000 + Number(options.clockOffset) * 60) return reason('An active lockdown or minimum block is retained with its original counter.');
+  if (PAGE_FLAGS.some(get)) return reason('Explicit settings or Firefox-page protection is edited through advanced options.');
+  if (timedata?.[2] < 0) return reason('The usage counter is explicitly suspended; edit it through advanced options.');
+  if (timedata?.[4] > now / 1000 + Number(options.clockOffset) * 60 || timedata?.[8] > now / 1000 + Number(options.clockOffset) * 60) return reason('An active lockdown or minimum block is preserved with its original counter.');
   if (!tokens.length && !get('regexpBlock') && !get('sitesURL') && !get('blockRE') && !get('referRE')) {
     if (get('setName') || times || hasLimit) return reason('No website targets: retained as an incomplete legacy set; its name or schedule does not enable protection.');
     return {name,empty:true};
   }
-  if (Number(options.clockOffset) || options.allFocused || !options.useDocFocus || options.processActiveTabs || options.ignoreJumpSecs) return reason('Custom legacy clock, focus or tab processing requires the original evaluator.');
-  if (tokens.some(token => /^[>~]/.test(token)) || get('sitesURL') || get('regexpBlock') || get('regexpAllow') || get('regexpKeyword')) return reason('Custom expressions, keywords, referrers or hosted lists require original matching semantics.');
+  if (Number(options.clockOffset) || options.allFocused || !options.useDocFocus || options.processActiveTabs || options.ignoreJumpSecs) return reason('Custom clock, focus or tab processing is configured in advanced options.');
+  if (tokens.some(token => /^[>~]/.test(token)) || get('sitesURL') || get('regexpBlock') || get('regexpAllow') || get('regexpKeyword')) return reason('Custom expressions, keywords, referrers or hosted lists are edited through advanced options.');
   const compiled = getRegExpSites(get('sites'), options.matchSubdomains);
-  if (DERIVED.some((key,index) => get(key) !== compiled[['block','allow','refer','keyword'][index]])) return reason('Saved matching expressions differ from the website list; original expressions are retained.');
+  if (DERIVED.some((key,index) => get(key) !== compiled[['block','allow','refer','keyword'][index]])) return reason('Saved matching expressions differ from the website list; the exact expressions are preserved in advanced options.');
   if (options.allowLBWebsite && compiled.block && new RegExp(compiled.block,'i').test(LEECHBLOCK_URL) && !(compiled.allow && new RegExp(compiled.allow,'i').test(LEECHBLOCK_URL))) return reason('The legacy documentation exemption affects this target and its accounting.');
-  if (get('countAllowed') || get('incogMode') !== '0' || get('activeTabMode') !== '0' || get('waitSecs')) return reason('Exception accounting or special tab scope requires the original evaluator.');
-  if (get('applyFilter') || get('closeTab') || get('minBlock') || get('reloadSecs') || get('addHistory') || get('customMsg') || get('allowOverride') || get('passwordRequire') !== '0' || get('passwordSetSpec') || (!block && !delay)) return reason('Custom block actions, password admission or override behavior are retained in the original engine.');
-  if (!days.length || get('conjMode') && (!times || !hasLimit) || !times && !hasLimit || !!get('limitMins') !== !!get('limitPeriod')) return reason('Incomplete or inactive blocking conditions are retained without enabling a restriction.');
-  if (delay && (hasLimit || !get('delayFirst') || get('delayFirstMode') !== '0' || get('delayAllowMins'))) return reason('Per-page, per-set, limited-time or budget-triggered delay requires the original delay evaluator.');
-  if (!get('activeBlock') && (!previousDelays || !delay)) return reason('Navigation-only (non-immediate) blocking is retained in the original engine.');
+  if (get('countAllowed') || get('incogMode') !== '0' || get('activeTabMode') !== '0' || get('waitSecs')) return reason('Exception accounting or special tab scope is configured in advanced options.');
+  if (get('applyFilter') || get('closeTab') || get('minBlock') || get('reloadSecs') || get('addHistory') || get('customMsg') || get('allowOverride') || get('passwordRequire') !== '0' || get('passwordSetSpec') || (!block && !delay)) return reason('Custom block actions, password admission or override behavior are edited through advanced options.');
+  if (!days.length || get('conjMode') && (!times || !hasLimit) || !times && !hasLimit) return reason('Inactive or incomplete blocking conditions are preserved in advanced options.');
+  if (!!get('limitMins') !== !!get('limitPeriod')) return reason('Incomplete allowance fields are preserved in advanced options; configured hours still apply.');
+  if (delay && (hasLimit || !get('delayFirst') || get('delayFirstMode') !== '0' || get('delayAllowMins'))) return reason('Per-page, per-set, limited-time or budget-triggered delay is configured in advanced options.');
+  if (!get('activeBlock') && (!previousDelays || !delay)) return reason('Navigation-only (non-immediate) blocking is configured in advanced options.');
   const warningSeconds = Number(options.warnSecs || 0);
   if (warningSeconds > 86400 && (!options.warnImmediate || get('activeBlock'))) return reason('Advance warning exceeds the website editor range.');
-  if (!previousDelays && delay && warningSeconds > 0 && (times !== '0000-2400' || days.length !== 7)) return reason('Advance warnings for scheduled delay are retained in the original evaluator.');
+  if (!previousDelays && delay && warningSeconds > 0 && (times !== '0000-2400' || days.length !== 7)) return reason('Advance warnings for scheduled delay are configured in advanced options.');
   const siteBasis = basis(options,set);
   const site = {patterns,exceptions,basis:siteBasis,legacyMatch:true,matchSubdomains:options.matchSubdomains,ignoreHash:get('ignoreHash'),legacyAllowLBWebsite:options.allowLBWebsite};
   if (warningSeconds > 0 && warningSeconds <= 86400 && (!options.warnImmediate || get('activeBlock'))) site.warningSeconds = warningSeconds;
@@ -374,11 +351,11 @@ function projection(options, set, timedata, now, previousDelays = false) {
     Object.assign(rule,{kind:'entry',seconds,autoStart:true,requireFocus:get('delayCancel'),autoContinue:get('delayAutoLoad'),legacyEntry:true});
   } else if (hasLimit) {
     const period = Number(get('limitPeriod')) / 60, amount = Number(get('limitMins'));
-    // The legacy multi-day anchor differs for non-week periods; retain those
-    // (and values outside the editor's representable range) verbatim.
-    if (!Number.isInteger(period) || period < 1 || period > 10080 || period > 1440 && period !== 10080 || 1440 % period !== 0 && period !== 10080 || amount > period || amount < 0.01 || Math.abs(amount*100 - Math.round(amount*100)) > 1e-7) return reason('Legacy budget period or precision requires the original period evaluator.');
+    // Multi-day and precision settings are kept in the advanced editor when
+    // the website editor cannot represent their original period exactly.
+    if (!Number.isInteger(period) || period < 1 || period > 10080 || period > 1440 && period !== 10080 || 1440 % period !== 0 && period !== 10080 || amount > period || amount < 0.01 || Math.abs(amount*100 - Math.round(amount*100)) > 1e-7) return reason('Budget period or precision is outside the website editor range.');
     const rawOffset = period > 60 ? Number(get('limitOffset') || 0) * 60 : 0;
-    if (!Number.isInteger(rawOffset)) return reason('Fractional legacy reset offset requires the original period evaluator.');
+    if (!Number.isInteger(rawOffset)) return reason('Fractional reset offset is outside the website editor range.');
     const offset = ((rawOffset % period) + period) % period;
     Object.assign(rule,{kind:'budget',amount,period,method:'fixed',offset,rollover:get('rollover'),legacyPeriod:true});
     if (times && !get('conjMode')) rule.combine = 'or';
@@ -623,9 +600,8 @@ function claimFallbackSites(config, previous, members) {
   }
 }
 
-// Extract the scope independently of the evaluator's policy. Classic-only
-// scopes can keep an existing website separate even before their association
-// has been assigned in the new projection.
+// Extract the scope independently of the policy. Advanced scopes may have a
+// website association even when the advanced editor preserves their settings.
 function legacySite(options,set) {
   const get = key => options[`${key}${set}`];
   const tokens = get('sites').trim().split(/\s+/).filter(token => token && !token.startsWith('#'));
@@ -639,9 +615,9 @@ function legacySite(options,set) {
   return targetErrors(site).length ? null : site;
 }
 
-// Give original-engine rules a discoverable place on the website screen
-// without representing those rules in the new engine. Only exact, whole-site
-// scopes get an association; ambiguous targets remain in the advanced editor.
+// Give advanced restrictions a discoverable place on the website screen.
+// Only exact, whole-site scopes get an association; ambiguous targets remain
+// in the advanced editor.
 function associateLegacySets(options, config, legacySets, {create=false,identifySite}={}) {
   const members = {};
   for (const set of legacySets) {
@@ -668,26 +644,37 @@ function associateLegacySets(options, config, legacySets, {create=false,identify
   return members;
 }
 
+// A surviving website can be associated solely with an advanced restriction
+// after its original native owner was deleted. Recover that archived scope
+// for association without letting the tombstone compete with live rules.
+function recoverAssociatedSites(options,config,legacySets,old,classic,identifySite) {
+  if (!old) return;
+  const surviving=new Set(old.sites.map(site=>site.id));
+  const scopeById=new Map(previousPartition(old).map(site=>[site.id,site]));
+  for (const set of legacySets) {
+    const prior=classic.get(options[`timerId${set}`].toLowerCase()), target=legacySite(options,set);
+    if (!prior || !target) continue;
+    const patterns=targetList(target.patterns.join(' ')), key=exceptionKey(target);
+    for (const id of old.legacy.members?.[prior] ?? []) {
+      const scope=scopeById.get(id);
+      if (!surviving.has(id) || !scope || !scope.legacyMatch || exceptionKey(scope)!==key ||
+          !targetList(scope.patterns.join(' ')).every(pattern=>patterns.includes(pattern))) continue;
+      if (config.sites.some(site=>site.id===id || site.patterns.some(a=>
+        scope.patterns.some(b=>patternOverlap(a,b,scope.matchSubdomains || site.matchSubdomains))))) continue;
+      const site={...target,patterns:[...scope.patterns]};
+      const identity=identifySite(site);
+      config.sites.push({...site,id:identity.id,name:identity.name ?? siteName({site,name:options[`setName${set}`]})});
+    }
+  }
+}
+
 function initialConfig() {
   return {sites:[],rules:[],protection:{enabled:false,windows:[],surfaces:[]}};
 }
-function usageSeed(rule, data, options, now) {
-  if (!data && !(rule.kind === 'budget' && rule.rollover)) return null;
-  const seed = data ? {legacyTimeData:[...data]} : {};
-  if (rule.kind === 'budget') {
-    const current = Math.floor(now / 1000) + Number(options.clockOffset) * 60;
-    const expected = getTimePeriodStart(current, options[`limitPeriod${rule.legacySet}`], options[`limitOffset${rule.legacySet}`]);
-    const rolled = data ? [...data] : Array(9).fill(0);
-    updateRolloverTime(rolled,rule.amount,Number(options[`limitPeriod${rule.legacySet}`]),expected);
-    seed.spent = data?.[2] === expected ? data[3] / 60 : 0;
-    // Classic tracks credit even with rollover disabled; the switch only
-    // decides whether that credit can be spent.
-    seed.carry = rolled[5] / 60;
-    seed.trackedCarry = rolled[6] / 60;
-    seed.rolloverEnd = rolled[7] * 1000;
-    seed.balance = Math.max(0,rule.amount + (rule.rollover?seed.carry:0) - seed.spent);
-  }
-  return seed;
+function initialRolloverSeed(rule, options, now) {
+  const shift=(Number(options.clockOffset)||0)*60;
+  const period=rule.period*60, start=getTimePeriodStart(Math.floor(now/1000)+shift,period,(rule.offset||0)/60);
+  return {spent:0,carry:rule.amount,trackedCarry:rule.amount,rolloverEnd:(start+period-shift)*1000,balance:rule.amount*2};
 }
 
 /** A pure, retryable projection. Only profile migration supplies usage seeds. */
@@ -701,11 +688,12 @@ function projectLegacy(input, {source,now,previous,restored}, savedNativeSets, p
   const notices = [];
   const options = normalizeLegacy(input,source,previous,notices);
   const config = initialConfig();
-  const seeds = {}, reasons = {}, candidates = [], meaningful = [], inferred = [];
+  const reasons = {}, candidates = [], meaningful = [], inferred = [], deleted = [];
+  const physical = source === 'profile' ? {...options,oret:input.oret} : null;
   // Already installed website rules keep their projection across unrelated
   // Classic saves. Their archive supplies the original delay policy to the
   // native evaluator, without replacing any website-authored values.
-  const old = previousConfig(previous), grandfathered = new Map(), classic = new Map();
+  const old = previousConfig(previous), grandfathered = new Map(), classic = new Map(), tombstones = new Set();
   if (source === 'profile' && old?.legacy?.options) {
     for (const rule of old.rules) {
       if (!rule.legacySet) continue;
@@ -713,11 +701,20 @@ function projectLegacy(input, {source,now,previous,restored}, savedNativeSets, p
       if (policy !== null) grandfathered.set(rule.id,policy);
     }
     for (const set of old.legacy.sets ?? []) classic.set(old.legacy.options[`timerId${set}`].toLowerCase(),set);
+    const present = new Set(old.rules.map(rule=>rule.id));
+    for (const set of old.legacy.converted ?? []) {
+      const id=legacyRuleId(old.legacy.options[`timerId${set}`]);
+      if (!present.has(id)) tombstones.add(id);
+    }
   }
   const count = Number(options.numSets || 0);
   for (let set = 1; set <= count; set++) {
     const data = getTimedata(input,set,now,options,source);
     const timer = options[`timerId${set}`].toLowerCase();
+    if (data) physical[`timedata${set}`] = data;
+    // Deleted website restrictions must not participate in scope partitioning
+    // on subsequent advanced saves, even if their Classic fields change.
+    if (tombstones.has(legacyRuleId(timer))) { deleted.push(set); continue; }
     const oldPolicy = grandfathered.get(`legacy-rule-${timer}`);
     const previousDelay = savedConvertedSets?.has(set) || oldPolicy !== undefined && oldPolicy === earlierDelayPolicy(options,set);
     const candidate = projection(options,set,data,now,previousDelay);
@@ -725,21 +722,29 @@ function projectLegacy(input, {source,now,previous,restored}, savedNativeSets, p
     meaningful.push(set);
     if (savedConvertedSets?.has(set) && !candidate.reason) inferred.push(candidate);
     if (candidate.reason) reasons[set] = candidate.reason;
-    else if (savedNativeSets && !savedNativeSets.has(set)) reasons[set] = 'This set remains in the original engine.';
-    // A Classic slot that was already using the original evaluator must
-    // not displace a native owner merely because the slots were reordered
-    // or its temporary lockdown expired. Review it after an actual set edit.
+    else if (savedNativeSets && !savedNativeSets.has(set)) reasons[set] = 'This restriction is edited through advanced options.';
+    // An existing advanced slot must not displace a website-editor rule
+    // merely because its number changed or a temporary lockdown expired.
+    // Review its representation after an actual set edit.
     else if (classic.has(timer) && [...Object.keys(PER_SET_OPTIONS),...DERIVED].every(key =>
       JSON.stringify(options[`${key}${set}`] ?? PER_SET_OPTIONS[key]?.def) ===
       JSON.stringify(old.legacy.options[`${key}${classic.get(timer)}`] ?? PER_SET_OPTIONS[key]?.def)) &&
       !projection(old.legacy.options,classic.get(timer),null,now).reason)
-      reasons[set] = 'Existing Classic set retained in the original evaluator; edit its settings to review migration.';
+      reasons[set] = 'Existing Classic set retained in advanced options; edit its settings to review its representation.';
     else candidates.push(candidate);
   }
   const identifySite = siteIdentity(previous);
   const inferredScopes = savedNativeSets && !partition ? inferredPartition(inferred) : null;
+  // An orphan partition entry created solely by a deleted converted rule
+  // cannot force a surviving site's expansion to split into new websites.
+  // Keep real authored sites (even customized ones) and live shared scopes.
+  const deletedScopes = source === 'profile' && old ? (old.legacy?.converted ?? []).filter(set =>
+    tombstones.has(legacyRuleId(old.legacy.options[`timerId${set}`]))).map(set=>legacySite(old.legacy.options,set)).filter(Boolean) : [];
+  const previousHints = source === 'profile' ? previousPartition(old).filter(site => old?.sites.some(item=>item.id===site.id) ||
+    !deletedScopes.some(scope=>exceptionKey(scope)===exceptionKey(site) &&
+      targetList(site.patterns.join(' ')).every(pattern=>targetList(scope.patterns.join(' ')).includes(pattern)))) : [];
   assignSites(candidates,config,identifySite,reasons,
-    partition ?? inferredScopes ?? (source === 'profile' ? previousPartition(old) : []),
+    partition ?? inferredScopes ?? previousHints,
     source === 'profile' ? previous : undefined,
     Object.keys(reasons).map(set => legacySite(options,set)).filter(Boolean));
   // A deleted native group can have left behind an independent website
@@ -777,20 +782,21 @@ function projectLegacy(input, {source,now,previous,restored}, savedNativeSets, p
       config.sites.push({...part,id,name:name ?? siteName({site:part,name:''})});
     }
   }
-  const converted = config.rules.map(rule => rule.legacySet);
+  const converted = [...config.rules.map(rule => rule.legacySet),...deleted].sort((a,b)=>a-b);
   const legacySets = meaningful.filter(set => !converted.includes(set));
+  recoverAssociatedSites(options,config,legacySets,old,classic,identifySite);
   const members = associateLegacySets(options,config,legacySets,{create:true,identifySite});
   claimFallbackSites(config,previous,members);
   config.legacy = {options,sets:legacySets,converted,order: config.rules.map(rule => rule.id),reasons,members,partition:partitionSnapshot(config.sites)};
   for (const set of legacySets) notices.push(`Block set ${set} (${options[`setName${set}`] || `Block Set ${set}`}): ${reasons[set]}`);
   if (options.apt) notices.push('Explicit legacy options access hours are retained; edit them through the original advanced settings.');
   if (options.oa && options.oa !== '0') notices.push('The configured legacy options access challenge is retained. It never bypasses a saved editing lock.');
+  let seeds={};
   if (source === 'profile') {
-    for (const rule of config.rules) {
-      const data = candidates.find(candidate => candidate.rule.id === rule.id)?.timedata;
-      const seed = usageSeed(rule,data,options,now);
-      if (seed) seeds[rule.id] = seed;
-    }
+    const effective=compileInstalledRules(config);
+    seeds=installedUsageSeeds(effective,physical,now);
+    for (const rule of effective.rules) if (!seeds[rule.id] && rule.kind==='budget' && rule.rollover)
+      seeds[rule.id]=initialRolloverSeed(rule,options,now);
     if (Object.keys(seeds).length) notices.push('In-profile usage and timer identities were carried forward. Legacy aggregate usage does not contain a rolling timeline.');
   } else if (count) notices.push('Options-only import: no historical usage can be reconstructed. Existing matching counters must be retained.');
   validateConfig(config);
@@ -1033,10 +1039,9 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false,cla
     for (const set of active) if (!eligible.has(set) && earlierDelayPolicy(original.config.legacy.options,set) !== null)
       notices.push(`Block set ${set}: Existing website restriction retained with its original delay behavior.`);
     legacySets = [...new Set([...original.legacySets,...eligible].filter(set => !converted.has(set)))].sort((a,b) => a-b);
-    const reasons = Object.fromEntries(legacySets.map(set => [set,original.config.legacy.reasons[set] ?? 'This set remains in the original engine.']));
-    // Classic-only rules also keep their original website association. A
-    // user changing the website matcher does not change the Classic rule's
-    // targets or remove its protection of that website.
+    const reasons = Object.fromEntries(legacySets.map(set => [set,original.config.legacy.reasons[set] ?? 'This restriction is edited through advanced options.']));
+    // Advanced restrictions keep their original website association. Changing
+    // the website matcher does not change the advanced restriction's targets.
     const siteIDs = new Set(config.sites.map(site => site.id));
     const partition = config.legacy.partition ?? restoredPartition(saved,config);
     const associatedSites = partition.filter(site => siteIDs.has(site.id));

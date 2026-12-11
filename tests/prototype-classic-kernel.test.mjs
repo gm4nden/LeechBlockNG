@@ -1,0 +1,221 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createEngine, convertCheckpoint, simulate} from '../prototype/simulation.mjs';
+import {compileInstalledRules, legacyRuleId, legacySiteId} from '../prototype/installed-rules.mjs';
+
+const at = new Date(2026, 11, 7, 14, 20, 10).getTime();
+const timer = n => `88888888-8888-4888-8888-${String(n).padStart(12,'0')}`;
+const rule = n => legacyRuleId(timer(n));
+const site = n => legacySiteId(timer(n));
+function profile(sets, general = {}) {
+  const options = {numSets:String(sets.length), ...general};
+  sets.forEach((fields,i) => {
+    for (const [key,value] of Object.entries({timerId:timer(i+1),sites:'example.test',days:Array(7).fill(true),times:'',activeBlock:true,countFocus:false,rollover:false,...fields}))
+      options[key+(i+1)] = value;
+  });
+  return {sites:[],rules:[],legacy:{sets:sets.map((_,i)=>i+1),options}};
+}
+const view = (engine,n=1) => engine.snapshot()[site(n)];
+const visit = (engine,url='https://example.test/',options={}) => engine.apply({type:'open',site:site(1),url,focused:true,...options});
+const seconds = (engine,n) => engine.apply({type:'advance',seconds:n});
+const spent = (engine,n=1) => view(engine,n).budgets[0].spent;
+
+test('countAllowed spends and protects settings without blocking the exception document', () => {
+  const engine = createEngine(profile([{sites:'example.test +example.test/free',countAllowed:true,limitMins:'1',limitPeriod:'300',prevOpts:true}]),{start:at});
+  visit(engine,'https://www.example.test/free/lesson');
+  seconds(engine,90);
+  assert.equal(spent(engine),1.5);
+  assert.equal(view(engine).state,'allowed');
+  assert.equal(view(engine).tabs[0].countOnly,true);
+  assert.equal(engine.protectsSettings(rule(1)),true);
+  engine.apply({type:'activity',site:site(1),url:'https://example.test/other'});
+  assert.equal(view(engine).state,'blocked');
+  engine.apply({type:'close',site:site(1)});
+  assert.equal(engine.protectsSettings(rule(1)),true);
+  assert.equal(engine.checkpoint().statistics[rule(1)].total,90_000);
+});
+
+test('keyword, active-tab scope and disabled status do not exclude Classic lifetime or allowance accounting', () => {
+  const engine = createEngine(profile([{sites:'example.test ~lesson',titleOnly:true,allowKeywords:true,activeTabMode:1,disable:true,limitMins:'1',limitPeriod:'3600'}]),{start:at});
+  visit(engine,'https://example.test/',{title:'Lesson',active:false,metadataUnknown:true});
+  seconds(engine,120);
+  assert.equal(spent(engine),2);
+  assert.equal(engine.checkpoint().statistics[rule(1)].total,120_000);
+  assert.equal(view(engine).state,'allowed');
+  assert.equal(engine.protectsSettings(rule(1)),false);
+});
+
+test('a spent budget triggers a delay, admission expires, and admitted time still counts', () => {
+  const engine = createEngine(profile([{limitMins:'1',limitPeriod:'3600',blockURL:'delayed.html?$S&$U',delaySecs:'10',delayAutoLoad:true,delayCancel:false,delayFirst:true,delayFirstMode:0,delayAllowMins:'1'}]),{start:at});
+  visit(engine);
+  seconds(engine,60);
+  assert.equal(view(engine).state,'waiting');
+  assert.equal(view(engine).gate,'entry');
+  seconds(engine,10);
+  assert.equal(view(engine).state,'allowed');
+  assert.equal(view(engine).tabs[0].admissionUntil,at+130_000);
+  engine.apply({type:'activity',site:site(1),url:'https://www.example.test/another'});
+  assert.equal(view(engine).tabs[0].admitted,true);
+  seconds(engine,60);
+  assert.equal(spent(engine),2);
+  assert.equal(view(engine).state,'waiting');
+});
+
+for (const [name,delayFirst,delayFirstMode,expected] of [['page',false,0,['waiting','allowed']],['host',true,0,['allowed','waiting']],['set',true,1,['allowed','allowed']]]) {
+  test(`delay permission has ${name} scope and is inherited only by a new child tab`, () => {
+    const config = profile([{sites:'example.test other.test',times:'0000-2400',blockURL:'delayed.html?$S&$U',delaySecs:'3',delayAutoLoad:true,delayCancel:false,delayFirst,delayFirstMode}]);
+    const engine = createEngine(config,{start:at});
+    visit(engine,'https://example.test/one',{tab:1});
+    seconds(engine,3);
+    engine.createTab(2,1);
+    engine.apply({type:'open',site:site(1),tab:2,url:'https://www.example.test/two',focused:true});
+    assert.equal(view(engine).tabs.find(t=>t.id===2).state,expected[0]);
+    engine.apply({type:'activity',site:site(1),tab:1,url:'https://other.test/one'});
+    assert.equal(view(engine).tabs.find(t=>t.id===1).state,name==='page'?'waiting':expected[1]);
+    engine.apply({type:'open',site:site(1),tab:3,url:'https://example.test/one',focused:true});
+    assert.equal(view(engine).tabs.find(t=>t.id===3).state,'waiting');
+  });
+}
+
+test('activeBlock false does not interrupt existing visits at a budget threshold, but a new navigation blocks', () => {
+  const engine = createEngine(profile([{activeBlock:false,limitMins:'1',limitPeriod:'3600'}]),{start:at});
+  visit(engine);
+  seconds(engine,60);
+  assert.equal(view(engine).state,'allowed');
+  assert.equal(engine.protectsSettings(rule(1)),true);
+  visit(engine);
+  assert.equal(view(engine).state,'blocked');
+});
+
+test('shifted schedule, delayed checking and minimum block survive the schedule ending', () => {
+  const engine = createEngine(profile([{times:'1450-1500',waitSecs:'5',minBlock:'15'}],{clockOffset:'30'}),{start:at});
+  visit(engine);
+  assert.equal(view(engine).state,'allowed');
+  seconds(engine,5);
+  assert.equal(view(engine).state,'blocked');
+  const expiry = at+905_000;
+  assert.equal(view(engine).minBlockUntil,expiry);
+  engine.advanceTo(new Date(2026,11,7,14,30).getTime());
+  assert.equal(view(engine).state,'blocked');
+  assert.equal(engine.protectsSettings(rule(1)),true);
+  engine.advanceTo(expiry);
+  assert.equal(view(engine).state,'allowed');
+});
+
+test('Classic effect order keeps a later close from overriding the first set filter; its usage remains clockable', () => {
+  const config = profile([{times:'0000-2400',applyFilter:true,filterName:'blur (16px)',allowOverride:true},{times:'0000-2400',closeTab:true,allowOverride:false}]);
+  const r = simulate(config,{start:at,visitSite:site(2),actions:[{type:'open',site:site(2),url:'https://example.test/',focused:true},{type:'advance',seconds:60},{type:'override',site:site(1),minutes:1}]});
+  assert.equal(r.timeline.find(row=>row.time===at+60_000).visit.id,site(1));
+  assert.equal(r.sites[site(1)].statistics.total,60_000);
+  assert.equal(r.sites[site(2)].statistics.total,60_000);
+  assert.equal(r.visit.id,site(2));
+  assert.equal(r.sites[site(2)].response.action,'close');
+  assert.equal(r.sites[site(1)].tabCount,0);
+});
+
+test('per-rule lockdown and override quota share the protection ledger with no open tabs', () => {
+  const config = profile([{times:'0000-2400',allowOverride:true,allowOverLock:false,prevOpts:true}],{orln:'1',orlp:'300'});
+  const engine = createEngine(config,{start:at});
+  engine.setLockdowns([rule(1)],at+90_000);
+  assert.equal(engine.protectsSettings(rule(1)),true);
+  assert.equal(engine.setOverride(at+60_000),true);
+  assert.equal(engine.setOverride(at+80_000),false);
+  visit(engine);
+  assert.equal(view(engine).state,'blocked');
+  engine.setLockdowns([rule(1)],null);
+  assert.equal(view(engine).state,'allowed');
+  assert.equal(engine.protectsSettings(rule(1)),true);
+  engine.setOverride(null);
+  assert.equal(view(engine).state,'blocked');
+  engine.advanceTo(at+300_000);
+  assert.equal(engine.checkpoint().overrideUsage.count,0);
+  assert.equal(engine.setOverride(at+360_000),true);
+});
+
+test('focused Classic accounting counts qualifying windows, ignores oversized samples, and retains lifetime when allowance suspended', () => {
+  const config = profile([{countFocus:true,countAudio:true,limitMins:'10',limitPeriod:'3600'}],{allFocused:true,ignoreJumpSecs:'5'});
+  const engine = createEngine(config,{start:at,seeds:{[rule(1)]:{suspended:true,spent:10}}});
+  visit(engine,'https://example.test/',{tab:1,focused:false,classicFocused:true,audio:true});
+  visit(engine,'https://example.test/',{tab:2,focused:false,classicFocused:true,audio:true});
+  engine.advanceTo(at+2_000);
+  engine.advanceTo(at+10_000);
+  engine.advanceTo(at+11_000);
+  assert.equal(engine.checkpoint().statistics[rule(1)].total,6_000);
+  assert.equal(spent(engine),10);
+  assert.equal(view(engine).state,'allowed');
+  assert.equal(engine.protectsSettings(rule(1)),false);
+  assert.equal(engine.allowanceCommand(rule(1),'discard-time'),true);
+  assert.equal(engine.protectsSettings(rule(1)),false);
+  assert.equal(view(engine).accountingSuspended,true);
+});
+
+test('uncommon fixed periods and edited Classic period identity retain the reference debit semantics', () => {
+  const config = profile([{limitMins:'10',limitPeriod:'90'}],{clockOffset:'1'});
+  const effective = compileInstalledRules(config);
+  const engine = createEngine(effective,{start:at});
+  const shift=60;
+  const refStart=globalThis.LeechBlockLegacy.getTimePeriodStart(Math.floor(at/1000)+shift,90,0);
+  const reset=(refStart+90-shift)*1000;
+  assert.equal(engine.checkpoint().budgets[rule(1)].reset,reset);
+  visit(engine);
+  engine.advanceTo(reset+1000);
+  assert.equal(engine.checkpoint().budgets[rule(1)].spent,1000);
+  const next = profile([{limitMins:'10',limitPeriod:'86400'}],{clockOffset:'1'});
+  const converted = convertCheckpoint(engine.checkpoint(),next).checkpoint;
+  assert.equal(converted.budgets[rule(1)].spent,0);
+  assert.equal(converted.statistics[rule(1)].total,reset+1000-at);
+  const swapped = engine.reconfigure(next,converted);
+  assert.equal(view(swapped).state,'allowed');
+});
+
+test('active-only interval processing still interrupts genuine inactive navigation', () => {
+  const config = profile([{times:'1421-1422'}],{processActiveTabs:true});
+  const engine = createEngine(config,{start:at});
+  visit(engine,'https://example.test/',{tab:1,browserActive:false,active:false,focused:false});
+  engine.advanceTo(new Date(2026,11,7,14,21).getTime());
+  assert.equal(view(engine).tabs[0].state,'allowed');
+  visit(engine,'https://example.test/',{tab:2,browserActive:false,active:false,focused:false});
+  assert.equal(view(engine).tabs.find(t=>t.id===2).state,'blocked');
+  engine.apply({type:'activity',site:site(1),tab:1,browserActive:true});
+  assert.equal(view(engine).tabs.find(t=>t.id===1).state,'blocked');
+});
+
+test('a replayed navigation requires an unexpired original Classic binding', () => {
+  const engine = createEngine(profile([{times:'1421-1422',activeBlock:false}]),{start:at});
+  const midnight=new Date(2026,11,7).getTime();
+  const intervalEnd=midnight+(14*60+22)*60_000;
+  engine.advanceTo(intervalEnd-30_000);
+  assert.equal(engine.protectionEnd(rule(1)),intervalEnd);
+  engine.applyAll([{type:'open',site:site(1),tab:1,url:'https://example.test/',focused:true}],
+    [{id:1,url:'https://example.test/',navigate:true,navigation:1,navigationIntervals:new Map()}]);
+  assert.equal(view(engine).state,'allowed');
+  engine.applyAll([{type:'activity',site:site(1),tab:1,url:'https://example.test/',focused:true}],
+    [{id:1,url:'https://example.test/',navigate:true,navigation:2,navigationIntervals:new Map([[rule(1),intervalEnd]])}]);
+  assert.equal(view(engine).state,'blocked');
+});
+
+test('Classic delay with manual continuation starts its admission duration when the countdown completes', () => {
+  const engine = createEngine(profile([{times:'0000-2400',blockURL:'delayed.html?$S&$U',delaySecs:'3',delayFirst:true,delayFirstMode:0,delayAutoLoad:false,delayCancel:false,delayAllowMins:'1'}]),{start:at});
+  visit(engine);
+  seconds(engine,3);
+  assert.equal(view(engine).state,'continue');
+  seconds(engine,20);
+  engine.apply({type:'continue',site:site(1)});
+  assert.equal(view(engine).state,'allowed');
+  assert.equal(view(engine).tabs[0].admissionUntil,at+63_000);
+  seconds(engine,40);
+  assert.equal(view(engine).state,'waiting');
+});
+
+test('Classic warning and URL-only countdown share the same remaining allowance', () => {
+  for (const warnImmediate of [false,true]) {
+    const engine=createEngine(profile([{sites:'example.test ~lesson',titleOnly:true,activeBlock:false,limitMins:'1',limitPeriod:'3600'}],{warnSecs:'30',warnImmediate}),{start:at});
+    visit(engine,'https://example.test/',{title:'Unrelated story'});
+    seconds(engine,35);
+    const tab=view(engine).tabs[0];
+    assert.equal(tab.matched,false);
+    assert.equal(tab.timerMatch,true);
+    assert.equal(tab.timerSeconds,25);
+    assert.equal(tab.warning?.seconds??null,warnImmediate?null:25);
+  }
+});

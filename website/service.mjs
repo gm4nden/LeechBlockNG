@@ -4,6 +4,7 @@ import {createRepository} from './repository.mjs';
 import {createSyncTransfer} from './sync.mjs';
 import {createEnforcement} from './enforcement.mjs';
 import {compileSchedule,DAY,MINUTE} from '../prototype/simulation-time.mjs';
+import {compileInstalledRules} from '../prototype/installed-rules.mjs';
 
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 // A classic edit must not reset already edited website rules just because the
@@ -24,13 +25,9 @@ function mergeClassic(before,after,current,losses) {
     }
     return out;
   };
-  // Both projections can become convertible when a temporary lockdown or
-  // minimum block expires. That alone is not an edit of the installed set.
-  // Keep the real evaluator until a Classic edit changes that set; distinguish
-  // these sets from converted rules deliberately deleted in website settings.
+  // Preserve the chosen editor representation across unrelated saves. A
+  // deleted restriction stays deleted even if its archived slot is present.
   const classic=new Map((current.legacy?.sets ?? []).map(n=>['legacy-rule-'+current.legacy.options['timerId'+n].toLowerCase(),n]));
-  // A converted slot without its native rule is a deletion, not permission
-  // for Classic to resume enforcing it. Track these slots by timer identity.
   const present=new Set(current.rules.map(r=>r.id));
   const deleted=new Set((current.legacy?.converted ?? []).map(n=>'legacy-rule-'+current.legacy.options['timerId'+n].toLowerCase()).filter(id=>!present.has(id)));
   const suppressed=new Set();
@@ -90,6 +87,7 @@ function mergeClassic(before,after,current,losses) {
       if(installed.basis || same(installed.members,rule.members) ||
           installed.members.some(id=>current.sites.find(site=>site.id===id).basis!==basis)) return rule;
     }
+    if(installed?.basis===basis && rule.basis===basis) return rule;
     if(rule.members.some(id=>config.sites.find(site=>site.id===id).basis!==basis)) return {...rule,basis};
     if(!rule.basis) return rule;
     const {basis:_,...inherited}=rule;
@@ -126,9 +124,8 @@ function classicSchedule(rule,selected) {
     days:days.map(day=>day.length>0),conjMode:rule.kind==='budget' && !allDay && !or,allDay};
 }
 
-// Classic still shows the archived projection. When a change puts a rule
-// back on the original evaluator, keep its active website values, except
-// where the user explicitly changed the corresponding Classic controls.
+// The advanced form edits numbered settings. When a restriction needs that
+// representation, retain website edits unless the same control was changed.
 function carryClassicValues(before,after,current,options,compile) {
   const losses=[], migrated=new Map(before.rules.map(r=>[r.id,r]));
   const activeSites=r=>r.members.map(id=>current.sites.find(s=>s.id===id));
@@ -139,7 +136,7 @@ function carryClassicValues(before,after,current,options,compile) {
     if(!rule.legacySet || after.rules.some(r=>r.id===rule.id)) continue;
     const old=migrated.get(rule.id), id=rule.timer.id.toLowerCase();
     const n=after.legacy.sets.find(n=>after.legacy.options['timerId'+n]?.toLowerCase()===id);
-    if(n===undefined) continue; // A removed set is not a switch of evaluator.
+    if(n===undefined) continue; // Removal, not a change of representation.
     const oldN=old?.legacySet ?? rule.legacySet;
     const sites=activeSites(rule), prior=priorSites(old), lost=new Set();
     const unchanged=keys=>keys.every(key=>same(options[key+n],before.legacy.options[key+oldN]));
@@ -247,7 +244,7 @@ function carryClassicValues(before,after,current,options,compile) {
       ['Website-specific matching',s=>[s.legacyMatch,s.matchSubdomains,s.legacyAllowLBWebsite]],
       ['Custom website matching',s=>[s.keywords,s.keywordMode,s.keywordScope,s.referrers,s.referrerMode,s.remoteURL,s.remoteSnapshotURL,s.remotePatterns,s.remoteExceptions,s.remoteKeywords,s.remoteReferrers]],
     ]) if(!same([...new Set(sites.map(s=>JSON.stringify(read(s))))],[...new Set(prior.map(s=>JSON.stringify(read(s))))])) lost.add(label);
-    if(lost.size) losses.push(`${rule.name}: moving this restriction to Classic cannot preserve ${[...lost].join(', ').toLowerCase()}. Review the resulting Classic settings before saving.`);
+    if(lost.size) losses.push(`${rule.name}: the advanced form cannot represent ${[...lost].join(', ').toLowerCase()}. Review the resulting settings before saving.`);
     compile(options,n);
   }
   return losses;
@@ -290,13 +287,20 @@ function classicDraft(current,previous,raw,compile,now) {
 export {classicDraft};
 export async function connectWebsite(browser,classic) {
   let repo;
-  const live=createEnforcement(browser,{classic,classicOnlySets:classic.managedSets,persist:cp=>repo.persist(cp),moveTimer:async(id,placement,tab)=>{
-    const current=repo.config(), target=current.rules.find(r=>r.id===id),actor=null;
-    if(!target || !target.timer?.visible) return {saved:false};
+  const live=createEnforcement(browser,{statisticsView:classic.statisticsView,restartRetiredStatistics:(ids,at)=>repo.restartRetiredStatistics(ids,at),persist:cp=>repo.persist(cp),moveTimer:async(id,placement)=>{
+    const current=repo.config(),target=current.rules.find(r=>r.id===id),actor=null;
+    if(!target) {
+      const advanced=repo.effectiveConfig().rules.find(r=>r.id===id && r.classicPolicy);
+      if(!advanced?.timer.visible || classic.managedSets?.has(advanced.legacySet)) return {saved:false};
+      const n=advanced.legacySet, raw=classic.options();
+      for(const [key,field] of [['anchor','timerAnchor'],['offsetX','timerOffsetX'],['offsetY','timerOffsetY']]) raw[field+n]=placement[key];
+      try{await classicSave(actor,repo.revision(),raw);return {saved:true};}catch{return {saved:false};}
+    }
+    if(!target.timer?.visible) return {saved:false};
     const draft={...current,rules:current.rules.map(r=>r===target?{...r,timer:{...r.timer,...placement}}:r)};
     try{await repo.commit({actor,draft,base:repo.revision()});return {saved:true};}catch{return {saved:false};}
   }});
-  repo=createRepository({storage:browser.storage.local,live,initial:async()=>migrateLegacy(await classic.initial(),{source:'profile'}),project:classic.project,applyClassic:classic.apply,legacyPolicy:classic.policy,effectiveLegacyOptions:classic.effectiveOptions,classicBudget:classic.budget,classicStatistics:classic.classicStatistics,checkDraft:classic.check});
+  repo=createRepository({storage:browser.storage.local,live,initial:async()=>migrateLegacy(await classic.initial(),{source:'profile'}),project:classic.project,applyClassic:classic.apply,legacyPolicy:classic.policy,effectiveLegacyOptions:classic.effectiveOptions,readLegacyProfile:classic.readLegacyProfile ?? classic.initial,managedSets:classic.managedSets,managedOptions:Object.keys(classic.managedOptions ?? {}),checkDraft:classic.check});
   await repo.start();await live.start();
   const sync=createSyncTransfer(browser.storage.sync), imported=new Map(), previews=new Map();
   const root=browser.runtime.getURL(''), settings=root+'website/settings.html', advanced=root+'options.html';
@@ -307,9 +311,18 @@ export async function connectWebsite(browser,classic) {
   function lock(id){repo.forget(id);sync.forget(id);revokeImport(id);}
   function forget(id){lock(id);imported.delete(id);}
   function importStatus(actor,status) {
+    status.managedRevision=classic.managedRevision?.() ?? '';
     if(status.challenge || status.readReason) revokeImport(actor);
     const plan=imported.get(actor);
     if(plan?.approved) status.importApproval={importId:plan.candidate,base:plan.base};
+    if(status.workspace) {
+      status.managedOptions=classic.previewPolicy?.(repo.config()) ?? {...classic.managedOptions};
+      status.managedSets=[...classic.managedSets ?? []];
+      if(!classic.previewPolicy && status.managedSets.length) {
+        const options=classic.effectiveOptions?.(repo.config()) ?? repo.config().legacy?.options ?? {};
+        for(const n of status.managedSets) status.managedOptions['timerId'+n]=options['timerId'+n];
+      }
+    }
     return status;
   }
   browser.tabs.onRemoved.addListener(forget);
@@ -367,7 +380,39 @@ export async function connectWebsite(browser,classic) {
     repo.denyAccess(actor);
     const reviewBase=()=>{if(base!==repo.revision()) throw Error('Settings changed in another editor. Reopen Classic settings to review them.');};
     reviewBase();
-    let plan=classicDraft(repo.config(),classic.options(),raw,classic.compile,Date.now());
+    function planFor(values) {
+      const current=repo.config(), previous=classic.options(), managed=classic.managedOptions ?? {};
+      if(!Object.keys(managed).length) return classicDraft(current,previous,values,classic.compile,Date.now());
+      const input={...values}, saved=classic.authoredOptions?.(current) ?? current.legacy?.options ?? {};
+      // The form displays administrator overrides. Saving another control
+      // must neither edit the policy nor bake its value into the user backup.
+      const keys=Object.keys(managed),affected=new Set(keys),scopeSlots=new Set();
+      for(const key of Object.keys(previous)) {
+        const match=/^(.+?)(\d+)$/.exec(key);
+        if(!match || !classic.managedSets?.has(+match[2]) || match[1]==='timedata') continue;
+        if(!/^(block|allow|keyword|refer)RE$/.test(match[1]) && Object.hasOwn(input,key) && !same(input[key],previous[key])) throw Error('This block set is managed by your administrator.');
+        affected.add(key);
+      }
+      if(previous.numSets!==saved.numSets && input.numSets===previous.numSets) affected.add('numSets');
+      for(const key of keys) {
+        // The form regenerates derived expressions; policy supplies the
+        // authoritative expression regardless of what the form submitted.
+        if(!/^(?:block|allow|keyword|refer)RE\d+$/.test(key) && Object.hasOwn(values,key) && !same(values[key],previous[key])) throw Error('This setting is managed by your administrator.');
+        if(key==='matchSubdomains' || /^sites\d+$/.test(key)) {
+          const slots=key==='matchSubdomains'?Array.from({length:+previous.numSets},(_,i)=>i+1):[key.slice(5)];
+          for(const n of slots) {
+            scopeSlots.add(Number(n));
+            for(const expr of ['blockRE','allowRE','keywordRE','referRE']) affected.add(expr+n);
+          }
+        }
+      }
+      for(const key of affected) for(const target of [previous,input]) {
+        if(Object.hasOwn(saved,key)) target[key]=saved[key];else delete target[key];
+      }
+      for(const n of scopeSlots) if(input['sites'+n]!==previous['sites'+n]) classic.compile(input,n);
+      return classicDraft(current,previous,input,classic.compile,Date.now());
+    }
+    let plan=planFor(raw);
     if(inspect) return {notices:[...plan.losses,...repo.inspect(actor,plan.draft).notices]};
     const reviewLosses=()=>{if(plan.losses.length && !allowLossy) throw Error(plan.losses.join('\n')+'\nConfirm this conversion before saving.');};
     reviewLosses();
@@ -379,7 +424,7 @@ export async function connectWebsite(browser,classic) {
         const patch=await pending;
         reviewBase();
         repo.denyAccess(actor);
-        plan=classicDraft(repo.config(),classic.options(),{...raw,...patch},classic.compile,Date.now());
+        plan=planFor({...raw,...patch});
         reviewLosses();
         if(!changes(repo.config(),plan.draft).length) return true; // Downloaded list is already current.
       }
@@ -387,10 +432,13 @@ export async function connectWebsite(browser,classic) {
     const {draft,notices}=plan;
     return repo.commit({actor,base,draft,notices,allowLossy});
   }
+  function menuTargets() {
+    const c=repo.config(),raw=c.legacy?.options ?? {};
+    return [...c.sites.map(s=>({id:s.id,name:s.name})),...(c.legacy?.sets ?? []).map(n=>({id:'classic:'+n,name:raw['setName'+n] || 'Block Set '+n}))];
+  }
   function targets(actor) {
     repo.denyAccess(actor);
-    const c=repo.config(),raw=c.legacy?.options ?? {};
-    return {base:repo.revision(),targets:[...c.sites.map(s=>({id:s.id,name:s.name})),...(c.legacy?.sets ?? []).map(n=>({id:'classic:'+n,name:raw['setName'+n] || 'Classic block set '+n}))]};
+    return {base:repo.revision(),targets:menuTargets()};
   }
   async function addTargets(actor,target,text,base=repo.revision()) {
     const list=targets(actor).targets;
@@ -411,12 +459,24 @@ export async function connectWebsite(browser,classic) {
     const page=sender?.url?.split(/[?#]/)[0],actor=actorOf(sender);
     if(sender?.id!==browser.runtime.id || !page?.startsWith(root) || sender.frameId>0) throw Error('This operation requires an extension page.');
     if(msg.op==='override-targets' && page===root+'override.html') {
-      const c=repo.config(),fallback=new Set([...(c.legacy?.sets ?? []),...classic.managedSets]),o=classic.options();
-      return [...c.rules.filter(r=>r.enabled && r.allowOverride && !fallback.has(r.legacySet)).map(r=>r.name),...[...fallback].filter(n=>!o['disable'+n] && o['allowOverride'+n]).map(n=>o['setName'+n] || 'Block Set '+n)];
+      return repo.effectiveConfig().rules.filter(r=>r.enabled && r.allowOverride).map(r=>r.name);
     }
     if(msg.op==='toolbar-status' && /\/popup\.html$/.test(page)) return {label:repo.status(null).label};
     if(msg.op==='statistics' && page===root+'stats.html') return live.statisticsView();
-    if(msg.op==='classic-read' && page===advanced) {repo.denyAccess(actor);return {base:repo.revision(),options:classic.options()};}
+    if(msg.op==='classic-read' && page===advanced) {
+      repo.denyAccess(actor);
+      const now=Date.now(),options=classic.options(),policy=classic.policy?.(repo.config(),now);
+      const cutoff=now/1000+Number(options.clockOffset || 0)*60,activeLockdownSets=[];
+      for(let n=1;n<=+options.numSets;n++) if(options['timedata'+n]?.[4]>cutoff) activeLockdownSets.push(n);
+      const authoredOptions={};
+      if(classic.authoredOptions && Object.keys(classic.managedOptions ?? {}).length) {
+        const saved=classic.authoredOptions(repo.config());
+        for(const [key,value] of Object.entries(options)) {
+          if(!/^(?:timedata\d+|oret|orlps|orlc|sync|autoExportSync)$/.test(key) && !same(value,saved[key])) authoredOptions[key]=saved[key] ?? null;
+        }
+      }
+      return {base:repo.revision(),options,authoredOptions,lockedSets:[...policy?.lockedSets ?? []],generalLocked:!!policy?.generalLocked,activeLockdownSets};
+    }
     if((msg.op==='classic-save' || msg.op==='classic-plan') && page===advanced) return classicSave(actor,msg.base,msg.options,{inspect:msg.op==='classic-plan',allowLossy:msg.allowLossy===true,refreshHosted:true,refreshIds:msg.refreshIds});
     if(msg.op==='classic-import' && page===advanced) {
       repo.denyAccess(actor);
@@ -473,10 +533,15 @@ export async function connectWebsite(browser,classic) {
           if(!history.some(v=>same(withCurrentAccess(v.config,repo.config()).legacy,msg.draft.legacy))) throw Error('Review changed classic settings through Import or the advanced editor.');
         }
         const notices=inspected?plan.notices:undefined;
-        const reply=await repo.commit({actor,base:msg.base,draft:msg.draft,imported:inspected,allowLossy:msg.allowLossy===true,notices});imported.delete(actor);previews.delete(actor);return reply;
+        const reply=await repo.commit({actor,base:msg.base,draft:msg.draft,imported:inspected,allowLossy:msg.allowLossy===true,notices});imported.delete(actor);previews.delete(actor);return importStatus(actor,reply);
       }
       default:throw Error('Unknown website settings operation.');
     }
   }
-  return {request,repo,live,classicSave,targets,addTargets,forget};
+  const refreshManagedHosted=(id,source,sites)=>repo.refreshManagedHosted((config,effective)=>{
+    if(!effective.rules.some(r=>r.id===id && r.classicPolicy?.managed)) return null;
+    const stage=classic.stageHosted(config,id,source,sites);
+    return stage && {...stage,config:compileInstalledRules(config,stage.options,classic.managedSets,Object.keys(classic.managedOptions))};
+  });
+  return {request,repo,live,classicSave,refreshManagedHosted,menuTargets,targets,addTargets,forget,options:classic.options};
 }

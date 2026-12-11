@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createEngine} from '../prototype/simulation.mjs';
+import {compileInstalledRules} from '../prototype/installed-rules.mjs';
 import {withCurrentAccess} from '../prototype/workspace.mjs';
 import {migrateLegacy,parseImport,exportSettings} from '../website/migration.mjs';
 import {createRepository,STATE,USAGE} from '../website/repository.mjs';
@@ -72,7 +73,10 @@ test('an unrelated Classic edit retains previously converted delays and their We
 test('only unchanged preceding-build delay policies remain grandfathered on Classic saves',()=>{
   const {options}=before.legacy;
   const changed=migrateLegacy({...options,activeBlock2:false,times1:'1000-1100'},{source:'profile',previous:before,now});
-  assert.deepEqual(changed.legacySets,[1,2,4]);
+  assert.deepEqual(changed.legacySets,[1,2]);
+  assert.ok(changed.config.legacy.converted.includes(4));
+  assert.equal(rule(changed.config,4),undefined,'deleted delay remains a tombstone');
+  assert.equal(rule(compileInstalledRules(changed.config),4),undefined);
   const initiallyEligible=migrateLegacy({...options,activeBlock1:true,warnSecs:'0'},{source:'profile',now}).config;
   assert.ok(rule(initiallyEligible,1));
   assert.ok(rule(initiallyEligible,2));
@@ -109,7 +113,9 @@ test('a stored preceding-build profile restores counters, warns before scheduled
   assert.deepEqual(repo.config(),before);
   assert.equal(engine.seeds()[rule(before,3).id].spent,12.5);
   assert.equal(engine.seeds()['native-budget'].spent,4);
-  assert.deepEqual(engine.checkpoint().statistics,fixture.checkpoint.statistics);
+  const statistics=engine.checkpoint().statistics;
+  for(const [id,entry] of Object.entries(fixture.checkpoint.statistics)) assert.deepEqual(statistics[id],entry);
+  for(const [id,entry] of Object.entries(statistics)) if(!fixture.checkpoint.statistics[id]) assert.equal(entry.total,0,'a newly tracked rule cannot acquire historical usage');
 
   const start=nextStart(engine.time);
   engine.advanceTo(start-120000,{idle:true});

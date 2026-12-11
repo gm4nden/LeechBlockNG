@@ -3,6 +3,7 @@ import {renderEditor,siteErrors,validateRules} from './editor.mjs';
 import {renderPreview} from './preview.mjs';
 import {savedBlockingRuleIds} from './editor-locks.mjs';
 import {matchingEditor} from './matching-editor.mjs';
+import {compileInstalledRules} from './installed-rules.mjs';
 import {passwordProofs,randomAccessCode} from './demo-credentials.mjs';
 import {renderReview} from './review.mjs';
 import {renderProtection,list} from './protection.mjs';
@@ -17,11 +18,24 @@ const sessionKey = live ? 'leechblock-settings:draft:v1' : draftKey;
 let syncAction = live && ['#review-sync','#upload-sync'].includes(location.hash) ? location.hash : null;
 const request = (op, fields = {}) => browser.runtime.sendMessage({type:'website-settings',op,...fields});
 let liveChallenge, liveReadReason, liveLabel, liveProtectionRecovery, liveNotices = [], liveSnapshot, liveLockedSurfaces = new Set(), liveLockedSites = new Set(), connectionError = '', refreshing = false, liveEpoch = 0, preparingSave = false, liveBusy = false;
+let managedOptions={}, managedSets=[], managedRevision;
 let updateViewClock, heldDraft, domainReview, credentialWrites=0;
 let store, workspace, draft, base, clock = live ? 0 : initialClock, route = live ? {type:'site',id:null,view:'Rules'} : {type:'site',id:'youtube',view:'Rules'}, saving = false, navKey;
 let bus, unlockedWith = null, lockedRuleIds = new Set();
 let importId=null, liveImportApproval=null, importReviewing=false;
 const saved = () => current(workspace);
+const installed = config => live ? compileInstalledRules(config,{...config.legacy?.options,...managedOptions},managedSets,Object.keys(managedOptions)) : config;
+const advancedSites = config => config.sites.filter(site=>site.classicPolicy);
+function associatedSites(config,effective,siteId) {
+	return advancedSites(effective).filter(site=>{
+		const set=site.classicPolicy.set;
+		return config.legacy?.members?.[set]?.includes(siteId) || config.rules.some(rule=>rule.legacySet===set && rule.members.includes(siteId));
+	});
+}
+// Existing format-v1 profiles may still carry notices written before the
+// single-engine cutover. Keep their feature-specific explanations.
+const compatibilityNotice = text => text.replace(/\b(?:the )?original (?:(?:delay|period) )?(?:engine|evaluator)\b/gi,'advanced settings');
+const editableGroups = (config,effective) => config.rules.filter(rule=>shared(rule) && !advancedSites(effective).some(site=>site.classicPolicy.managed && site.classicPolicy.set===rule.legacySet));
 const origin = () => base === workspace.revision ? saved() : withCurrentAccess(workspace.versions.find(v => v.revision === base).config,saved());
 const challengeLocked = () => live ? !workspace : settingsKey(saved().protection) !== null && unlockedWith !== settingsKey(saved().protection);
 const access = () => ({unlockedWith:live && workspace ? settingsKey(saved().protection) : unlockedWith,lockedRuleIds});
@@ -72,15 +86,16 @@ function navitem(type,id,name) {
 	const b = button('',() => navigate(type,id),'navitem');
 	if (type === route.type && id === route.id) b.setAttribute('aria-current','page'); b.append(el('span',name,'name')); return b;
 }
-function renderNav() {
-	const groups = draft.rules.filter(shared);
-	const key = JSON.stringify([route.type,route.id,draft.sites.map(s => [s.id,s.name]),groups.map(g => [g.id,g.name]),locked('sites'),locked('groups')]);
+function renderNav(effective=installed(draft)) {
+	const groups = editableGroups(draft,effective), advanced=advancedSites(effective);
+	const key = JSON.stringify([route.type,route.id,draft.sites.map(s => [s.id,s.name]),groups.map(g => [g.id,g.name]),advanced.map(s=>[s.id,s.name]),locked('sites'),locked('groups')]);
 	if (navKey === key) return; navKey=key;
 	const make = (name,items,action) => { const section=el('section',undefined,'navgroup'), itemsEl=el('div',undefined,'navitems'); itemsEl.append(...items); if (action) itemsEl.append(action); section.append(el('h2',name),itemsEl); return section; };
 	const addWebsite = button('+ Add website',addSite,'addlink'), addPool = button('+ Add pool',addGroup,'addlink'); addWebsite.disabled=locked('sites'); addPool.disabled=locked('groups');
 	$('sidebar').replaceChildren(
 		make('Websites',draft.sites.map(s => navitem('site',s.id,s.name)),addWebsite),
 		make('Shared rules',groups.map(r => navitem('group',r.id,r.name)),addPool),
+		...(advanced.length ? [make('Advanced restrictions',advanced.map(s=>navitem('advanced',s.id,s.name)))] : []),
 		make('Workspace',[navitem('protection','protection','Protection'),live ? navitem('general','general','General settings') : navitem('review','review','Review guide')])
 	);
 }
@@ -123,27 +138,34 @@ function render() {
 	refreshRuleLocks();
 	domainReview?.();
 	const savedWindow=clockRefresh();
-	let site = draft.sites.find(s => s.id === route.id), group = draft.rules.find(r => r.id === route.id && shared(r));
-	if ((route.type==='site' && !site) || (route.type==='group' && !group)) { site=draft.sites[0]; route=site ? {type:'site',id:site.id,view:'Rules'} : {type:'protection',id:'protection',view:'Rules'}; }
-	renderNav(); updateStatus();
+	const effective=installed(draft), savedEffective=installed(saved());
+	let site = (route.type==='advanced' ? advancedSites(effective) : draft.sites).find(s => s.id === route.id), group = editableGroups(draft,effective).find(r => r.id === route.id);
+	if ((['site','advanced'].includes(route.type) && !site) || (route.type==='group' && !group)) {
+		site=draft.sites[0] || advancedSites(effective)[0];
+		route=site ? {type:site.classicPolicy?'advanced':'site',id:site.id,view:'Rules'} : {type:'protection',id:'protection',view:'Rules'};
+	}
+	renderNav(effective); updateStatus();
 	const {type,id,view}=route;
-	$('view-title').textContent=type==='site' ? site.name : type==='group' ? group.name : type==='review' ? 'Review guide' : type==='general' ? 'General settings' : 'Protection';
+	$('view-title').textContent=['site','advanced'].includes(type) ? site.name : type==='group' ? group.name : type==='review' ? 'Review guide' : type==='general' ? 'General settings' : 'Protection';
 	$('domains').hidden=type!=='site';
 	if(type==='site') $('domains').textContent=`${locked('sites') || siteLocked(id) ? 'View' : 'Edit'} domains (${site.patterns.length})`;
-	const sections=type==='site' ? ['Rules','Preview','History'] : type==='review' ? [] : ['Rules','History'];
+	const sections=['site','advanced'].includes(type) ? ['Rules','Preview','History'] : type==='review' ? [] : ['Rules','History'];
 	$('sections').replaceChildren(...sections.map(v => {const b=button(v==='Rules' && type==='protection' ? 'Editing windows' : v==='Rules' && type==='general' ? 'Settings files & advanced' : v,() => navigate(type,id,v)); if(v===view) b.setAttribute('aria-current','page'); return b;}));
 	const root=$('content'); root.replaceChildren();
 	const activeDraft=draft, isCurrent=()=>draft===activeDraft && route.type===type && route.id===id && route.view===view && !saving;
 	if(type==='review') renderReview(root,navigate);
-	else if(type==='general' && view!=='History') renderGeneral(root);
+	else if(type==='general' && view!=='History') renderGeneral(root,effective);
 	else if (view==='History') renderHistory(root);
 	else if (view==='Preview') {
 		const problems=validateRules(draft); if (problems.length) {root.append(el('h2','Fix the draft before previewing'),list(problems)); return;}
-		renderPreview(root,{draft,saved:saved(),siteId:id,snapshot:live ? liveSnapshot : undefined,live,refreshSnapshot:live ? reloadPreviewSnapshot : undefined});
+		renderPreview(root,{draft:effective,saved:savedEffective,siteId:id,snapshot:live ? liveSnapshot : undefined,live,refreshSnapshot:live ? reloadPreviewSnapshot : undefined,
+			draftSyntheticSites:associatedSites(draft,effective,id).map(s=>s.id),savedSyntheticSites:associatedSites(saved(),savedEffective,id).map(s=>s.id)});
 	} else if (type==='protection') updateViewClock=renderProtection(root,{draft,clock,savedWindow,savedProtection:saved().protection,locked:locked('protection'),changed,live,isCurrent,pendingCredential,recoveryReason:liveProtectionRecovery,
 		loadClosedPeriods:live?options=>request('protection-closed-periods',{options}):undefined});
 	else {
-		updateViewClock=renderEditor(root,{draft,siteId:type==='site'?id:null,groupId:type==='group'?id:null,locked:locked(type==='site'?'sites':'groups'),lockedSite:type==='site' && siteLocked(id),lockedRuleIds,changed,isCurrent,pendingCredential,minuteOfDay:Math.floor(clock%86400/60),dayOfWeek:dayNumber(clock),openGroup:gid => navigate('group',gid),live,snapshot:liveSnapshot,savedConfig:live?saved():undefined,refreshSnapshot:live ? reloadPreviewSnapshot : undefined});
+		updateViewClock=renderEditor(root,{draft,siteId:['site','advanced'].includes(type)?id:null,groupId:type==='group'?id:null,locked:locked(type==='site'?'sites':'groups'),lockedSite:type==='site' && siteLocked(id),lockedRuleIds,changed,isCurrent,pendingCredential,minuteOfDay:Math.floor(clock%86400/60),dayOfWeek:dayNumber(clock),openGroup:gid => navigate('group',gid),live,snapshot:liveSnapshot,savedConfig:live?saved():undefined,refreshSnapshot:live ? reloadPreviewSnapshot : undefined,
+			effective,savedEffective,advancedOnly:type==='advanced',advancedSites:associatedSites(draft,effective,id),savedAdvancedSites:associatedSites(saved(),savedEffective,id),
+			openAdvanced:id=>navigate('advanced',id),openPreview:()=>navigate(type,id,'Preview')});
 	}
 	if(live && liveNotices.length && type!=='general') {
 		const notice=el('p',undefined,'setting-help'), more=button('Review compatibility notices',()=>navigate('general','general'));
@@ -172,7 +194,10 @@ function applyLiveLoad(reply) {
 	lockedRuleIds=new Set(reply.lockedRuleIds);
 	liveLockedSurfaces=new Set(reply.lockedSurfaces);
 	liveLockedSites=new Set(reply.lockedSiteIds);
-	liveNotices=reply.notices ?? [];
+	liveNotices=(reply.notices ?? []).map(compatibilityNotice);
+	managedOptions=reply.managedOptions ?? {};
+	managedSets=reply.managedSets ?? [];
+	managedRevision=reply.managedRevision;
 	connectionError='';
 	liveImportApproval=reply.importApproval ?? null;
 	if(!reply.workspace) {
@@ -228,7 +253,7 @@ async function refreshLive() {
 		const windowWasOpen=workspace && windowState(saved().protection,clock).open;
 		const wasLocked=lockedRuleIds;
 		const oldClock=clock, hadError=!!connectionError;
-		if(gating!==challengeLocked() || (!gating && workspace?.revision!==status.revision)) {
+		if(gating!==challengeLocked() || (!gating && (workspace?.revision!==status.revision || managedRevision!==status.managedRevision))) {
 			const hadDraft=workspace && changes(origin(),draft).length>0;
 			const reply=await request('load');
 			if(epoch!==liveEpoch || saving || liveBusy) return;
@@ -283,7 +308,7 @@ async function reviewImport(op,fields,title,retained=false) {
 		const {config,notices}=preview, diff=changes(saved(),config), box=el('div');
 		box.append(el('p',retained ? 'Review your edited import against the saved settings. Your draft edits will be kept; nothing is saved yet.' : 'Review how this file differs from the saved settings. Applying it replaces your current draft; nothing is saved yet.'));
 		if(preview.syncSource) box.append(el('p',preview.syncSource==='classic'?'Source: Classic Sync backup.':'Source: website settings backup.'));
-		if(notices.length) box.append(list(notices));
+		if(notices.length) box.append(list(notices.map(compatibilityNotice)));
 		box.append(diff.length ? list(diff.map(d=>d.text)) : el('p','No changes from the saved settings.'));
 		const decision=dialog(title,box,retained?'Keep edited draft':'Use as draft');
 		comparison=box;
@@ -310,8 +335,8 @@ async function reviewImport(op,fields,title,retained=false) {
 		if(candidate && !accepted) request('cancel-import',{candidate}).catch(visibleError);
 	}
 }
-function renderGeneral(root) {
-	const readOnly=locked('general'), legacy=draft.legacy;
+function renderGeneral(root,effective) {
+	const readOnly=locked('general');
 	if(readOnly) root.append(el('p','General settings are protected now. You can inspect saved settings but cannot apply changes.','ed-locked'));
 	const notices=el('section',undefined,'card');
 	if(liveNotices.length) {
@@ -365,13 +390,16 @@ function renderGeneral(root) {
 	}
 	const advanced=el('section',undefined,'card stack'), classic=el('a','Open classic advanced settings');
 	classic.href='/options.html';
-	advanced.append(el('h2','Classic advanced settings'),el('p','Manage legacy-only settings, the toolbar countdown threshold and other global settings in the original editor. Saved settings are protected by the same authorization checks. Changes there are separate from this draft.'),classic);
-	if(legacy?.sets?.length) {
-		const items=legacy.sets.map(set=>{
-			const options=legacy.options, name=options[`setName${set}`] || `Block set ${set}`;
-			return `${name} · ${options[`disable${set}`] ? 'Off' : 'On'} · ${legacy.reasons?.[set] || 'Original block-set behavior retained'}`;
-		});
-		advanced.append(el('h3','Restrictions retained in the classic engine'),list(items));
+	advanced.append(el('h2','Classic advanced settings'),el('p','Edit advanced block sets, the toolbar countdown threshold and other global settings in the Classic editor. All restrictions use the same enforcement engine. Saved settings are protected by the same authorization checks. Changes there are separate from this draft.'),classic);
+	const sets=advancedSites(effective);
+	if(sets.length) {
+		const items=el('ul',undefined,'panel-list');
+		for(const site of sets) {
+			const row=el('li'), rule=effective.rules.find(r=>r.members.includes(site.id));
+			row.append(button(site.name,()=>navigate('advanced',site.id)),el('p',`${site.classicPolicy.managed?'Managed by administrator · ':''}${rule?.enabled?'On':'Off'}`,'setting-help'));
+			items.append(row);
+		}
+		advanced.append(el('h3','Advanced restrictions'),items);
 	}
 	root.append(advanced);
 }
@@ -499,8 +527,8 @@ async function editDomains() {
 	const error=el('p',undefined,'field-error'); error.setAttribute('aria-live','polite');
 	const lines=input=>input.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
 	box.append(hint);
-	if(draft.legacy?.members && Object.values(draft.legacy.members).some(members=>members.includes(site.id))) {
-		box.append(el('p','Classic restrictions listed for this website keep their original match settings. Edit those restrictions in Classic advanced settings. These domains affect website-first rules only.','setting-help'));
+	if(associatedSites(draft,installed(draft),site.id).length) {
+		box.append(el('p','Associated advanced restrictions have their own matching settings in Classic advanced settings. Changing these domains only changes this website profile.','setting-help'));
 	}
 	const extra=matchingEditor(box,site,{readOnly,onChange:()=>{if(box.isConnected && $('confirm').open) validate();}});
 	box.append(error);
@@ -610,7 +638,7 @@ async function save() {
 			const inspection=await request('inspect-conversion',{draft:proposed});
 			if(inspection.notices.length) {
 				const explanation=el('div');
-				explanation.append(el('p','The following accounting changes need your explicit approval. Known consumption will be carried forward conservatively where exact history is unavailable.'),list(inspection.notices));
+				explanation.append(el('p','The following accounting changes need your explicit approval. Known consumption will be carried forward conservatively where exact history is unavailable.'),list(inspection.notices.map(compatibilityNotice)));
 				allowLossy=await dialog('Review accounting changes',explanation,'Confirm accounting conversion');
 				if(!allowLossy) return;
 			}

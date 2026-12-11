@@ -123,6 +123,13 @@ class Walk:
         if 'error' in result: raise ValueError(result['error'])
         return json.loads(result['value']) if result.get('value') else None
     def send(self,payload): return self.api('return api.runtime.sendMessage(JSON.parse(args[0]));',json.dumps(payload))
+    def statistics(self):
+        before=self.b.current_window_handle
+        self.tab(self.root+'stats.html')
+        try: return self.op('statistics')
+        finally:
+            self.b.close()
+            self.b.switch_to_window(before)
     def op(self,op,**kw): return self.send({'type':'website-settings','op':op,**kw})
     def clock(self,dt): assert self.send({'type':'disposable-clock','time':millis(dt)})==millis(dt)
     def settings(self):
@@ -419,34 +426,86 @@ def shared_wait(w,port,new):
     print('PASS Reader shell completion did not release a pending title; only the matching article was gated, and the shared wait completed.',flush=True)
 
 
-def upgrade(w,old,new,port):
+def upgrade(w,old,new,unmanaged,port,managed):
     w.install(old);w.b.navigate(w.root+'options.html');until(lambda:w.css('#form').is_displayed(),'classic editor not loaded')
     # An actual legacy extension owns the profile and writes its original format.
-    raw={'numSets':'1','setName1':'Upgrade allowance','sites1':'example.org','limitMins1':'40','limitPeriod1':'7200','activeBlock1':True,'times1':'','timerId1':'11111111-1111-4111-8111-111111111111'}
-    raw.update(numSets='2',setName2='Classic exception',sites2=f'127.0.0.1:{port}',times2='',limitMins2='30',limitPeriod2='3600',activeBlock2=True,allowOverride2=True,timerId2='22222222-2222-4222-8222-222222222222')
+    allowance=f'http://localhost:{port}/upgrade-allowance'
+    raw={'numSets':'1','setName1':'Upgrade allowance','sites1':'localhost','limitMins1':'40','limitPeriod1':'7200','activeBlock1':True,'times1':'','timerId1':'11111111-1111-4111-8111-111111111111','countFocus1':False,'days1':[True]*7}
+    raw.update(numSets='2',setName2='Classic exception',sites2=f'127.0.0.1:{port}/offset',times2='',limitMins2='30',limitPeriod2='3600',activeBlock2=True,allowOverride2=True,timerId2='22222222-2222-4222-8222-222222222222',days2=[True]*7)
+    raw.update(numSets='4',setName3='Active lockdown',sites3=f'127.0.0.1:{port}/locked',times3='',limitMins3='40',limitPeriod3='3600',activeBlock3=True,timerId3='33333333-3333-4333-8333-333333333333',days3=[True]*7)
     sec=millis(CLOCK)//1000;offset=int(CLOCK.astimezone().utcoffset().total_seconds());boundary=((sec+offset)//7200)*7200-offset
     raw['timedata1']=[sec,2100,boundary,2100,0,0,0,0,0]
-    raw['timedata2']=[sec,1800,sec-sec%3600,1800,0,0,0,0,0]
+    raw['timedata2']=[sec,1800,((sec+offset)//3600)*3600-offset,1800,0,0,0,0,0]
+    raw['timedata3']=[sec,600,((sec+offset)//3600)*3600-offset,600,sec+3600,0,0,0,0]
+    # Classic stored regexes compiled in the editor. Use its actual compiler
+    # before writing a profile, then reload its background from that profile.
+    for n in (1,2,3):
+        regexps=json.loads(w.b.execute_script('return JSON.stringify(window.wrappedJSObject.getRegExpSites(arguments[0],false));',script_args=[raw[f'sites{n}']]))
+        for key in ('block','allow','refer','keyword'):raw[f'{key}RE{n}']=regexps[key]
     w.api('await api.storage.local.set(JSON.parse(args[0]));return true;',json.dumps(raw))
-    # Replacing a temporary add-on closes its owned tabs. Keep a browser-owned
-    # tab open; otherwise Firefox exits before the update finishes.
+    w.b.navigate('about:blank');w.b.restart(in_app=True);w.install(old)
+    w.b.navigate(w.root+'options.html');until(lambda:w.css('#setName1').is_displayed(),'classic editor did not reload')
+    live_tab=w.api('return (await api.tabs.create({url:args[0],active:false})).id;',allowance)
+    target=f'http://127.0.0.1:{port}/offset'
+    locked=f'http://127.0.0.1:{port}/locked'
+    administrator=f'http://127.0.0.1:{port}/administrator'
+    def expect_blocked(page,address=target):
+        tab=w.api('return (await api.tabs.create({url:args[0],active:false})).id;',address)
+        def blocked():
+            url=w.api('return (await api.tabs.get(args[0])).url;',tab)
+            return url.startswith(w.root) and urlsplit(url).path.endswith(page)
+        until(blocked,f'{address} did not open {page}')
+        w.api('await api.tabs.remove(args[0]);',tab)
+    def expect_all_blocked(page):
+        for address in (target,locked,administrator):expect_blocked(page,address)
+    def no_admin_export(backup):
+        assert managed['sites4'] not in backup and managed['setName4'] not in backup,'administrator rule leaked into authored backup'
+    expect_all_blocked('/blocked.html')
+    assert next(t for t in w.physical() if t['id']==live_tab)['url']==allowance
+    old_stats=w.api('return await api.storage.local.get(["timedata1","timedata2","timedata3","sites4"]);')
+    assert old_stats['sites4']==managed['sites4'],'Classic actually loaded administrator policy into its local shadow'
+    old_balances={n:max(0,int(raw[f'limitMins{n}'])*60-old_stats[f'timedata{n}'][3]) for n in (1,2,3)}
+    assert old_balances=={1:300,2:0,3:1800}
+    # Replacing the temporary add-on closes extension-owned tabs. The live
+    # article is browser-owned and must retain its address and same tab ID.
     w.b.navigate('about:blank');w.install(new);restored=w.settings();cfg=restored['workspace']['config']
-    assert not cfg['protection']['enabled'];rule=next(r for r in cfg['rules'] if r['name']=='Upgrade allowance')
-    assert restored['seeds'][rule['id']]['spent']==35 and rule['timer']['id']==raw['timerId1'] and restored['workspace']['revision']==0
+    assert not cfg['protection']['enabled']
+    rule=next((r for r in cfg['rules'] if r['name']=='Upgrade allowance'),None)
+    assert rule is not None,cfg.get('legacy',{}).get('reasons')
+    assert rule['timer']['id']==raw['timerId1'] and restored['workspace']['revision']==0
+    assert next(t for t in w.physical() if t['id']==live_tab)['url']==allowance
+    expect_all_blocked('/website/gate.html')
+    stats=w.statistics()['native']
+    assert {n:stats[str(n)]['balance'] for n in (1,2,3)}==old_balances
+    assert stats['4']['name']==managed['setName4'] and stats['4']['balance'] is None
+    no_admin_export(w.op('export'))
     w.shot('upgraded-profile');w.b.navigate('about:blank');w.b.restart(in_app=True);w.install(new);after=w.settings()
-    assert after['workspace']['revision']==0 and after['seeds'][rule['id']]['spent']==35
-    print('PASS actual in-place upgrade and Firefox restart: same add-on ID, retained 35/40 minutes and timer; no inferred protection or duplicate version',flush=True)
+    assert after['workspace']['revision']==0
+    stats=w.statistics()['native']
+    assert {n:stats[str(n)]['balance'] for n in (1,2,3)}==old_balances
+    expect_all_blocked('/website/gate.html')
+    no_admin_export(w.op('export'))
+    print('PASS Classic/new decisions and same-profile Firefox restart: allowance debit, active lockdown, administrator rule and timer identity',flush=True)
     w.b.navigate(w.root+'options.html');until(lambda:w.css('#setName1').is_displayed(),'advanced editor not available')
     name=w.css('#setName1');name.clear();name.send_keys('Renamed allowance');w.click('#saveOptions')
     until(lambda:w.op('classic-read')['base']==1,'advanced rename did not commit')
-    after=w.settings();assert after['workspace']['config']['rules'][0]['name']=='Renamed allowance' and after['seeds'][rule['id']]['spent']==35
+    after=w.settings();assert after['workspace']['config']['rules'][0]['name']=='Renamed allowance' and w.statistics()['native']['1']['balance']==300
     w.b.navigate(w.root+'override.html');assert w.op('override-targets')==['Classic exception']
     print('PASS advanced editor renamed the same rule without minting time; override lists the explicitly opted-in restriction',flush=True)
     w.b.navigate(w.root+'options.html');until(lambda:w.css('#setName1').is_displayed(),'advanced editor not loaded')
     w.click('#tabGeneral a')
     backup=w.b.execute_script('return JSON.stringify(window.wrappedJSObject.compileExportOptions(false));')
+    no_admin_export(backup)
     backup={k:v for k,v in json.loads(backup).items() if not k.startswith('timerId')}
     backup['setName1']='Imported allowance'
+    # Import is intentionally unavailable while an administrator locks any
+    # slot. Withdraw the synthetic policy before exercising the original
+    # pre-ID file import, without replacing the disposable user's profile.
+    assert not w.css('#importFile').is_enabled()
+    w.b.navigate('about:blank');w.install(unmanaged)
+    w.b.navigate(w.root+'options.html')
+    until(lambda:w.css('#setName1').is_displayed() and w.css('#importFile').is_enabled(),'file importer stayed locked after policy withdrawal')
+    w.click('#tabGeneral a')
     with tempfile.TemporaryDirectory() as tmp:
         file=Path(tmp)/'classic-before-timer-ids.json';file.write_text(json.dumps(backup),encoding='utf-8')
         w.css('#importFile').send_keys(str(file));w.click('#importOptions')
@@ -456,42 +515,43 @@ def upgrade(w,old,new,port):
         until(lambda:w.op('classic-read')['base']==2,'Classic backup did not save')
     imported=w.settings();limit=next(r for r in imported['workspace']['config']['rules'] if r['name']=='Imported allowance')
     assert limit['id']==rule['id'] and limit['timer']['id']==raw['timerId1']
-    assert limit['amount']-imported['seeds'][limit['id']]['spent']==5
+    assert w.statistics()['native']['1']['balance']==300
     print('PASS pre-ID backup imported and saved through the Classic file picker: same timer, 5 of 40 minutes remaining',flush=True)
 
-    # A physical Classic-only timer must still block a real navigation after
-    # a fractional-hour offset edit, not just display the old statistics.
+    # The exhausted advanced timer keeps its debit and uses the single native
+    # gate on new visits, including fractional-hour offset edits.
     w.b.navigate(w.root+'options.html')
     until(lambda:w.css('#setName1').is_displayed(),'advanced editor not loaded')
-    target=f'http://127.0.0.1:{port}/offset'
-    def expect_blocked():
-        tab=w.api('return (await api.tabs.create({url:args[0],active:false})).id;',target)
-        def blocked():
-            url=w.api('return (await api.tabs.get(args[0])).url;',tab)
-            return url.startswith(w.root) and urlsplit(url).path.endswith('/blocked.html')
-        until(blocked,'exhausted Classic allowance did not block the local page')
-        w.api('await api.tabs.remove(args[0]);',tab)
-    expect_blocked()
+    expect_blocked('/website/gate.html')
     scope=w.op('classic-read')
     w.op('classic-save',base=scope['base'],options={**scope['options'],'clockOffset':'15'},allowLossy=True)
-    expect_blocked()
-    print('PASS exhausted Classic hourly allowance blocked a new visit before and after a +15-minute offset edit',flush=True)
+    expect_blocked('/website/gate.html')
+    assert w.statistics()['native']['2']['balance']==0
     scope=w.op('classic-read')
     w.op('classic-save',base=scope['base'],options={**scope['options'],'clockOffset':'0','allowOverride2':False},allowLossy=True)
-    native=w.settings()['workspace']['config']
-    assert any(r.get('legacySet')==2 and r['kind']=='budget' for r in native['rules']) and 2 not in native['legacy']['sets']
-    w.b.navigate(w.root+'options.html')
+    expect_blocked('/website/gate.html')
     scope=w.op('classic-read')
     w.op('classic-save',base=scope['base'],options={**scope['options'],'clockOffset':'15'},allowLossy=True)
-    expect_blocked()
-    print('PASS a +15-minute edit handed an exhausted native allowance back to Classic without reopening the site',flush=True)
+    expect_blocked('/website/gate.html')
+    assert w.statistics()['native']['2']['balance']==0
+    print('PASS exhausted allowance uses the native gate before and after advanced offset and override edits',flush=True)
+    # Clock changes would affect the administrator’s schedule too. Exercise
+    # the original offset edits before policy returns, then confirm that
+    # reapplying policy neither drops the user’s lockdown nor exports policy.
+    w.b.navigate('about:blank');w.install(new);w.settings()
+    expect_all_blocked('/website/gate.html')
+    no_admin_export(w.op('export'))
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','gates','shared-wait','both','all'],default='all');args=p.parse_args()
     with tempfile.TemporaryDirectory() as temp,ThreadingHTTPServer(('127.0.0.1',0),Media) as server,ExitStack() as cleanup:
         Thread(target=server.serve_forever,daemon=True).start();cleanup.callback(server.shutdown);new=Path(temp)/'website.xpi';old=Path(temp)/'classic.xpi';package(new)
-        if args.case in ('all','both','upgrade'):package(old,args.baseline)
+        if args.case in ('all','both','upgrade'):
+            port=server.server_port
+            managed={'setName4':'Administrator managed schedule','sites4':f'127.0.0.1:{port}/administrator','blockRE4':rf'^http://127\.0\.0\.1:{port}/administrator(?:[/?#]|$)','times4':'0000-2400','days4':[True]*7,'activeBlock4':True,'timerId4':'44444444-4444-4444-8444-444444444444'}
+            upgrade_build=Path(temp)/'website-upgrade.xpi'
+            package(old,args.baseline,managed=managed);package(upgrade_build,managed=managed)
         for case in {'both':['fresh','upgrade'],'all':['fresh','upgrade','gates','shared-wait']}.get(args.case,[args.case]):
             prefs={'media.autoplay.default':5,'media.autoplay.blocking_policy':1} if case=='fresh' else {}
             browser=Marionette(bin=args.firefox,port=0,headless=True,app_args=['--remote-allow-system-access'],prefs=prefs,gecko_log='-')
@@ -500,7 +560,7 @@ def main():
                 if case=='fresh':w.install(new);fresh(w,server.server_port)
                 elif case=='gates':w.install(new);w.settings();gates(w,server.server_port)
                 elif case=='shared-wait':shared_wait(w,server.server_port,new)
-                else:upgrade(w,old,new,server.server_port)
+                else:upgrade(w,old,upgrade_build,new,server.server_port,managed)
             finally:
                 browser.cleanup()
 

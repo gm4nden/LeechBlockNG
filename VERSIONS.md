@@ -1,3 +1,6 @@
+# Unreleased (private build)
+* Website restrictions and advanced block sets now use the same blocker. Classic backups and the advanced settings form remain supported. Updating an existing profile keeps its usage and active lockdowns; importing a settings file does not import usage.
+
 # Version 1.8.4 (private build)
 * Require Firefox 142 or newer on desktop and Android to match the privacy declaration and optional-permission API support. Keep the private add-on ID introduced in 1.8.3.
 

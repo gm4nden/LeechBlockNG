@@ -41,7 +41,7 @@ export class Budget {
     this.seedNote = null;
     this.spent = seed?.spent !== undefined ? toMs(seed.spent) : Math.max(0, this.capacity - toMs(seed?.balance ?? rule.amount));
     this.carry = rule.rollover || rule.method === 'fixed' && rule.legacyPeriod
-      ? (seed?.carry !== undefined ? toMs(seed.carry) : Math.max(0, toMs(seed?.balance) - this.capacity)) : 0;
+      ? (seed?.carry !== undefined ? toMs(seed.carry) : !seed && !checkpoint && rule.classicPolicy ? this.capacity : Math.max(0, toMs(seed?.balance) - this.capacity)) : 0;
     if (this.method === 'fixed') {
       this.reset = nextFixedReset(rule, wall);
       if (rule.legacyPeriod) {
@@ -198,7 +198,18 @@ export class Budget {
   static convert(rule, time, checkpoint, calendar) {
     const budget = new Budget(rule, time, {spent: checkpoint.spent / MINUTE}, undefined, calendar);
     budget.spent = checkpoint.spent;
-    if (rule.method === 'fixed' && rule.legacyPeriod) budget.legacyTrackedCarry = Math.max(0, budget.capacity - budget.spent);
+    if (rule.method === 'fixed' && rule.legacyPeriod) {
+      if (checkpoint.method === 'fixed' && checkpoint.legacyPeriod) {
+        // Classic compares the aligned period identity when the period
+        // length changes. A mere clock/offset correction, however, must
+        // never erase consumption or mint a duplicate allowance.
+        if (rule.legacySet && checkpoint.period !== budget.period && checkpoint.legacyStart !== budget.legacyStart)
+          budget.spent = 0;
+        // Retain actually earned carry independently of the current debit.
+        budget.carry = Math.min(budget.capacity, checkpoint.carry);
+      }
+      budget.legacyTrackedCarry = Math.max(0, budget.capacity - budget.spent);
+    }
     if (budget.method === 'rolling') {
       budget.held = checkpoint.spent;
       budget.heldUntil = checkpoint.spent > 0 ? time + budget.period : null;
@@ -261,16 +272,16 @@ export class Budget {
   // Discarding allowance is not time spent browsing. A rolling allowance
   // holds the discarded balance for one window, without inventing a visit or
   // changing the release timing of earlier consumption.
-  discard(time) {
+  discard(time, suspendedClassic = false) {
     const amount = this.balance(time);
-    if (amount <= 0) return false;
+    if (amount <= 0 && !suspendedClassic) return false;
     if (this.method === 'rolling') {
       this.discarded.push({amount,until:time + this.period});
     } else if (this.method === 'scheduled' || this.method === 'regen') {
       this.stock = Math.min(0,this.stock);
     } else {
       if (this.method === 'anchored' && this.anchor == null) this.anchor = time;
-      this.spent = Math.max(this.spent,this.capacity);
+      this.spent = suspendedClassic ? this.capacity : Math.max(this.spent,this.capacity);
       this.carry = 0;
       if (this.rule.legacyPeriod) {
         this.legacyTrackedCarry = 0;
@@ -370,7 +381,7 @@ export class Budget {
   }
 
   depletionTime(time, counted) {
-    const rate = (counted ? 1 : 0) - (this.method === 'rolling' ? this.releaseRate(time) : 0);
+    const rate = Number(counted) - (this.method === 'rolling' ? this.releaseRate(time) : 0);
     const raw = this.rawBalance(time);
     if (rate > 0 && raw > 0) return time + Math.ceil(raw / rate);
     if (this.method === 'rolling' && counted && raw === 0 && rate === 0) {
@@ -395,7 +406,7 @@ export class Budget {
       if (this.method === 'rolling') this.record(time, time + duration);
       else if (this.method === 'regen' || this.method === 'scheduled') this.stock = Math.min(this.stock, Math.max(0, this.stock - duration));
       else {
-        this.spent += duration;
+        this.spent += duration * Number(counted);
         if (this.method === 'fixed' && this.rule.legacyPeriod) {
           this.legacyTrackedCarry = Math.max(0, this.capacity - this.spent);
           this.legacyRolloverEnd = this.legacyStart + this.period;
@@ -484,6 +495,7 @@ export class Budget {
       id: this.rule.id, name: this.rule.name, method: this.method, enabled: this.rule.enabled, active,
       spent: spent / MINUTE, balance: this.balance(time) / MINUTE,
       capacity: this.capacity / MINUTE,
+      ...(this.method === 'fixed' && this.rule.legacyPeriod ? {carry: this.rule.rollover ? this.carry / MINUTE : 0} : {}),
       members: [...this.rule.members], seedNote: this.seedNote,
       nextTime: this.wallTime(this.nextIncrement(time, earning)), nextFiveTime: this.wallTime(this.timeForBalance(time, 5 * MINUTE, earning)),
       nextFullTime: this.wallTime(this.timeForBalance(time, this.capacity, earning)),

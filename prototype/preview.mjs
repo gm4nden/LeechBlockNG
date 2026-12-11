@@ -4,16 +4,26 @@ import { scheduleLabel } from './schedule-labels.mjs';
 import { exampleDate, exampleTime, scenarioFor, useSnapshot, detachSnapshot } from './preview-scenario.mjs';
 import { usageSeed } from './sample.mjs';
 import { passwordProofs } from './demo-credentials.mjs';
-import { matchesPage } from './matching.mjs';
 
 const clockFormat = new Intl.DateTimeFormat(undefined, {
   weekday: 'short', month: 'short', day: 'numeric',
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 });
-const ownRules = (config, siteId) => config.rules.filter(rule => rule.members.includes(siteId));
 const activity = (site, focused, audio) => ({type: 'activity', site, focused, audio});
 const advance = seconds => ({type: 'advance', seconds});
 const open = (site, focused = true, audio = true, context = {}) => ({type: 'open', site, focused, audio, ...context});
+
+// Classic admission proofs are scoped to the exact effective configurations
+// examined by the form. A later settings projection cannot inherit them.
+// The scenario holds no plaintext credential or reference to a policy.
+const classicAdmissions = new WeakMap();
+const visitActions = (actions, config) => actions.some(action=>classicAdmissions.has(action))
+  ? actions.map(action=>classicAdmissions.has(action) ? {...action,classicVerifiedSites:classicAdmissions.get(action).get(config) ?? []} : action) : actions;
+function classicPassword(site) {
+  const policy=site.classicPolicy;
+  const mode=Number(policy.passwordRequire);
+  return mode===1 ? policy.general.orp : mode===2 ? policy.general.password : policy.passwordSetSpec;
+}
 
 // Retain the attempted page/activity for a return after automatic tab closure.
 function tabActivity(actions) {
@@ -32,6 +42,7 @@ const excluded = site => site?.tabCount > 0 && site.matchedTabCount === 0;
 const mainTab = site => site?.tabs?.find(tab => tab.id === 'main');
 const responseLabels = {block: 'Block access', close: 'Close tab', redirect: 'Redirect', blank: 'Blank page', password: 'Password challenge', filter: 'Filter page'};
 const filterLabels = {blur: 'Blur', grayscale: 'Grayscale', fade: 'Fade'};
+const filterLabel = value => Object.hasOwn(filterLabels,value) ? filterLabels[value] : value ?? 'Unknown';
 
 function warningText(site, now) {
   if (!site.warning || site.warning.time <= now) return null;
@@ -111,7 +122,7 @@ function nextAccess(site) {
 
 function limitText(site) {
   if (site.bindings.length) return `${site.state === 'closed' ? 'Would block on return' : 'Blocking now'}: ${site.bindings.map(rule => rule.name).join(' · ')}`;
-  if (excluded(site)) return 'No restrictions from this website apply to this tab.';
+  if (excluded(site)) return 'No matching restrictions apply to this tab.';
   if (site.overrideApplied || site.passwordGranted) return 'Access grant active; firm restrictions still apply.';
   if (site.remainingMinutes == null) return 'No time limit currently applies.';
   const limiting = limitingBudgets(site);
@@ -144,20 +155,60 @@ function canonicalActions(site) {
   ];
 }
 
-export function renderPreview(root, {draft, saved, siteId, snapshot, live = false, refreshSnapshot}) {
+// The replay records each profile independently, but the simulated browser
+// tab is shared by all matching profiles. Show the combined visit rather
+// than the selected profile's allowance or state in isolation.
+function visitResult(row, siteId) {
+  if (!row) return null;
+  const selected = row.sites[siteId];
+  const matches = Object.values(row.sites).filter(site => site.matchedTabCount > 0 || site.response?.action === 'close');
+  if (!matches.length) return selected;
+  const blocked = matches.filter(site => site.state === 'blocked' || site.response?.action === 'close');
+  const waiting = matches.filter(site => ['click','waiting','continue'].includes(site.state));
+  const primary = row.sites[row.visit.id];
+  const budgets = [...new Map(matches.flatMap(site=>site.budgets.map(rule=>[rule.id,rule]))).values()];
+  const bindings = [...new Map(blocked.flatMap(site=>site.bindings.map(rule=>[rule.id==='lockdown'?`${site.id}:lockdown`:rule.id,rule]))).values()];
+  const balances = matches.map(site=>site.remainingMinutes).filter(value=>value!=null);
+  const warnings = matches.map(site=>site.warning).filter(Boolean);
+  return {...primary,
+    tabs:selected?.tabs ?? primary.tabs,
+    tabCount:primary.response?.action==='close'?0:Math.max(...matches.map(site=>site.tabCount)),
+    matchedTabCount:Math.max(...matches.map(site=>site.matchedTabCount)),
+    waitSeconds:waiting.length && ['click','waiting','continue'].includes(primary.state) ? Math.max(...waiting.map(site=>site.waitSeconds ?? 0)) : primary.waitSeconds,
+    lockdownUntil:Math.max(...matches.map(site=>site.lockdownUntil ?? 0)),
+    overrideUntil:Math.max(...matches.map(site=>site.overrideUntil ?? 0)),
+    countedMinutes:Math.max(...matches.map(site=>site.countedMinutes)),
+    remainingMinutes:balances.length?Math.min(...balances):null,budgets,bindings,
+    nextTime:row.visit && 'nextTime' in row.visit ? row.visit.nextTime : matches.length===1 ? primary.nextTime : null,
+    warning:warnings.reduce((first,warning)=>!first || warning.time<first.time?warning:first,null),
+    passwordAvailable:primary.state==='blocked' && matches.some(site=>site.passwordAvailable),
+    passwordSites:matches.filter(site=>site.passwordAvailable).map(site=>site.id),
+    passwordGranted:matches.some(site=>site.passwordGranted),
+    overrideApplied:matches.some(site=>site.overrideApplied),
+    profiles:matches.map(site=>site.id)};
+}
+
+const profileNames = (site, config) => site?.profiles?.map(id=>config.sites.find(candidate=>candidate.id===id)?.name ?? id) ?? [];
+const previewRules = (config, site, siteId) => {
+  const members = new Set([siteId,...(site?.profiles ?? [])]);
+  return config.rules.filter(rule=>rule.members.some(id=>members.has(id)));
+};
+
+
+export function renderPreview(root, {draft, saved, siteId, snapshot, live = false, refreshSnapshot, draftSyntheticSites = [], savedSyntheticSites = []}) {
   const doc = root.ownerDocument;
   const scenario = scenarioFor(siteId, saved, {live,snapshot});
   const draftSite = draft.sites.find(site => site.id === siteId);
   const savedSite = saved.sites.find(site => site.id === siteId);
   const name = draftSite.name;
   const snapshotMode=live && scenario.preset==='snapshot';
-  const args = {start: snapshotMode ? snapshot.capturedAt : `${scenario.date}T${scenario.time}`, seeds: scenario.seeds, actions: scenario.actions};
+  const args = {start: snapshotMode ? snapshot.capturedAt : `${scenario.date}T${scenario.time}`, seeds: scenario.seeds, visitSite:siteId};
   const converted=snapshotMode && snapshot.checkpoint ? convertCheckpoint(snapshot.checkpoint,draft) : null;
-  const currentRun = simulate(draft, converted ? {...args,checkpoint:converted.checkpoint} : args);
-  const savedRun = savedSite ? simulate(saved, snapshotMode && snapshot.checkpoint ? {...args,checkpoint:snapshot.checkpoint} : args) : null;
-  const current = currentRun.sites[siteId];
-  const previous = savedRun?.sites[siteId];
   const tab = tabActivity(scenario.actions);
+  const currentRun = simulate(draft, {...args,actions:visitActions(scenario.actions,draft),syntheticSites:draftSyntheticSites,...(converted && {checkpoint:converted.checkpoint})});
+  const savedRun = savedSite || tab.url ? simulate(saved, {...args,actions:visitActions(scenario.actions,saved),syntheticSites:savedSyntheticSites,...(snapshotMode && snapshot.checkpoint && {checkpoint:snapshot.checkpoint})}) : null;
+  const current = visitResult(currentRun.timeline.at(-1),siteId);
+  const previous = visitResult(savedRun?.timeline.at(-1),siteId);
 
   function el(tag, cls, text) {
     const node = doc.createElement(tag);
@@ -172,7 +223,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       scenario.details[details.dataset.previewDetail] = details.open;
     }
     change();
-    renderPreview(root, {draft, saved, siteId, snapshot, live, refreshSnapshot});
+    renderPreview(root, {draft, saved, siteId, snapshot, live, refreshSnapshot,draftSyntheticSites,savedSyntheticSites});
     if (key) {
       const control = [...root.querySelectorAll('[data-preview-control]')]
         .find(node => node.dataset.previewControl === key && !node.disabled);
@@ -235,9 +286,11 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     line.append(el('strong', '', rule.name), el('span', 'muted', status));
     item.append(line);
     const configured = config.rules.find(candidate => candidate.id === rule.id);
-    const refill = `${configured.method === 'fixed' ? 'Reset' : 'Time returns'}: ${refillText(configured)}`;
+    const classic=!!configured.classicPolicy;
+    const allowance=classic ? `${duration(configured.amount)} per ${duration(configured.period)}` : allowanceText(configured);
+    const refill = `${configured.method === 'fixed' ? 'Reset' : 'Time returns'}: ${classic ? `Every ${duration(configured.period)} (Classic alignment${configured.offset ? `, offset ${duration(configured.offset)}` : ''})${configured.rollover?' · Unused time carries over':''}` : refillText(configured)}`;
     item.append(el('p', '', `${duration(rule.balance)} left · ${['regen','scheduled'].includes(rule.method) ? `${duration(rule.spent)} below maximum` : `${duration(rule.spent)} used`}`),
-      el('p', 'muted', `${allowanceText(configured)} · ${refill}`),
+      el('p', 'muted', `${allowance} · ${refill}`),
       el('p', 'muted', `${configured.combine === 'and' || configured.combine === 'or' ? 'Block schedule' : 'Applies'}: ${scheduleLabel(configured.schedule)}`));
     if (configured.shared || configured.members.length > 1) {
       const names = configured.members.map(id => config.sites.find(site => site.id === id)?.name ?? id);
@@ -268,7 +321,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     const card = el('section', 'card stack preview-result');
     card.append(el('h3', '', title));
     if (!site) {
-      card.append(el('p', 'muted', 'This site is not in the saved version.'));
+      card.append(el('p', 'muted', tab.url ? 'No matching profile in the saved version.' : 'This site is not in the saved version.'));
       return card;
     }
     card.append(el('span', `preview-state preview-state-${site.state}`, stateText(site)));
@@ -276,7 +329,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     if (site.state === 'allowed' && site.remainingMinutes === 0) {
       const explanation = site.passwordGranted || site.overrideApplied
         ? 'No time stored, but an access grant permits this visit.'
-        : ownRules(config, siteId).some(rule => rule.kind === 'budget' && ['and', 'or'].includes(rule.combine))
+        : previewRules(config,site,siteId).some(rule => rule.kind === 'budget' && ['and', 'or'].includes(rule.combine))
           ? 'No time stored. Access can continue until the blocking schedule applies, or while time returns as it is used.'
           : 'No time stored, but access can continue because earlier use stops counting as new time is used.';
       card.append(el('p', 'muted', explanation));
@@ -285,19 +338,17 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     card.append(el('strong', 'preview-reason', limitText(site)));
     const contextTab = mainTab(site);
     const configuredSite = config.sites.find(candidate => candidate.id === siteId);
-    if (contextTab && (tab.url || excluded(site) || tab.private || configuredSite.tabScope && configuredSite.tabScope !== 'any' || configuredSite.privacy && configuredSite.privacy !== 'any')) {
-      card.append(el('p', 'preview-binding', contextTab.matched ? 'Page and tab match this website policy.' : `Excluded: ${contextTab.excludedReason}`));
+    if (contextTab && (tab.url || excluded(site) || tab.private || configuredSite?.tabScope && configuredSite.tabScope !== 'any' || configuredSite?.privacy && configuredSite.privacy !== 'any')) {
+      card.append(el('p', 'preview-binding', contextTab.matched ? 'Page and tab match the selected website policy.' : `Excluded from the selected profile: ${contextTab.excludedReason}`));
     }
-    if (tab.url) {
-      const otherMatches = config.sites.filter(candidate => candidate.id !== siteId && matchesPage(candidate, tab));
-      if (otherMatches.length) card.append(el('p', 'preview-binding', `Other matching website profiles: ${otherMatches.map(candidate => candidate.name).join(', ')}. Their scope and independent restrictions are not evaluated here.`));
-    }
+    const profiles = profileNames(site,config);
+    if (profiles.length>1 || profiles.length && !site.profiles.includes(siteId)) card.append(el('p', 'preview-binding', `Matching profiles: ${profiles.join(' · ')}`));
     const timers = timerText(site, now);
     if (timers) card.append(el('p', 'preview-binding', timers));
     const warning = warningText(site, now);
     if (warning) card.append(el('p', 'preview-warning', warning));
     if (site.response?.action === 'redirect') card.append(el('p', 'preview-binding', `Would redirect to: ${site.response.redirectUrl}`));
-    if (site.response?.action === 'filter') card.append(el('p', 'preview-binding', `Filter: ${filterLabels[site.response.filter]} · ${site.response.muted ? 'Audio muted' : 'Audio not muted'}`));
+    if (site.response?.action === 'filter') card.append(el('p', 'preview-binding', `Filter: ${filterLabel(site.response.filter)} · ${site.response.muted ? 'Audio muted' : 'Audio not muted'}`));
     else if (site.response?.muted) card.append(el('p', 'preview-binding', 'Audio muted.'));
     for (const reason of site.bindings) {
       card.append(el('p', 'preview-binding', `${reason.name} — ${reason.nextTime == null ? 'No predicted end to this restriction' : `Next possible opening: ${clock(reason.nextTime)}`}`));
@@ -324,7 +375,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   const breakdown = disclosure('Compare saved and draft rule details', 'rule-details');
   breakdown.body.append(comparison, assumptions);
 
-  const interaction = section('Visit controls', tab.url ? 'This preview tests the selected website only. Other website profiles may also restrict this address.' : undefined);
+  const interaction = section('Visit controls', 'All matching profiles contribute to this simulated visit.');
   const gate = el('section', `preview-gate preview-gate-${current.state} stack`);
   let gateHeading = `${name}: ${stateText(current)}`, gateMessage = '';
   if (current.state === 'click' || current.state === 'waiting' || current.state === 'continue') {
@@ -347,29 +398,37 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     gateMessage = `${outcome[action] ?? outcome.block} ${nextAccess(current) ?? ''}`;
   } else if (current.state === 'closed') {
     gateMessage = current.response?.action === 'close'
-      ? 'The configured block response closed the simulated tab automatically. Return to test access again.'
+      ? `The configured block response${current.bindings.length ? ` (${current.bindings.map(rule=>rule.name).join(' and ')})` : ''} closed the simulated tab automatically. Return to test access again.`
       : 'The simulated tab is closed. Time away does not complete an unstarted wait. Return to see which restrictions apply.';
   } else if (excluded(current)) {
-    gateMessage = `${mainTab(current)?.excludedReason ?? 'The simulated page is excluded'}. This website’s restrictions do not apply; other website profiles may still restrict access.`;
+    gateMessage = `${mainTab(current)?.excludedReason ?? 'The simulated page is excluded'}. No matching restrictions apply to this tab.`;
   }
   const gateTitle = el('h2', 'preview-gate-title', gateHeading);
   gateTitle.tabIndex = -1;
   gate.append(gateTitle);
   if (gateMessage) gate.append(el('p', '', gateMessage));
   if (tab.url || tab.private) gate.append(el('p', 'muted preview-context', `${tab.private ? 'Private tab' : 'Normal tab'} · ${tab.url || 'Synthetic page'}`));
-  if(live && [draft,saved].some(config=>config.legacy?.sets?.length)) gate.append(el('p','preview-warning','This replay evaluates website-first rules only. Retained classic restrictions run separately and may also prevent access. Review their settings in General settings › Classic advanced settings.'));
+  const profiles = profileNames(current,draft);
+  if(profiles.length>1 || profiles.length && !current.profiles.includes(siteId)) gate.append(el('p','preview-binding',`Matching profiles: ${profiles.join(' · ')}`));
+  if(!tab.url) gate.append(el('p','setting-help','The synthetic page assumes a match to the selected profile and its associated restrictions. Enter an address to evaluate actual matching, including other overlapping targets.'));
   const gateWarning = warningText(current, currentRun.end);
   if (gateWarning) gate.append(el('p', 'preview-warning', gateWarning));
   const gateTimers = timerText(current, currentRun.end);
   if (gateTimers) gate.append(el('p', 'preview-binding', gateTimers));
   if (current.response?.action === 'filter') {
-    // Generated sample only: never load the page or its HTML/media.
+    // Generated sample only: never load the page or its HTML/media, and do
+    // not apply any custom stylesheet from the saved Classic options.
     const sample = el('div', 'preview-surface');
-    const filter = Object.hasOwn(filterLabels, current.response.filter) ? current.response.filter : 'blur';
-    const filtered = el('div', `preview-sample preview-filter-${filter}`);
+    const filter = current.response.filter;
+    const filtered = el('div', `preview-sample${Object.hasOwn(filterLabels,filter) ? ` preview-filter-${filter}` : ''}`);
+    const blur = /^blur \((1|2|4|8|16|32)px\)$/.exec(filter);
+    const fade = /^fade \((80|90|100)%\)$/.exec(filter);
+    if(blur) filtered.style.filter=`blur(${blur[1]}px)`;
+    else if(fade) filtered.style.opacity=String(1-Number(fade[1])/100);
+    else if(filter==='invert' || filter==='sepia') filtered.style.filter=`${filter}(1)`;
     filtered.setAttribute('aria-hidden', 'true');
     filtered.append(el('div', 'preview-sample-picture'), el('div', 'preview-sample-heading', 'Sample page'), el('div', 'preview-sample-line'), el('div', 'preview-sample-line preview-sample-line-short'));
-    sample.append(filtered, el('p', 'muted', `Local sample · ${filterLabels[filter]} filter`));
+    sample.append(filtered, el('p', 'muted', filter==='custom' ? 'Local sample · Custom filter configured; custom CSS is not applied in Preview.' : `Local sample · ${filterLabel(filter)} filter`));
     gate.append(sample);
   } else if (current.response?.action === 'blank') {
     const blank = el('div', 'preview-blank');
@@ -404,9 +463,25 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       samplePassword.input.value = '';
       submit.disabled = true;
       try {
-        const proofs = await passwordProofs(typed, [previous?.passwordAvailable ? savedSite?.blockPassword : undefined, current.passwordAvailable ? draftSite.blockPassword : undefined]);
+        const verifiers = [], authorized = new WeakMap();
+        let classicAccepted = false;
+        for (const [result,config] of [[previous,saved],[current,draft]]) {
+          const verified = [];
+          for (const site of config.sites) {
+            if (!result?.passwordAvailable || !(result.passwordSites ?? [result.id]).includes(site.id)) continue;
+            if (!site.classicPolicy) verifiers.push(site.blockPassword);
+            else if (typed===classicPassword(site)) verified.push(site.id);
+          }
+          authorized.set(config,verified);
+          classicAccepted ||= verified.length>0;
+        }
+        const proofs = await passwordProofs(typed,verifiers);
         if (!root.contains(form)) return;
-        if (proofs.length) refresh(() => add({type: 'password', site: siteId, proofs}));
+        if (proofs.length || classicAccepted) refresh(() => {
+          const action={type:'password',site:siteId,proofs};
+          if(classicAccepted) classicAdmissions.set(action,authorized);
+          add(action);
+        });
         else status.textContent = 'Password not accepted by either version.';
       } catch {
         status.textContent = 'Could not check the password.';
@@ -456,7 +531,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   const activityLabel = el('h4', '', 'What are you doing in the tab?');
   const basis = draftSite.basis;
   const basisText = {open: 'while the page is open', focused: 'while the page is focused', audio: 'while audio is playing, including background audio', 'focused-audio': 'only while the page is focused and audio is playing'};
-  interaction.append(activityLabel, el('p', 'setting-help', `Time counts ${basisText[basis]}. Blocked or waiting pages don’t spend time.`));
+  interaction.append(activityLabel, el('p', 'setting-help', `For the selected profile, time counts ${basisText[basis]}. Other matching profiles can have different usage settings. Blocked or waiting pages don’t spend time.`));
   const toggle = el('div', 'preview-controls');
   toggle.setAttribute('role', 'group');
   toggle.setAttribute('aria-label', 'Tab activity to simulate');
@@ -470,7 +545,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   }
   interaction.append(toggle);
 
-  const pageTest = disclosure('Page address, content and tab scope', 'page-test', 'Optional · test an address, title, text or referrer against the selected website only. Leave the address blank for a synthetic matching page (only tab scope is checked). Nothing is fetched, visited or rendered.');
+  const pageTest = disclosure('Page address, content and tab scope', 'page-test', 'Optional · test an address, title, text or referrer against all matching website and advanced profiles. Leave the address blank for a synthetic page matching the selected profile and its associated restrictions (only tab scope is checked). Nothing is fetched, visited or rendered.');
   const contextForm = el('form', 'stack');
   const contextFields = el('div', 'preview-inputs');
   const url = field('Page URL (HTTP or HTTPS)', 'page-url', 'url', tab.url, {required: false, autocomplete: 'off', placeholder: 'https://example.com/path'});
@@ -598,7 +673,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     playback.after(note);
   }
 
-  const budgets = new Map([...ownRules(saved, siteId), ...ownRules(draft, siteId)]
+  const budgets = new Map([...previewRules(saved,previous,siteId),...previewRules(draft,current,siteId)]
     .filter(rule => rule.kind === 'budget').map(rule => [rule.id, rule]));
   if (budgets.size) {
     setup.body.append(el('h4', '', 'Prior use'), el('p', 'setting-help', 'Minutes already used apply to both versions. Leave blank for a fresh start. Editing these values or the start time replaces an exact snapshot with custom starting conditions. When precise history is unavailable, the preview conservatively retains known consumption.'));
@@ -621,7 +696,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   function trace(run) {
     const list = el('ol', 'preview-timeline');
     for (const row of run.timeline) {
-      const snapshot = row.sites[siteId];
+      const snapshot = visitResult(row,siteId);
       if (!snapshot) continue;
       const item = el('li', 'preview-timeline-event');
       item.append(timeNode(row.time));

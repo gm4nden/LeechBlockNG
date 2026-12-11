@@ -563,11 +563,11 @@ def planner_walkthrough(browser, url, screenshots):
     # Sunday's late opening extends into Monday, despite Monday not being a selected day.
     css('#clock-day option[value="0"]').click(); click('#apply-clock')
     assert text('#clock-now') == 'Sunday · 12:00'
-    click('#next-boundary'); assert text('#window-status') == 'Locked until 22:17'
+    click('#next-boundary'); assert text('#window-status') == 'Locked until 22:17:05'
     click('#next-boundary')
-    assert text('#clock-now') == 'Sunday · 22:17:05' and text('#window-status') == 'Editing open until Monday 02:04'
+    assert text('#clock-now') == 'Sunday · 22:17:05' and text('#window-status') == 'Editing open until Monday 02:04:33'
     click('#next-boundary')
-    assert text('#clock-now') == 'Monday · 02:04:33' and text('#window-status') == 'Locked until 04:15'
+    assert text('#clock-now') == 'Monday · 02:04:33' and text('#window-status') == 'Locked until 04:15:17'
     print('PASS planner save/reload, saved-window read-only pointer and controls, retained draft, discard and Sunday-to-Monday weekend spill.')
 
     browser.navigate(url); wait(lambda: text('#window-status') == 'Editing open until 10:45')

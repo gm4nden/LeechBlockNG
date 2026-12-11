@@ -2,183 +2,55 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-var gBlockedURL;
-var gBlockedSet;
-var gHashCode;
-
-// Create 32-bit integer hash code from string
-//
-function hashCode32(str) {
-	let hash = 0;
-	for (let i = 0; i < str.length; i++) {
-		hash = ((hash << 5) - hash + str.charCodeAt(i)) | 0;
-	}
-	return hash;
-}
-
-// Processes info for blocking page
-//
-function processBlockInfo(info) {
+function showCustomBlock(info) {
 	if (!info) return;
+	const get = id => document.getElementById(id);
 
-	gBlockedURL = info.blockedURL;
-	gBlockedSet = info.blockedSet;
-	gHashCode = info.password ? hashCode32(info.password) : 0;
+	const url = get("lbBlockedURL");
+	if (url && info.blockedURL) url.innerText = info.blockedURL.length > 60 ?
+		info.blockedURL.substring(0, 57) + "..." : info.blockedURL;
 
-	// Set theme
-	let themeLink = document.getElementById("themeLink");
-	if (themeLink) {
-		themeLink.href = "/themes/" + (info.theme ? `${info.theme}.css` : "default.css");
+	const link = get("lbBlockedURLLink");
+	if (link && info.blockedURL) {
+		if (info.disableLink) link.removeAttribute("href");
+		else link.setAttribute("href", info.blockedURL);
 	}
 
-	// Set custom style
-	let customStyle = document.getElementById("customStyle");
-	if (customStyle) {
-		customStyle.innerText = info.customStyle;
+	const set = get("lbBlockedSet");
+	if (set && info.blockedSet) {
+		set.innerText = info.blockedSetName || set.innerText + " " + info.blockedSet;
+		document.title += " (" + set.innerText + ")";
 	}
 
-	let blockedURL = document.getElementById("lbBlockedURL");
-	if (info.blockedURL && blockedURL) {
-		if (info.blockedURL.length > 60) {
-			blockedURL.innerText = info.blockedURL.substring(0, 57) + "...";
-		} else {
-			blockedURL.innerText = info.blockedURL;
+	function showText(container, label, text) {
+		const section = get(container), value = get(label);
+		if (section && value) {
+			value.innerText = text || "";
+			section.style.display = text ? "" : "none";
 		}
 	}
+	showText("lbKeywordMatched", "lbKeywordMatch", info.keywordMatch);
+	showText("lbCustomMsgDiv", "lbCustomMsg", info.customMsg);
 
-	let blockedURLLink = document.getElementById("lbBlockedURLLink");
-	if (info.blockedURL && blockedURLLink && !info.disableLink) {
-		blockedURLLink.setAttribute("href", info.blockedURL);
-	}
+	const unblock = get("lbUnblockTime");
+	if (unblock && info.unblockTime) unblock.innerText = info.unblockTime;
 
-	let blockedSet = document.getElementById("lbBlockedSet");
-	if (info.blockedSet && blockedSet) {
-		if (info.blockedSetName) {
-			blockedSet.innerText = info.blockedSetName;
-		} else {
-			blockedSet.innerText += " " + info.blockedSet;
-		}
-		document.title += " (" + blockedSet.innerText + ")";
-	}
-
-	let keywordMatched = document.getElementById("lbKeywordMatched");
-	let keywordMatch = document.getElementById("lbKeywordMatch");
-	if (keywordMatched && keywordMatch) {
-		if (info.keywordMatch) {
-			keywordMatch.innerText = info.keywordMatch;
-			keywordMatched.style.display = "";
-		} else {
-			keywordMatched.style.display = "none";
-		}
-	}
-
-	let passwordInput = document.getElementById("lbPasswordInput");
-	let passwordSubmit = document.getElementById("lbPasswordSubmit");
-	if (passwordInput && passwordSubmit) {
-		passwordInput.focus();
-		passwordSubmit.onclick = onSubmitPassword;
-	}
-
-	let customMsgDiv = document.getElementById("lbCustomMsgDiv");
-	let customMsg = document.getElementById("lbCustomMsg");
-	if (customMsgDiv && customMsg) {
-		if (info.customMsg) {
-			customMsg.innerText = info.customMsg;
-			customMsgDiv.style.display = "";
-		} else {
-			customMsgDiv.style.display = "none";
-		}
-	}
-
-	let unblockTime = document.getElementById("lbUnblockTime");
-	if (info.unblockTime && unblockTime) {
-		unblockTime.innerText = info.unblockTime;
-	}
-
-	let delaySecs = document.getElementById("lbDelaySeconds");
-	if (info.delaySecs && delaySecs) {
-		delaySecs.innerText = info.delaySecs;
-
-		// Start countdown timer
-		let countdown = {
-			delaySecs: info.delaySecs,
-			delayCancel: info.delayCancel
-		};
-		countdown.interval = window.setInterval(onCountdownTimer, 1000, countdown);
-	}
-
-	if (info.reloadSecs) {
-		// Reload blocked page after specified time
-		window.setTimeout(reloadBlockedPage, info.reloadSecs * 1000);
-	}
+	// A remote page has no authority to admit or restore a tab. Retry only
+	// through the live adapter, which checks the original redirect proof and
+	// configured deadline before revisiting the restricted destination.
+	if (info.reloadSecs > 0) window.setTimeout(() =>
+		browser.runtime.sendMessage({ type: "custom-block-retry" }).catch(reportError),
+		info.reloadSecs * 1000);
 }
 
-// Handle countdown on delaying page
-//
-function onCountdownTimer(countdown) {
-	// Cancel countdown if document not focused
-	if (countdown.delayCancel && !document.hasFocus()) {
-		// Clear countdown timer
-		window.clearInterval(countdown.interval);
-
-		// Strike through countdown text
-		let countdownText = document.getElementById("lbCountdownText");
-		if (countdownText) {
-			countdownText.style.textDecoration = "line-through";
-		}
-
-		return;
-	}
-
-	countdown.delaySecs--;
-
-	// Update countdown seconds on page
-	let delaySecs = document.getElementById("lbDelaySeconds");
-	if (delaySecs) {
-		delaySecs.innerText = countdown.delaySecs;
-	}
-
-	if (countdown.delaySecs == 0) {
-		// Clear countdown timer
-		window.clearInterval(countdown.interval);
-
-		// Notify extension that delay countdown has completed
-		let message = {
-			type: "delayed",
-			blockedURL: gBlockedURL,
-			blockedSet: gBlockedSet
-		};
-		browser.runtime.sendMessage(message);
-	}
+function reportError(error) {
+	console.warn("[LBNG] Cannot recover blocked tab: " + error.message);
 }
 
-// Handle submit button on password page
-//
-function onSubmitPassword() {
-	let passwordInput = document.getElementById("lbPasswordInput");
-	if (hashCode32(passwordInput.value) == gHashCode) {
-		// Notify extension that password was successfully entered
-		let message = {
-			type: "password",
-			blockedURL: gBlockedURL,
-			blockedSet: gBlockedSet
-		};
-		browser.runtime.sendMessage(message);
-	} else {
-		// Clear input field and flash background
-		passwordInput.value = "";
-		passwordInput.classList.add("error");
-		window.setTimeout(() => { passwordInput.classList.remove("error"); }, 400);
-	}
+if (/^https?:$/.test(document.location.protocol)) {
+	browser.runtime.sendMessage({ type: "custom-block-info" }).then(showCustomBlock, reportError);
+} else {
+	// The native adapter recovers a former Classic gate restored by the
+	// browser, rather than treating its historical URL as admission proof.
+	browser.runtime.sendMessage({ type: "recover-gate" }).catch(reportError);
 }
-
-// Attempt to reload blocked page
-//
-function reloadBlockedPage() {
-	if (gBlockedURL) {
-		document.location.href = gBlockedURL;
-	}
-}
-
-// Request block info from extension
-browser.runtime.sendMessage({ type: "blocked" }).then(processBlockInfo);

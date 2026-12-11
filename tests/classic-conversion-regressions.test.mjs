@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
 import {createContext,runInContext} from 'node:vm';
 import {migrateLegacy} from '../website/migration.mjs';
 import {classicDraft} from '../website/service.mjs';
@@ -31,18 +31,17 @@ function convert(config,patch={}) {
   return {...result,options:result.draft.legacy.options};
 }
 
-// Execute the real original accounting loop using the resulting Classic
-// options. Only WebExtension startup hooks and the tab observation are faked.
-const scripts=['common.js','background.js'].map(name=>readFileSync(new URL('../'+name,import.meta.url),'utf8')).join('\n');
+// The oracle is the pre-redesign release, never the code under test.
+const baseline='74010bc6af20c4a12e919968efe8c52e73bd6bfd';
+const scripts=['common.js','background.js'].map(name=>execFileSync('git',['show',`${baseline}:${name}`],{cwd:new URL('..',import.meta.url),encoding:'utf8'})).join('\n');
 function classic(options,time=now) {
   const noop=()=>{}, event={addListener:noop}, removed=[];
   const context=createContext({Date:class extends Date {static now(){return time;}},removed,browser:{runtime:{getURL:path=>'moz-extension://conversion/'+path,getPlatformInfo:async()=>({os:'win'}),onMessage:event},
-    storage:{local:{}},i18n:{getMessage:()=>''},action:{setPopup:noop},tabs:{onCreated:event,onUpdated:event,onActivated:event,onRemoved:event,remove:id=>removed.push(id)},
+    storage:{local:{},onChanged:event},i18n:{getMessage:()=>''},action:{setPopup:noop},tabs:{onCreated:event,onUpdated:event,onActivated:event,onRemoved:event,remove:id=>removed.push(id)},
     webNavigation:{onBeforeNavigate:event},alarms:{create:noop,onAlarm:event}},window:{setInterval:()=>1}});
   runInContext(scripts,context);
   context.gOptions=structuredClone(options);
   context.gNumSets=1;
-  context.gLegacySets=new Set([1]);
   context.gOptions.timedata1=[now/1000,0,0,0,0,0,0,0,0];
   context.createRegExps();
   context.initTab(2);
@@ -50,9 +49,9 @@ function classic(options,time=now) {
   return context;
 }
 function usage(options,time,focused=true) {
-  const context=classic(options);
+  const context=classic(options,time);
   context.gActiveTabId=focused?2:1;
-  context.updateTimeData(2,60,focused?60:0,time);
+  context.updateTimeData(2,60,focused?60:0);
   return context.gOptions.timedata1[3];
 }
 function nativeUsage(config,time,focused) {

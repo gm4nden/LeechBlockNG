@@ -14,11 +14,11 @@ function warn(message) { console.warn("[LBNG] " + message); }
 function getElement(id) { return document.getElementById(id); }
 
 var gAccessConfirmed = false;
-var gAccessHashCode;
 var gClockOffset;
 var gOverrideConfirm;
 var gOverrideMins;
 var gOverrideLimit = false;
+var gActivating = false;
 var gOverrideLimitPeriod;
 var gOverrideLimitLeft;
 var gOverrideSetNames = [];
@@ -41,18 +41,9 @@ function initForm() {
 function initializePage() {
 	//log("initializePage");
 
-	browser.storage.local.get("sync").then(onGotSync, onError);
-
-	function onGotSync(options) {
-		if (options["sync"]) {
-			browser.storage.sync.get().then(onGot, onError);
-		} else {
-			browser.storage.local.get().then(onGot, onError);
-		}
-	}
+	browser.runtime.sendMessage({ type: "tool-options" }).then(onGot, onError);
 
 	function onGot(options) {
-		cleanOptions(options);
 
 		// Initialize form
 		initForm();
@@ -74,28 +65,21 @@ function initializePage() {
 		// Check override limit (if specified)
 		let orln = options["orln"];
 		let orlp = options["orlp"];
-		let orlps = options["orlps"];
 		let orlc = options["orlc"];
 		if (orln && orlp) {
 			gOverrideLimit = true;
 			gOverrideLimitPeriod = LIMIT_PERIOD[orlp];
 			gOverrideLimitLeft = Math.max(0, orln - orlc);
-			let now = Math.floor(Date.now() / 1000) + (gClockOffset * 60);
-			let periodStart = getTimePeriodStart(now, orlp);
-			if (orlps == periodStart && gOverrideLimitLeft == 0) {
+			if (gOverrideLimitLeft == 0) {
 				$("#alertLimitNum").html(orln);
 				$("#alertLimitReachedPeriod").html(gOverrideLimitPeriod);
 				$("#alertLimitReached").dialog("open");
 				return;
-			} else if (orlps != periodStart) {
-				gOverrideLimitLeft = orln;
 			}
 		}
 
-		browser.runtime.sendMessage({ type: "website-settings", op: "override-targets" }).then(names => {
-			gOverrideSetNames = names;
-			confirmAccess(options);
-		}, onError);
+		gOverrideSetNames = options.names;
+		confirmAccess(options.challenge);
 	}
 
 	function onError(error) {
@@ -119,56 +103,17 @@ function focusMins() {
 
 // Confirm access to override
 //
-function confirmAccess(options) {
-	let ora = options["ora"];
-	let orp = options["orp"];
-	let code = options["orcode"];
-	let password = options["password"];
-	let hpp = options["hpp"];
-	let ppp = options["prevPastePassword"];
-
+function confirmAccess(challenge) {
 	function onPaste(e) { e.preventDefault(); }
 
-	if (ora == 1 && password) {
-		gAccessHashCode = hashCode32(password);
-		if (hpp) {
-			$("#promptPasswordInput").attr("type", "password");
-		} else {
-			$("#promptPasswordInput").attr("type", "text");
-		}
+	if (challenge?.type === "password") {
+		$("#promptPasswordInput").attr("type", challenge.hidden ? "password" : "text");
 		$("#promptPasswordInput").val("");
-		if (ppp) {
-			$("#promptPasswordInput").on("paste", onPaste);
-		}
+		if (challenge.preventPaste) $("#promptPasswordInput").on("paste", onPaste);
 		$("#promptPassword").dialog("open");
 		$("#promptPasswordInput").focus();
-	} else if (ora == 8 && code) {
-		gAccessHashCode = hashCode32(code);
-		let numLines = displayAccessCode(code, options["accessCodeImage"]);
-		resizePromptInputHeight(numLines);
-		$("#promptAccessCodeInput").val("");
-		$("#promptAccessCodeInput").on("paste", onPaste);
-		$("#promptAccessCode").dialog("open");
-		$("#promptAccessCodeInput").focus();
-	} else if (ora == 9 && orp) {
-		gAccessHashCode = hashCode32(orp);
-		$("#promptPasswordInput").attr("type", "password");
-		$("#promptPasswordInput").val("");
-		if (ppp) {
-			$("#promptPasswordInput").on("paste", onPaste);
-		}
-		$("#promptPassword").dialog("open");
-		$("#promptPasswordInput").focus();
-	} else if (ora >= 2 && ora <= 4) {
-		let code = createAccessCode(32);
-		if (ora > 2) {
-			code += createAccessCode(32);
-		}
-		if (ora > 3) {
-			code += createAccessCode(64);
-		}
-		gAccessHashCode = hashCode32(code);
-		let numLines = displayAccessCode(code, options["accessCodeImage"]);
+	} else if (challenge?.type === "code") {
+		let numLines = displayAccessCode(challenge.code, challenge.asImage);
 		resizePromptInputHeight(numLines);
 		$("#promptAccessCodeInput").val("");
 		$("#promptAccessCodeInput").on("paste", onPaste);
@@ -252,31 +197,30 @@ function resizePromptInputHeight(numLines) {
 
 // Activate override
 //
-function activateOverride() {
-	// Get duration from form if not already specified
-	if (!gOverrideMins) {
-		gOverrideMins = $("#mins").val();
-		if (!gOverrideMins || !checkPosIntFormat(gOverrideMins)) {
-			gOverrideMins = "";
-			$("#mins").val("");
-			$("#alertNoDuration").dialog("open");
-			return;
-		}
+async function activateOverride() {
+	if (gActivating) return;
+	const minutes = gOverrideMins || $("#mins").val();
+	if (!minutes || !checkPosIntFormat(minutes)) {
+		$("#mins").val("");
+		$("#alertNoDuration").dialog("open");
+		return;
 	}
 
-	// Calculate end time for override
-	let endTime = Math.floor(Date.now() / 1000) + (gClockOffset * 60) + (gOverrideMins * 60);
-
-	// Request override
-	let message = {
-		type: "override",
-		endTime: endTime
-	};
-	browser.runtime.sendMessage(message);
+	gActivating = true;
+	$("#activate").button("disable");
+	let result;
+	try {
+		result = await browser.runtime.sendMessage({ type: "override", minutes });
+	} catch (error) {
+		gActivating = false;
+		$("#activate").button("enable");
+		window.alert(error.message);
+		return;
+	}
 
 	if (gOverrideConfirm) {
 		// Show confirmation dialog
-		endTime = new Date(endTime * 1000);
+		const endTime = new Date(result.until + gClockOffset * 60000);
 		$("#alertOverrideEndTime").html(endTime.toLocaleTimeString(undefined, gClockTimeOpts));
 		if (gOverrideSetNames.length > 0) {
 			$("#alertOverrideNoSets").hide();
@@ -285,7 +229,7 @@ function activateOverride() {
 		}
 		if (gOverrideLimit) {
 			$("#alertOverrideLimit").show();
-			$("#alertLimitLeft").html(gOverrideLimitLeft - 1);
+			$("#alertLimitLeft").html(result.remaining);
 			$("#alertLimitPeriod").html(gOverrideLimitPeriod);
 		}
 		$("#alertOverrideActivated").dialog("open");
@@ -300,9 +244,16 @@ function activateOverride() {
 function initAccessControlPrompt(prompt) {
 	// Create functions for buttons
 	let dialogButtons = {
-		OK: function () {
+		OK: async function () {
 			let input = $(`#${prompt}Input`);
-			if (hashCode32(input.val()) == gAccessHashCode) {
+			let accepted;
+			try {
+				accepted = await browser.runtime.sendMessage({ type: "override-authorize", value: input.val() });
+			} catch (error) {
+				window.alert(error.message);
+				return;
+			}
+			if (accepted) {
 				gAccessConfirmed = true;
 				if (gOverrideMins) {
 					// Slight delay to allow focus to pass to new dialog

@@ -1,6 +1,7 @@
 import {Budget, sameAccounting} from './simulation-budget.mjs';
-import {DAY, MINUTE, compileSchedule, scheduleActive, nextScheduleChange} from './simulation-time.mjs';
-import {matchesPage} from './matching.mjs';
+import {DAY, MINUTE, compileSchedule, scheduleActive, nextScheduleChange, legacyFixedStart} from './simulation-time.mjs';
+import {matchesPage, classicPageMatch, cleanClassicURL} from './matching.mjs';
+import {compileInstalledRules} from './installed-rules.mjs';
 
 const nonnegative = value => Math.max(0, Number(value) || 0);
 // Engine state and duration deadlines use an elapsed ledger. Schedule queries
@@ -9,6 +10,55 @@ const wallTime = (clock, time) => time == null ? null : time + clock.offset;
 const elapsedTime = (clock, time) => time == null ? null : time - clock.offset;
 const scheduleAt = (schedule, time, clock) => scheduleActive(schedule, wallTime(clock, time));
 const nextScheduleAt = (schedule, time, clock) => elapsedTime(clock, nextScheduleChange(schedule, wallTime(clock, time)));
+
+const classicShift = rule => Number(rule.classicClockShift ?? (Number(rule.classicPolicy?.general?.clockOffset) || 0) * MINUTE) || 0;
+const ruleClock = (rule, clock) => classicShift(rule) ? {get offset() { return clock.offset + classicShift(rule); }} : clock;
+const classicClockable = url => !url || /^(https?|file):/i.test(cleanClassicURL(url));
+
+const privacyMatches = (policy, page) => !(Number(policy.incogMode) === 1 && page.private || Number(policy.incogMode) === 2 && !page.private);
+const activeMatches = (policy, page) => !(Number(policy.activeTabMode) === 1 && !(page.active ?? page.focused) ||
+  Number(policy.activeTabMode) === 2 && (page.active ?? page.focused));
+
+export function classicMatch(site, page, {ignoreKeywords = false, ignoreScope = false, ignoreReferrer = false, referrerMatch = page.referrerMatch} = {}) {
+  const policy = site.classicPolicy;
+  const evidence = page.url ? classicPageMatch(site,page,{ignoreKeywords,ignoreReferrer,referrerMatch}) : {block:true,count:true,countOnly:false};
+  const privacy = ignoreScope || privacyMatches(policy,page);
+  const active = ignoreScope || activeMatches(policy,page);
+  const matched = privacy && active && (evidence.block || evidence.countOnly);
+  // Keyword conditions affect interruption, not Classic's URL-level timer.
+  const timerMatch = privacy && active && (matched || evidence.count && !ignoreKeywords &&
+    classicPageMatch(site,page,{ignoreKeywords:true,ignoreReferrer,referrerMatch}).block);
+  return {matched,timerMatch:Boolean(timerMatch),countOnly:privacy && Boolean(evidence.countOnly),
+    accounting:privacy && classicClockable(page.url) && Boolean(evidence.count), keyword:evidence.keyword ?? null};
+}
+
+const classicDelay = rule => Boolean(rule.classicPolicy && !rule.classicPolicy.closeTab && !rule.classicPolicy.applyFilter &&
+  (rule.legacyEntry || rule.kind === 'entry' || /^(?:\w+\/)?delayed\.html\?\$S&\$U$/.test(rule.classicPolicy.blockURL ?? '')));
+const navigationOnly = rule => rule.classicPolicy ? !rule.classicPolicy.activeBlock : rule.legacyEntry && !rule.legacyActiveBlock;
+const navigationTracked = rule => navigationOnly(rule) || rule.classicPolicy?.general.processActiveTabs;
+const navigationOwed = (rule,tab) => Boolean(tab?.legacyVisit?.navigationRules.has(rule.id));
+const classicImmediate = (rule,tab) => !rule.classicPolicy.general.processActiveTabs || (tab.browserActive ?? tab.active ?? tab.focused) || tab.gated || navigationOwed(rule,tab);
+const visitRule = rule => rule.classicPolicy || rule.legacyEntry;
+const classicAdmission = (tab, rule, time) => {
+  const admission = tab?.legacyVisit?.admission;
+  return admission?.ruleId === rule.id && (admission.until == null || admission.until > time);
+};
+function admissionTarget(url) {
+  try {
+    const parsed = new URL(cleanClassicURL(url));
+    return {host:legacyEntryHost(parsed.href),path:parsed.pathname + parsed.search};
+  } catch { return {host:legacyEntryHost(url),path:''}; }
+}
+function grantClassicAdmission(tab, rule, time) {
+  const policy = rule.classicPolicy, {host,path} = admissionTarget(tab.url);
+  const duration = nonnegative(policy.delayAllowMins) * MINUTE;
+  tab.legacyVisit.admission = {
+    ruleId:rule.id, host:policy.delayFirst && Number(policy.delayFirstMode) === 1 ? null : host,
+    path:policy.delayFirst ? null : path, until:duration ? time + duration : null,
+  };
+  tab.legacyVisit.navigationRules.delete(rule.id);
+  tab.legacyVisit.navigationCandidates.delete(rule.id);
+}
 
 // A migrated Classic delay admits one tab on one host, ignoring the optional
 // www prefix and port as the original evaluator did. Older migrated archives
@@ -26,12 +76,12 @@ export function isLegacyEntry(rule, config) {
 // schedule starts; an explicit request is still subject to the delay.
 const legacyEntryEligible = (tab, rule) => !!tab?.legacyVisit && !tab.legacyVisit.done.has(rule.id) &&
   (rule.legacyActiveBlock || tab.legacyVisit.navigationRules.has(rule.id));
-const qualified = (basis, tab) => {
-  if (tab.gated || tab.legacyWait) return false;
+const qualified = (basis, tab, focused = tab.focused) => {
+  if (tab.gated || tab.legacyWait || tab.physicalGated) return false;
   switch (basis) {
     case 'audio': return tab.audio;
-    case 'focused': return tab.focused;
-    case 'focused-audio': return tab.focused && tab.audio;
+    case 'focused': return focused;
+    case 'focused-audio': return focused && tab.audio;
     default: return true;
   }
 };
@@ -52,6 +102,12 @@ function mergeIntervals(intervals) {
 // A legacy OR limit accrues outside the configured blocked hours, on the
 // selected weekdays. An overnight band also applies on the day it carries into.
 function countSchedule(rule, schedule) {
+  if (rule.classicPolicy) {
+    const policy = rule.classicPolicy;
+    if (rule.kind !== 'budget' || policy.conjMode) return schedule;
+    const days = (policy.days ?? []).flatMap((selected,day) => selected ? [day] : []);
+    return compileSchedule([{days,start:'00:00',end:'24:00'}]);
+  }
   if (rule.kind !== 'budget' || rule.combine !== 'or') return schedule;
   const days = new Set(rule.schedule?.flatMap(window => window.days) ?? []);
   if (!rule.schedule?.length) for (let day = 0; day < 7; day++) days.add(day);
@@ -71,16 +127,35 @@ function makeSite(site, rules, saved) {
   }
   return {
     ...site, rules, tabs: new Map(), visiting: false, visitEntry: false, wait: null,
-    legacyEntries: rules.filter(rule => rule.kind === 'entry' && rule.legacyEntry),
+    legacyEntries: rules.filter(visitRule),
     state: 'closed', counted: 0, requested: false, focused: false, suspended: false,
     matchedTabCount: 0, lastMatched: true, lockdownUntil: saved?.lockdownUntil ?? null, overrideUntil: saved?.overrideUntil ?? null,
+    minBlockUntil: saved?.minBlockUntil ?? null, accountingSuspended:Boolean(saved?.accountingSuspended),
     entryDone: new Set(), passwordRules: new Set(), overrideApplied: false, response: null, warning: null, nextWarning: null,
     repeats, repeatObligations,
     requestedFor(rule) {
       if (this.suspended) return false;
-      if (!rule.basis || rule.basis === this.basis) return this.requested;
-      for (const tab of this.tabs.values()) if (tab.matched && qualified(rule.basis, tab)) return true;
-      return false;
+      if (!rule.classicPolicy) {
+        if (!rule.legacySet && (!rule.basis || rule.basis === this.basis)) return this.requested;
+        for (const tab of this.tabs.values()) if (tab.matched &&
+            qualified(rule.basis ?? this.basis,tab,rule.legacySet ? tab.classicFocused ?? tab.focused : tab.focused)) return true;
+      }
+      return rule.classicPolicy ? this.accountingRate(rule) > 0 : false;
+    },
+    accountingRate(rule) {
+      if (this.suspended) return 0;
+      const policy = rule.classicPolicy;
+      let rate = 0;
+      // Unlike a shared native allowance, Classic tallies focused time in
+      // every focused tab (with allFocused), but open time only once per set.
+      for (const tab of this.tabs.values()) if (tab.classicAccounting && !tab.gated && !tab.physicalGated &&
+          (!tab.effect || tab.effect.action === 'filter') && !tab.legacyWait &&
+          (!policy.countAudio || tab.audio) &&
+          (!policy.countFocus || (tab.classicFocused ?? tab.focused))) {
+        if (!policy.countFocus) return 1;
+        rate++;
+      }
+      return rate;
     },
     inactiveFor(rule) {
       if (this.requestedFor(rule)) return false;
@@ -93,6 +168,17 @@ function makeSite(site, rules, saved) {
 }
 
 function exclusion(site, tab) {
+  if (site.classicPolicy) {
+    const evidence = tab.classicMatch ?? classicMatch(site,tab,{ignoreScope:true});
+    const privacy = privacyMatches(site.classicPolicy,tab);
+    tab.classicAccounting = Boolean(evidence.accounting && privacy);
+    tab.countOnly = Boolean(evidence.countOnly && privacy);
+    tab.timerMatch = privacy && activeMatches(site.classicPolicy,tab) && Boolean(evidence.timerMatch ?? evidence.matched);
+    tab.keyword = evidence.keyword ?? null;
+    if (!privacy) return 'Page does not match the selected privacy mode';
+    if (!activeMatches(site.classicPolicy,tab)) return 'Page does not match the selected tab mode';
+    return !tab.metadataUnknown && evidence.matched ? null : 'Page does not match this website';
+  }
   if (tab.metadataUnknown || tab.url && !(site.matchKey && tab.matchKey === site.matchKey) && !matchesPage(site, tab)) return 'Page does not match this website';
   if (site.privacy === 'private' && !tab.private) return 'Private tabs only';
   if (site.privacy === 'normal' && tab.private) return 'Normal tabs only';
@@ -105,10 +191,18 @@ function updateTab(site, tab, action) {
   if (action.url !== undefined && action.url !== tab.url) {
     tab.title = tab.text = tab.referrer = '';
     tab.matchKey = null;
+    tab.classicMatch = null;
+    tab.loadedTime = null;
+    tab.effect = null;
+    tab.legacyWait = null;
+  } else if (site.classicPolicy && tab.legacyWait?.stage === 'continue' && (action.type === 'open' || action.gated === false && tab.gated)) {
+    tab.legacyWait = null;
   }
   for (const key of ['url', 'title', 'text', 'referrer']) if (action[key] !== undefined) tab[key] = action[key] ?? '';
   if (action.matchKey !== undefined) tab.matchKey = action.matchKey;
   if (action.metadataUnknown !== undefined) tab.metadataUnknown = Boolean(action.metadataUnknown);
+  if (action.classicMatch !== undefined) tab.classicMatch = action.classicMatch;
+  for (const key of ['active','browserActive','classicFocused','loadedTime']) if (action[key] !== undefined) tab[key] = action[key];
   if (action.visitPending !== undefined) tab.visitPending = Boolean(action.visitPending);
   if (action.waitPending !== undefined) tab.waitPending = Boolean(action.waitPending);
   for (const key of ['private', 'focused', 'audio']) if (action[key] !== undefined) tab[key] = Boolean(action[key]);
@@ -145,12 +239,22 @@ function updateActivity(site) {
   } else if (!previous) site.visitEntry = true;
 }
 
-const overridden = (site, rule, time) => site.overrideUntil > time && rule.allowOverride === true;
+const overridden = (site, rule, time) => {
+  if (!(site.overrideUntil > time && rule.allowOverride === true)) return false;
+  const policy = rule.classicPolicy;
+  return !policy || !(site.lockdownUntil > time && !policy.allowOverLock);
+};
 const passwordAdmitted = (site, rule) => rule.allowPassword === true && site.passwordRules.has(rule.id);
 const bypassed = (site, rule, time) => overridden(site, rule, time) || passwordAdmitted(site, rule);
-const isHardRule = rule => rule.enabled && (rule.kind === 'block' || rule.budget);
+const isHardRule = rule => rule.enabled && !classicDelay(rule) &&
+  (rule.classicPolicy || rule.kind === 'block' || rule.budget);
 
 function bindingSchedule(rule, exhausted) {
+  if (rule.classicPolicy) {
+    if (!rule.budget) return rule.classicPolicy.conjMode ? [] : rule.compiledSchedule;
+    if (!rule.classicPolicy.conjMode) return exhausted ? rule.countSchedule : rule.compiledSchedule;
+    return exhausted ? rule.compiledSchedule : [];
+  }
   if (rule.kind === 'block') return rule.compiledSchedule;
   if (rule.combine === 'or') return exhausted ? rule.countSchedule : rule.compiledSchedule;
   return exhausted ? rule.compiledSchedule : [];
@@ -158,6 +262,46 @@ function bindingSchedule(rule, exhausted) {
 
 function hardRuleBinds(rule, time) {
   return isHardRule(rule) && scheduleAt(bindingSchedule(rule, rule.budget && !rule.budget.usable(time)), time, rule.clock);
+}
+
+function classicBinds(site, rule, time, raw = false) {
+  if (!rule.enabled) return false;
+  const locked = site.lockdownUntil > time;
+  if (!raw && overridden(site,rule,time)) return false;
+  if (locked || site.minBlockUntil > time) return true;
+  const policy = rule.classicPolicy;
+  if (!rule.budget) return !policy.conjMode && scheduleAt(rule.compiledSchedule,time,rule.clock);
+  return scheduleAt(bindingSchedule(rule,!site.accountingSuspended && !rule.budget.usable(time)),time,rule.clock);
+}
+
+function classicOverrideForTab(site, rule, tab, time) {
+  return overridden(site,rule,time) && (rule.classicPolicy.prevOverride ||
+    !/^about:(addons|support|profiles|debugging)/i.test(cleanClassicURL(tab.url)));
+}
+
+function classicBudgetRemaining(site,rule,now) {
+  const budget = rule.budget;
+  return budget && rule.active ? site.accountingSuspended ?
+    budget.capacity + (rule.rollover ? budget.carry : 0) : budget.balance(now) : Infinity;
+}
+
+// The Classic timer is available on URL-level matches, including exceptions
+// and keyword-conditional sites. It reports the remaining allowance, not a
+// prediction that this tab will necessarily spend it before the next reset.
+function classicTimerSeconds(site,rule,tab,now) {
+  if (!rule.enabled) return null;
+  if (classicAdmission(tab,rule,now)) {
+    const until = tab.legacyVisit.admission.until;
+    return until == null ? null : (until-now)/1000;
+  }
+  if (!tab.timerMatch || tab.checkAt != null || tab.countOnly && classicBinds(site,rule,now,true)) return null;
+  const band = scheduleAt(rule.compiledSchedule,now,rule.clock);
+  const nextBand = band ? now : nextScheduleAt(rule.compiledSchedule,now,rule.clock);
+  const allowance = classicBudgetRemaining(site,rule,now);
+  let remaining = site.lockdownUntil > now ? 0 : rule.classicPolicy.conjMode ?
+    band ? allowance : Infinity : Math.min(nextBand == null ? Infinity : nextBand-now,allowance);
+  if (classicOverrideForTab(site,rule,tab,now)) remaining = Math.max(remaining,site.overrideUntil-now);
+  return Number.isFinite(remaining) ? remaining/1000 : null;
 }
 
 const repeatDue = (site, rule) => rule.kind === 'repeat' && rule.active && nonnegative(rule.interval) > 0 &&
@@ -191,6 +335,10 @@ function makeWait(due, duration, previous) {
 // The preview interrupts access at the simulated boundary. Installed waits
 // start only after Firefox has actually gated the relevant documents.
 function waitReady(site, tab) {
+  if (site.physicalPreview) {
+    if (tab) return !tab.physicalGated || tab.physicalOwnGate;
+    for (const tab of site.tabs.values()) if (tab.matched && tab.physicalGated && !tab.physicalOwnGate) return false;
+  }
   if (!site.requireGate) return true;
   if (tab) return tab.waitGate;
   for (const tab of site.tabs.values()) if ((tab.matched || tab.visitPending || tab.waitPending) && !tab.waitGate) return false;
@@ -199,7 +347,7 @@ function waitReady(site, tab) {
 
 function startWait(site, time, tab) {
   const wait = tab ? tab.legacyWait : site.wait;
-  if (site.suspended || wait?.stage !== 'click' || !waitReady(site, tab) || wait.requireFocus && !(tab ? tab.focused : site.focused)) return false;
+  if (site.suspended || wait?.stage !== 'click' || site.requireGate && !waitReady(site, tab) || wait.requireFocus && !(tab ? tab.focused : site.focused)) return false;
   wait.stage = 'waiting';
   wait.startRequested = false;
   wait.end = time + wait.duration;
@@ -219,8 +367,12 @@ function completeWait(site, time) {
   site.state = 'allowed';
 }
 
-function completeLegacyWait(tab) {
-  for (const rule of tab.legacyWait.due) tab.legacyVisit.done.add(rule.id);
+function completeLegacyWait(tab, now) {
+  for (const rule of tab.legacyWait.due) {
+    if (rule.classicPolicy) {
+      if (!classicAdmission(tab,rule,now)) grantClassicAdmission(tab,rule,now);
+    } else tab.legacyVisit.done.add(rule.id);
+  }
   tab.legacyWait = null;
 }
 
@@ -253,7 +405,7 @@ function settleLegacy(site, now) {
       }
       if (wait.stage === 'click' && wait.autoStart) startWait(site, now, tab);
       if (wait.stage === 'waiting' && now >= wait.end) {
-        if (wait.autoContinue) completeLegacyWait(tab);
+        if (wait.autoContinue) completeLegacyWait(tab,now);
         else wait.stage = 'continue';
       }
     }
@@ -264,6 +416,100 @@ function settleLegacy(site, now) {
   // matching tab is waiting on its own Classic entry gate.
   updateActivity(site);
   if (!allowed && first) site.state = first.stage;
+}
+
+// Classic policies are one-rule sites. They use the same elapsed ledger,
+// budget and wait machinery as authored sites, but gate each document
+// independently and admit only the selected rule of that physical tab.
+function settleClassic(site, now, earlier) {
+  const rule = site.rules[0], policy = rule.classicPolicy;
+  site.overrideApplied = false;
+  if (site.tabs.size || site.response?.action !== 'close') site.response = null;
+  let firstBlocked = null, firstWait = null, allowed = false;
+  for (const [id,tab] of site.tabs) {
+    const previousEffect = tab.effect;
+    tab.effect = null;
+    tab.passwordAvailable = false;
+    tab.admissionUntil = null;
+    const permitted = classicAdmission(tab,rule,now);
+    if (!permitted && tab.legacyWait?.stage === 'continue') tab.legacyWait = null;
+    const pendingContinue = permitted && tab.legacyWait?.stage === 'continue';
+    tab.admitted = permitted && !pendingContinue;
+    tab.checkAt = null;
+    if (permitted) tab.admissionUntil = tab.legacyVisit.admission.until;
+    const binding = classicBinds(site,rule,now,true);
+    const bypass = classicOverrideForTab(site,rule,tab,now);
+    if (binding && bypass && tab.matched && !tab.countOnly) site.overrideApplied = true;
+    if (bypass && navigationTracked(rule)) {
+      tab.legacyVisit?.navigationRules.delete(rule.id);
+      tab.legacyVisit?.navigationCandidates.delete(rule.id);
+    }
+    const dueAt = tab.loadedTime != null && nonnegative(policy.waitSecs) ?
+      elapsedTime(site.clock,tab.loadedTime) + nonnegative(policy.waitSecs)*1000 : null;
+    if (dueAt > now && !tab.gated) {
+      tab.checkAt = dueAt;
+      // A deferred initial check does not turn a navigation-only policy
+      // into one that interrupts already-loaded documents on later ticks.
+      if (navigationTracked(rule)) {
+        tab.legacyVisit?.navigationRules.delete(rule.id);
+        tab.legacyVisit?.navigationCandidates.delete(rule.id);
+      }
+    }
+    const eligible = tab.matched && !tab.countOnly && !tab.admitted && !bypass && binding &&
+      (pendingContinue || (navigationOnly(rule) ? navigationOwed(rule,tab) : classicImmediate(rule,tab) || previousEffect || tab.legacyWait)) &&
+      (tab.checkAt == null || tab.gated);
+    if (!eligible || earlier.has(tab.legacyVisit)) {
+      tab.legacyWait = null;
+      allowed ||= tab.matched;
+      continue;
+    }
+    // Minimum duration is a set-wide condition, started only when this
+    // set actually applies its effect, not on an unrelated binding.
+    const response = {...blockResponse(site), legacySet:policy.set, keyword:tab.keyword,
+      filterCustom:policy.filterCustom ?? '', addHistory:Boolean(policy.addHistory),
+      customMsg:policy.customMsg ?? '', reloadSecs:nonnegative(policy.reloadSecs)};
+    if (nonnegative(policy.minBlock) && !(site.minBlockUntil > now) &&
+        (response.action === 'filter' || !tab.gated && !previousEffect && !tab.legacyWait))
+      site.minBlockUntil = now + nonnegative(policy.minBlock)*MINUTE;
+    if (classicDelay(rule)) {
+      const previous = tab.legacyWait;
+      const wait = tab.legacyWait = makeWait([rule],nonnegative(policy.delaySecs)*1000,previous);
+      wait.kind = 'entry';
+      wait.requireFocus = Boolean(policy.delayCancel);
+      wait.autoStart = true;
+      wait.autoContinue = Boolean(policy.delayAutoLoad);
+      if (wait.requireFocus && (site.suspended || !tab.focused) && wait.stage === 'waiting') {
+        wait.stage = 'click';
+        wait.end = null;
+      }
+      if (wait.stage === 'click') startWait(site,now,tab);
+      if (wait.stage === 'waiting' && now >= wait.end && waitReady(site,tab)) {
+        if (wait.autoContinue) {
+          completeLegacyWait(tab,now);
+          tab.admitted = true;
+          tab.admissionUntil = tab.legacyVisit.admission.until;
+          allowed = true;
+          continue;
+        }
+        grantClassicAdmission(tab,rule,now);
+        tab.admissionUntil = tab.legacyVisit.admission.until;
+        wait.stage = 'continue';
+      }
+      firstWait ??= wait;
+    } else {
+      tab.legacyWait = null;
+      tab.effect = response;
+      // A password page is itself a set-scoped admission, including when
+      // lockdown is the triggering condition.
+      tab.passwordAvailable = response.action === 'password';
+      firstBlocked ??= response;
+    }
+    earlier.add(tab.legacyVisit);
+  }
+  if (site.tabs.size || site.response?.action !== 'close') site.response = firstBlocked;
+  updateActivity(site);
+  site.state = allowed ? 'allowed' : firstBlocked ? 'blocked' : firstWait ? firstWait.stage : site.tabs.size ? 'allowed' : 'closed';
+  return null;
 }
 
 function displayedWait(site) {
@@ -279,12 +525,16 @@ function waitDetails(wait, now, ready) {
     gate: wait?.kind ?? null, gateName: wait?.due.map(r=>r.name).join(' + ') ?? null,
     waitRequireFocus: wait?.requireFocus ?? null, waitAutoContinue: wait?.autoContinue ?? null,
     waitReady: wait ? ready : null, waitAutoStart: wait?.autoStart ?? null, waitStartRequested: wait?.startRequested ?? false,
+    ...(wait?.due[0]?.classicPolicy ? {legacySet:wait.due[0].classicPolicy.set} : {}),
   };
 }
 
 const sameWait = (old, next) => old && next && ['signature','duration','requireFocus','autoStart','autoContinue'].every(key => old[key] === next[key]);
-const sameEntry = (old, next) => old?.kind === 'entry' && ['legacyEntry','legacyActiveBlock','seconds','enabled','requireFocus','autoStart','autoContinue'].every(key => old[key] === next[key]) &&
-  JSON.stringify(old.compiledSchedule) === JSON.stringify(next.compiledSchedule);
+const sameEntry = (old, next) => old?.classicPolicy && next.classicPolicy ?
+  sameFields(old.classicPolicy,next.classicPolicy,['delayFirst','delayFirstMode','delayAllowMins','delaySecs','delayCancel','delayAutoLoad','blockURL','passwordRequire','passwordSetSpec']) &&
+    old.enabled === next.enabled && JSON.stringify(old.compiledSchedule) === JSON.stringify(next.compiledSchedule) :
+  old?.kind === 'entry' && ['legacyEntry','legacyActiveBlock','seconds','enabled','requireFocus','autoStart','autoContinue'].every(key => old[key] === next[key]) &&
+    JSON.stringify(old.compiledSchedule) === JSON.stringify(next.compiledSchedule);
 
 const sameFields = (old, next, fields) => JSON.stringify(fields.map(key => old[key])) === JSON.stringify(fields.map(key => next[key]));
 const selectorFields = ['patterns','exceptions','regexBlock','regexAllow','legacyMatch','legacyAllowLBWebsite','matchSubdomains','ignoreHash',
@@ -296,6 +546,8 @@ export function selectorIdentity(site, {scope = true, ordered = false, privacy =
     const value = site[key];
     return !ordered && Array.isArray(value) ? [...new Set(value)].sort() : value;
   });
+  if (site.classicPolicy) values.push(...['regexpBlock','blockRE','regexpAllow','allowRE','referRE','regexpKeyword','keywordRE','allowRefers','allowKeywords','titleOnly','countAllowed','prevAddons','prevSupport','prevProfiles','prevDebugging'].map(key=>site.classicPolicy[key]));
+  if (scope && site.classicPolicy) values.push(site.classicPolicy.incogMode,site.classicPolicy.activeTabMode,site.classicPolicy.general?.allowLBWebsite);
   if (scope) values.push(privacy,tabScope);
   return JSON.stringify(values);
 }
@@ -325,7 +577,22 @@ function blockResponse(site) {
   };
 }
 
+// The physical browser can show only one effect. Native hard actions take
+// precedence over a retained Classic set; Classic set ordering is preserved
+// before ranking the remaining native waits and page filters.
+function effectRank(site,response,state) {
+  if (response?.action === 'close' && !site.classicPolicy) return 0;
+  if (response && response.action !== 'filter') {
+    if (site.classicPolicy) return 4;
+    return response.action === 'block' || response.action === 'password' ? 1 : 2;
+  }
+  if (state === 'click' || state === 'waiting' || state === 'continue') return 5;
+  if (response?.action === 'filter') return site.classicPolicy ? 7 : 6;
+  return Infinity;
+}
+
 function canAdmitPassword(site, time) {
+  if (site.classicPolicy) return [...site.tabs.values()].some(tab=>tab.passwordAvailable);
   if (site.state !== 'blocked' || site.lockdownUntil > time || site.blockAction !== 'password' || !site.blockPassword) return false;
   const bindings = site.rules.filter(r => hardRuleBinds(r, time));
   return bindings.length > 0 && bindings.every(r => r.allowPassword === true);
@@ -346,7 +613,7 @@ function settle(site, now) {
     site.wait = null;
     clearLegacyWaits(site);
     site.response = blockResponse(site);
-    if (site.response.action === 'close') {
+    if (site.response.action === 'close' && !site.physicalPreview) {
       for (const [id, tab] of site.tabs) if (tab.matched) site.tabs.delete(id);
       updateActivity(site);
       site.state = site.tabs.size ? 'allowed' : 'closed';
@@ -386,35 +653,65 @@ function settle(site, now) {
 // blocking conditions form a weekly union of schedules. Jump across a covered
 // week directly to the next balance/timer change (possibly months in the future).
 function earliestClear(subjects, now, availability, raw, includeLockdown = false) {
-  const clock = subjects[0][0].clock;
   let cursor = now;
   if (includeLockdown) for (const [site] of subjects) {
-    if (site.lockdownUntil > cursor) cursor = site.lockdownUntil;
+    if (!site.classicPolicy && site.lockdownUntil > cursor) cursor = site.lockdownUntil;
   }
   while (true) {
-    let nextPhase = null;
-    const intervals = [];
+    let nextPhase = null, blockedUntil = null;
+    const grouped = new Map();
     for (const [site, rules] of subjects) for (const rule of rules) {
       if (!raw && passwordAdmitted(site, rule)) continue;
-      if (!raw && overridden(site, rule, cursor)) {
+      if (!raw && overridden(site, rule, cursor) && (!rule.classicPolicy || ![...site.tabs.values()].some(tab=>
+        tab.matched && !tab.countOnly && !tab.admitted && !classicOverrideForTab(site,rule,tab,cursor)))) {
         nextPhase = minimum(nextPhase, site.overrideUntil);
         continue;
       }
+      if (rule.classicPolicy) {
+        const deadline = Math.max(site.minBlockUntil ?? 0,site.lockdownUntil ?? 0);
+        if (deadline > cursor) blockedUntil = Math.max(blockedUntil ?? 0,deadline);
+      }
       const available = availability.get(rule.id);
-      const exhausted = rule.budget && (available == null || available > cursor);
+      const exhausted = rule.budget && !site.accountingSuspended && (available == null || available > cursor);
       if (exhausted && available != null) nextPhase = minimum(nextPhase, available);
-      intervals.push(...bindingSchedule(rule, exhausted));
+      const shift = classicShift(rule);
+      const group = grouped.get(shift) ?? {clock:rule.clock,intervals:[]};
+      group.intervals.push(...bindingSchedule(rule, exhausted));
+      grouped.set(shift,group);
     }
-    const union = mergeIntervals(intervals);
-    if (!scheduleAt(union, cursor, clock)) return cursor;
-    const change = nextScheduleAt(union, cursor, clock);
-    if (change != null && (nextPhase == null || change < nextPhase)) return change;
+    if (blockedUntil != null) {
+      cursor = minimum(blockedUntil,nextPhase);
+      continue;
+    }
+    const groups = [...grouped.values()].map(({clock,intervals})=>({clock,union:mergeIntervals(intervals)}));
+    // Usually all rules share a clock and one merged weekly interval
+    // suffices. Mixed authored/shifted schedules require actual transitions.
+    let phaseCursor = cursor;
+    while (phaseCursor < cursor + 8*DAY) {
+      if (!groups.some(({clock,union})=>scheduleAt(union,phaseCursor,clock))) return phaseCursor;
+      const change = minimum(...groups.map(({clock,union})=>nextScheduleAt(union,phaseCursor,clock)));
+      if (change == null || nextPhase != null && nextPhase <= change) break;
+      phaseCursor = change;
+    }
     if (nextPhase == null) return null;
     cursor = nextPhase;
   }
 }
 
 function hardBindings(site, now, availability, raw = false) {
+  if (site.classicPolicy) {
+    const rule = site.rules[0];
+    const locked = site.lockdownUntil > now;
+    const minBlock = site.minBlockUntil > now;
+    const eligible = raw || !site.tabs.size ? classicBinds(site,rule,now,raw) :
+      [...site.tabs.values()].some(tab=>tab.effect || tab.legacyWait);
+    if (!eligible) return {bindings:[],nextTime:null};
+    const nextTime = earliestClear([[site,[rule]]],now,availability,raw,true);
+    const bindings = [{id:rule.id,name:rule.name,kind:rule.kind,nextTime}];
+    if (locked) bindings.unshift({id:'lockdown',name:'Lockdown',kind:'lockdown',nextTime:site.lockdownUntil});
+    if (minBlock) bindings.unshift({id:'min-block',name:'Minimum block',kind:'block',nextTime:site.minBlockUntil});
+    return {bindings,nextTime};
+  }
   if (site.tabs.size ? !site.matchedTabCount : raw && !site.lastMatched) return {bindings: [], nextTime: null};
   const rules = site.rules.filter(isHardRule);
   const bindings = rules.filter(r => hardRuleBinds(r, now) && (raw || !bypassed(site, r, now))).map(r => ({
@@ -432,8 +729,8 @@ const nextActive = (schedule, time, clock) => scheduleAt(schedule, time, clock) 
 function impendingBlock(site, rule, now, rate) {
   if (!isHardRule(rule) || passwordAdmitted(site, rule)) return null;
   const from = overridden(site, rule, now) ? site.overrideUntil : now;
-  let next = rule.kind === 'block' || rule.combine === 'or' ? nextActive(rule.compiledSchedule, from, rule.clock) : null;
-  if (rule.budget) {
+  let next = rule.kind === 'block' || rule.kind === 'entry' || rule.combine === 'or' ? nextActive(rule.compiledSchedule, from, rule.clock) : null;
+  if (rule.budget && !site.accountingSuspended) {
     const {counted, earning} = rate;
     let depletion, refill;
     if (!rule.budget.usable(now)) {
@@ -507,6 +804,7 @@ const stateLabel = (site, state) => {
  * spend for the new method, not invented history.
  */
 export function convertCheckpoint(checkpoint, config) {
+  config = compileInstalledRules(config);
   const converted = structuredClone(checkpoint);
   const notices = [];
   const elapsed = checkpoint.elapsedTime ?? checkpoint.time;
@@ -524,7 +822,8 @@ export function convertCheckpoint(checkpoint, config) {
     const expiry = rule.method === 'rolling' ? wallTime(clock, replacement.heldUntil)
       : rule.method === 'anchored' && replacement.anchor != null ? wallTime(clock, replacement.anchor + replacement.period)
       : rule.method === 'fixed' ? replacement.reset : null;
-    notices.push(`${rule.name ?? rule.id}: accounting method, period or alignment changed. Carry forward ${saved.spent / MINUTE} min of known consumption${expiry == null ? '' : ` until ${new Date(expiry).toLocaleString()}`} without assuming earlier usage or exact release history.`);
+    notices.push(`${rule.name ?? rule.id}: accounting method, period or alignment changed. ${replacement.spent < saved.spent ?
+      'The previous Classic period no longer applies.' : `Carry forward ${saved.spent / MINUTE} min of known consumption${expiry == null ? '' : ` until ${new Date(expiry).toLocaleString()}`} without assuming earlier usage or exact release history.`}`);
   }
   return {checkpoint: converted, notices};
 }
@@ -533,48 +832,85 @@ export function createEngine(config, {start, startElapsed, seeds = {}, checkpoin
   return buildEngine(config, {start, startElapsed, seeds, checkpoint, requireGate, extensionURL});
 }
 
-function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEvent, liveSites, liveLegacyVisits, liveRules, requireGate, extensionURL = ''}) {
+function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEvent, liveSites, liveLegacyVisits, liveRules, requireGate, extensionURL = '', physicalPreview = false}) {
+  config = compileInstalledRules(config);
   const record = onEvent;
   onEvent = null;
   const initial = normalizeTime(start ?? checkpoint?.time);
   if (!Number.isFinite(initial)) throw new RangeError('Preview requires a valid start date and time.');
   let now = checkpoint?.elapsedTime ?? checkpoint?.time ?? initial;
   const savedWall = checkpoint?.time ?? initial;
-  const clock = {offset: savedWall - now, highWater: checkpoint?.civilHighWater ?? savedWall};
+  const clock = {offset: savedWall - now, highWater: Math.max(checkpoint?.civilHighWater ?? savedWall,
+    ...Object.values(seeds).map(seed=>seed.observedStart ?? 0))};
   if (!Number.isFinite(now) || !Number.isFinite(savedWall)) throw new RangeError('Invalid usage checkpoint clock.');
   const rules = config.rules.map(rule => {
-    const compiledSchedule = compileSchedule(rule.schedule);
-    const legacyEntry = isLegacyEntry(rule,config);
-    const legacyActiveBlock = !legacyEntry || config.legacy?.options?.[`activeBlock${rule.legacySet}`] !== false;
+    const policy = rule.classicPolicy;
+    const compiledSchedule = compileSchedule(policy && !policy.times ? [] : rule.schedule);
+    const legacyEntry = !policy && isLegacyEntry(rule,config);
+    const legacyActiveBlock = policy ? Boolean(policy.activeBlock) : !legacyEntry || config.legacy?.options?.[`activeBlock${rule.legacySet}`] !== false;
     return {
-      ...rule, legacyEntry, legacyActiveBlock, legacyWarn:legacyEntry && (config.legacy?.options?.warnImmediate !== true || legacyActiveBlock),
-      clock, compiledSchedule, countSchedule: countSchedule(rule, compiledSchedule), active: false,
-      budget: rule.kind === 'budget' ? new Budget(rule, now, seeds[rule.id], checkpoint?.budgets[rule.id], clock) : null,
+      ...rule, legacyEntry, legacyActiveBlock, legacyWarn:(legacyEntry || policy) && ((policy?.general?.warnImmediate ?? config.classicGeneral?.warnImmediate ?? config.legacy?.options?.warnImmediate) !== true || legacyActiveBlock),
+      clock:ruleClock(rule,clock), compiledSchedule, countSchedule: countSchedule(rule, compiledSchedule), active: false,
+      budget: rule.kind === 'budget' ? new Budget(rule, now, seeds[rule.id], checkpoint?.budgets?.[rule.id], clock) : null,
     };
   });
-  const sites = new Map(config.sites.map(site => [site.id, {...makeSite(site, rules.filter(rule => rule.members.includes(site.id)), checkpoint?.sites[site.id]), clock, requireGate}]));
+  const sites = new Map(config.sites.map(site => {
+    const members = rules.filter(rule => rule.members.includes(site.id));
+    const seed = seeds[members[0]?.id];
+    const saved = checkpoint?.sites?.[site.id] ?? (site.classicPolicy && seed ? {
+      lockdownUntil:elapsedTime(clock,seed.lockdownUntil), overrideUntil:elapsedTime(clock,seed.overrideUntil),
+      minBlockUntil:elapsedTime(clock,seed.minBlockUntil), accountingSuspended:seed.suspended,
+    } : undefined);
+    return [site.id,{...makeSite(site,members,saved),clock,requireGate,physicalPreview}];
+  }));
+  const general = config.classicGeneral ?? rules.find(rule=>rule.classicPolicy)?.classicPolicy.general ?? config.legacy?.options ?? {};
+  const overrideUsage = {...(checkpoint?.overrideUsage ?? {
+    until: Number(general.oret)>0 ? (Number(general.oret) - (Number(general.clockOffset)||0)*60)*1000 : null,
+    periodStart:Number(general.orlps)||0,count:Number(general.orlc)||0,
+  })};
+  const lockdowns = new Map(Object.entries(checkpoint?.lockdowns ?? {}).filter(([id])=>rules.some(rule=>rule.id===id)));
+  if (!checkpoint?.lockdowns) for (const rule of rules)
+    if (seeds[rule.id]?.lockdownUntil > savedWall) lockdowns.set(rule.id,elapsedTime(clock,seeds[rule.id].lockdownUntil));
+  for (const site of sites.values()) {
+    if (site.classicPolicy) {
+      if (!lockdowns.has(site.rules[0].id) && site.lockdownUntil != null) lockdowns.set(site.rules[0].id,site.lockdownUntil);
+      site.localLockdownUntil = null;
+      site.localOverrideUntil = checkpoint?.overrideUsage ? null : site.overrideUntil;
+    } else {
+      site.localLockdownUntil = site.lockdownUntil;
+      site.localOverrideUntil = site.overrideUntil;
+    }
+    site.lockdownUntil = Math.max(site.localLockdownUntil ?? 0,...site.rules.filter(rule=>rule.enabled).map(rule=>lockdowns.get(rule.id) ?? 0)) || null;
+  }
+  const ruleById = new Map(rules.map(rule=>[rule.id,rule]));
+  const orderedSites = [...sites.values()].sort((a,b)=>(a.classicPolicy?.set ?? Infinity)-(b.classicPolicy?.set ?? Infinity));
+  const ruleBinding = rule => rule.classicPolicy ? rule.members.some(id=>classicBinds(sites.get(id),rule,now,true)) : rule.active;
+  let ignoreClassicJump = false;
   const budgetRules = rules.filter(r => r.budget);
   // Classic delay admission belongs to the physical tab, not a website
   // group. One converted rule can cover several disjoint same-host paths.
-  const legacyRules = rules.filter(rule => rule.legacyEntry);
+  const legacyRules = rules.filter(visitRule);
   const legacyVisits = new Map();
   if (legacyRules.length && liveLegacyVisits) {
-    const unchanged = new Set(legacyRules.filter(rule => sameEntry(liveRules.find(old => old.id === rule.id), rule)).map(rule => rule.id));
+    const unchanged = new Set(legacyRules.filter(rule => sameEntry(liveRules.find(old => old.id === rule.id), rule) &&
+      (!rule.classicPolicy || rule.members.some(id=>liveSites.has(id) && sameSelector(liveSites.get(id),sites.get(id))))).map(rule => rule.id));
     // A new countdown policy need not preserve the remaining time, but an
     // outstanding navigation-only obligation survives while its rule is active
     // and at least one of its original matching selectors still applies.
-    const activeNavigation = new Map(legacyRules.filter(rule => !rule.legacyActiveBlock && rule.enabled &&
-      scheduleAt(rule.countSchedule, now, clock)).map(rule => [rule.id,rule]));
+    const activeNavigation = new Map(legacyRules.filter(rule => navigationTracked(rule) && rule.enabled &&
+      (rule.classicPolicy ? rule.members.some(id=>classicBinds(sites.get(id),rule,now,true)) :
+        scheduleAt(rule.countSchedule,now,rule.clock))).map(rule => [rule.id,rule]));
     const retainObligations = (obligations, done) => new Map([...obligations].flatMap(([ruleId,members]) => {
       const rule = activeNavigation.get(ruleId);
       if (!rule || done.has(ruleId)) return [];
       const retained = members.filter(id => rule.members.includes(id) && sites.has(id) &&
-        sameSelector(liveSites.get(id),sites.get(id)));
+        liveSites.has(id) && sameSelector(liveSites.get(id),sites.get(id)));
       return retained.length ? [[ruleId,retained]] : [];
     }));
     for (const [id, visit] of liveLegacyVisits) legacyVisits.set(id, {
       host: visit.host, navigation: visit.navigation, observedAddress: visit.observedAddress,
       done: new Set([...visit.done].filter(id => unchanged.has(id))),
+      admission:unchanged.has(visit.admission?.ruleId) ? {...visit.admission} : null,
       navigationRules: retainObligations(visit.navigationRules,visit.done),
       navigationTarget: visit.navigationTarget,
       navigationCandidates: retainObligations(visit.navigationCandidates,visit.done),
@@ -584,20 +920,34 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
   // window, including time spent outside the schedule. Only the installed
   // bridge supplies a baseline for legacy identities.
   const statistics = new Map();
-  for (const rule of rules) if (rule.legacySet) {
+  for (const rule of rules) {
     const saved = checkpoint?.statistics?.[rule.id] ?? seeds[rule.id]?.statistics;
-    if (saved) statistics.set(rule.id,{rule,start:saved.start,total:saved.total});
+    statistics.set(rule.id,{rule,start:saved?.start ?? savedWall+classicShift(rule),total:saved?.total ?? 0});
   }
   let clockOffset = new Date(savedWall).getTimezoneOffset();
   if (checkpoint?.clockOffset !== undefined && checkpoint.clockOffset !== clockOffset) {
     for (const rule of budgetRules) rule.budget.refreshClock(now);
   }
+  function nativeRate(rule, includeFilters = false) {
+    const qualifies = site => !site.suspended && (site.state === 'allowed' || includeFilters && site.response?.action === 'filter');
+    if (!(rule.legacySet && rule.classicGeneral?.allFocused && rule.members.every(id=>['focused','focused-audio'].includes(rule.basis ?? sites.get(id).basis))))
+      return rule.members.some(id=>qualifies(sites.get(id)) && sites.get(id).requestedFor(rule)) ? 1 : 0;
+    const physical = new Set();
+    for (const id of rule.members) {
+      const site = sites.get(id);
+      if (!qualifies(site)) continue;
+      for (const [tabId,tab] of site.tabs) if (tab.matched && qualified(rule.basis ?? site.basis,tab,tab.classicFocused ?? tab.focused))
+        physical.add(tabId === 'main' && !physicalPreview ? tab : tabId);
+    }
+    return physical.size;
+  }
   const ratesFor = () => budgetRules.map(rule => ({
     rule,
-    counted: rule.active && rule.members.some(id => {
-      const site = sites.get(id);
-      return site?.state === 'allowed' && site.requestedFor(rule);
-    }),
+    counted: !(rule.legacySet && ignoreClassicJump) && (rule.classicPolicy ? scheduleAt(rule.countSchedule,now,rule.clock) : rule.active) ?
+      rule.classicPolicy ? rule.members.reduce((rate,id)=>{
+        const site = sites.get(id);
+        return rate+(site.accountingSuspended ? 0 : site.accountingRate(rule));
+      },0) : rule.legacyPeriod && rule.budget.method === 'fixed' ? nativeRate(rule) : Boolean(nativeRate(rule)) : false,
     earning: rule.budget.earning(sites),
   }));
 
@@ -609,34 +959,44 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       const previous = site.warning;
       site.warning = site.nextWarning = null;
       if (site.legacyEntries.length) for (const tab of site.tabs.values()) tab.warning = null;
-      if (site.state === 'allowed' && site.matchedTabCount && !site.suspended && site.warningSeconds > 0) {
+      if ((site.classicPolicy ? [...site.tabs.values()].some(tab=>tab.timerMatch || tab.admitted) :
+        site.state === 'allowed' && site.matchedTabCount) && !site.suspended && site.warningSeconds > 0) {
         let time = null, limiting = null;
-        for (const rule of site.rules) {
+        for (const rule of site.classicPolicy ? [] : site.rules) {
           const candidate = impendingBlock(site, rule, now, rates.get(rule.id));
           if (candidate != null && (time == null || candidate < time)) {
             time = candidate;
             limiting = rule;
           }
         }
-        const warningFor = (at, rule) => {
+        const warningFor = (at, rule, speed = 1) => {
           if (at == null) return null;
           const onset = at - nonnegative(site.warningSeconds) * 1000;
           if (onset <= now) return {time:at, seconds:(at-now)/1000, ruleId:rule.id, ruleName:rule.name};
-          site.nextWarning = minimum(site.nextWarning, Math.ceil(onset));
+          if (speed > 0) site.nextWarning = minimum(site.nextWarning,Math.ceil(now+(onset-now)/speed));
           return null;
         };
         if (!site.legacyEntries.length) site.warning = warningFor(time, limiting);
         else for (const tab of site.tabs.values()) {
-          if (!tab.matched || tab.legacyWait || tab.gated) continue;
-          let tabTime = time, tabRule = limiting;
-          for (const rule of site.legacyEntries) {
-            const candidate = impendingLegacyEntry(site, tab, rule, now);
-            if (candidate != null && (tabTime == null || candidate < tabTime)) {
-              tabTime = candidate;
-              tabRule = rule;
+          if (tab.legacyWait || tab.gated || tab.effect || tab.physicalGated) continue;
+          if (site.classicPolicy) {
+            const rule = site.rules[0];
+            const seconds = rule.legacyWarn && classicTimerSeconds(site,rule,tab,now);
+            if (!(seconds > 0)) continue;
+            const rate = !tab.admitted && classicBudgetRemaining(site,rule,now)/1000 === seconds ? rates.get(rule.id)?.counted : 1;
+            tab.warning = warningFor(now+seconds*1000,rule,rate ?? 0);
+          } else {
+            if (!tab.matched) continue;
+            let tabTime = time, tabRule = limiting;
+            for (const rule of site.legacyEntries) {
+              const candidate = impendingLegacyEntry(site, tab, rule, now);
+              if (candidate != null && (tabTime == null || candidate < tabTime)) {
+                tabTime = candidate;
+                tabRule = rule;
+              }
             }
+            tab.warning = warningFor(tabTime, tabRule);
           }
-          tab.warning = warningFor(tabTime, tabRule);
           if (tab.warning && (!site.warning || tab.warning.time < site.warning.time)) site.warning = tab.warning;
         }
       }
@@ -649,26 +1009,59 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     const changes = onEvent ? [] : null;
     for (const rule of rules) {
       const wasActive = rule.active;
-      rule.active = Boolean(rule.enabled && scheduleAt(rule.countSchedule, now, clock));
-      if (wasActive && rule.legacyEntry && !rule.legacyActiveBlock && !rule.active)
+      rule.active = Boolean(rule.enabled && scheduleAt(rule.countSchedule, now, rule.clock));
+      if (!rule.classicPolicy && navigationOnly(rule) && wasActive && !rule.active)
         for (const visit of legacyVisits.values()) {
           visit.navigationRules.delete(rule.id);
           visit.navigationCandidates.delete(rule.id);
         }
     }
-    for (const site of sites.values()) {
-      for (const [field, label] of [['lockdownUntil', 'lockdown'], ['overrideUntil', 'override']]) {
+    if (overrideUsage.until != null && overrideUsage.until <= wallTime(clock,now)) overrideUsage.until = null;
+    normalizeOverridePeriod();
+    for (const [id,until] of lockdowns) if (!(until > now)) lockdowns.delete(id);
+    const earlier = new Set();
+    for (const site of orderedSites) {
+      for (const [field, label] of [['localLockdownUntil','lockdown'], ['localOverrideUntil','override'], ['minBlockUntil','minimum block']]) {
         if (site[field] != null && site[field] <= now) {
           site[field] = null;
           changes?.push(`${site.name}: ${label} expired`);
         }
       }
       for (const rule of site.rules) if (repeatDue(site, rule)) site.repeatObligations.add(rule.id);
+      site.lockdownUntil = Math.max(site.localLockdownUntil ?? 0, ...site.rules.filter(r=>r.enabled).map(r=>lockdowns.get(r.id) ?? 0)) || null;
+      site.overrideUntil = Math.max(site.localOverrideUntil ?? 0,
+        site.rules.some(r=>r.allowOverride) && overrideUsage.until != null ? elapsedTime(clock,overrideUsage.until) : 0) || null;
+      if (site.classicPolicy && navigationTracked(site.rules[0]) && !classicBinds(site,site.rules[0],now,true))
+        for (const visit of legacyVisits.values()) {
+          visit.navigationRules.delete(site.rules[0].id);
+          visit.navigationCandidates.delete(site.rules[0].id);
+        }
       const previous = site.state;
-      const response = settle(site, now);
+      const response = site.classicPolicy ? settleClassic(site,now,earlier) : settle(site, now);
       if (response) changes?.push(response);
       const label = changes && stateLabel(site, previous);
       if (label) changes.push(label);
+    }
+    // A tab on another site's redirect/gate is no longer a clockable
+    // document. Filter effects do not replace the underlying document.
+    const winners = new Map();
+    const keyFor = (id,tab) => id==='main' && !physicalPreview ? tab.legacyVisit ?? tab : id;
+    for (const site of orderedSites) for (const [id,tab] of site.tabs) {
+      if (!tab.matched) continue;
+      const key = keyFor(id,tab), response = site.classicPolicy ? tab.effect : site.response;
+      const state = tab.legacyWait?.stage ?? site.wait?.stage;
+      const rank = effectRank(site,response,state);
+      if (rank < (winners.get(key)?.rank ?? Infinity)) winners.set(key,{site,rank,response});
+    }
+    for (const site of sites.values()) {
+      for (const [id,tab] of site.tabs) {
+        const winner = winners.get(keyFor(id,tab));
+        tab.physicalGated = Boolean(winner && winner.rank < 6);
+        tab.physicalOwnGate = winner?.site===site || winner?.rank===5 && Boolean(site.wait || tab.legacyWait);
+        if (!requireGate && winner?.response?.action==='close') site.tabs.delete(id);
+      }
+      updateActivity(site);
+      if (!site.tabs.size) site.state = 'closed';
     }
     updateWarnings(changes);
     return changes;
@@ -680,7 +1073,9 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     for (const id of siteIds) {
       const site = sites.get(id);
       if (!includeFilters && site.blockAction === 'filter') continue;
-      const hardRules = site.rules.filter(isHardRule);
+      const hardRules = site.rules.filter(rule=>isHardRule(rule) && (!rule.classicPolicy ||
+        !site.tabs.size || [...site.tabs.values()].some(tab=>tab.matched && !tab.countOnly && !tab.admitted &&
+          (!navigationOnly(rule) || tab.legacyVisit?.navigationRules.has(rule.id)))));
       for (const rule of hardRules) if (rule.budget && !availability.has(rule.id)) {
         availability.set(rule.id, rule.budget.timeForBalance(now, 0, rule.budget.earning(sites)));
       }
@@ -697,14 +1092,21 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     return siteIds.some(id => {
       const site = sites.get(id), tab = site.tabs.get(tabId);
       return site.rules.some(rule => {
-        if (!rule.enabled || overridden(site, rule, time) || !scheduleAt(rule.countSchedule, time, clock)) return false;
+        if (!rule.enabled || overridden(site, rule, time)) return false;
+        if (rule.classicPolicy) {
+          const available = rule.budget?.timeForBalance(now,0,rule.budget.earning(sites));
+          const exhausted = rule.budget && !site.accountingSuspended && (available == null || available > time);
+          return classicDelay(rule) && !classicAdmission(tab,rule,time) && (!navigationOnly(rule) || tab?.legacyVisit?.navigationRules.has(rule.id)) &&
+            (site.minBlockUntil > time || site.lockdownUntil > time || scheduleAt(bindingSchedule(rule,exhausted),time,rule.clock));
+        }
+        if (!scheduleAt(rule.countSchedule, time, rule.clock)) return false;
         if (rule.kind === 'repeat') return nonnegative(rule.interval) > 0 &&
           (site.repeatObligations.has(rule.id) || site.repeats.get(rule.id) >= rule.interval * MINUTE);
         if (rule.kind !== 'entry') return false;
         if (rule.legacyEntry) {
           if (!legacyEntryEligible(tab,rule)) return false;
           if (rule.legacyActiveBlock) return true;
-          const boundary = nextScheduleAt(rule.compiledSchedule,now,clock);
+          const boundary = nextScheduleAt(rule.compiledSchedule,now,rule.clock);
           return boundary == null || time < boundary;
         }
         return site.visitEntry && !site.entryDone.has(rule.id);
@@ -727,21 +1129,26 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       const {bindings, nextTime} = hardBindings(site, now, availability);
       // Keep actual zero distinct from no budget and expose sustained rolling
       // availability even at zero (time returning matches time consumed).
-      const remainingMinutes = active.length && (!site.tabs.size || site.matchedTabCount) ? Math.min(...active.map(b => b.balance)) : null;
+      const remainingMinutes = active.length && (!site.tabs.size || site.matchedTabCount || site.classicPolicy && [...site.tabs.values()].some(tab=>tab.timerMatch)) ? Math.min(...active.map(b => b.balance)) : null;
       const shownWait = displayedWait(site), ready = shownWait && waitReady(site);
       return [id, {
         id, state: site.state, countedMinutes: site.counted / MINUTE,
         ...waitDetails(shownWait,now,ready),
         remainingMinutes, bindings: displayBindings(bindings), nextTime: wallTime(clock, nextTime), budgets,
-        protectionBindings: displayBindings(site.overrideUntil || site.passwordRules.size || !site.lastMatched ? hardBindings(site, now, availability, true).bindings : bindings),
+        protectionBindings: displayBindings(site.classicPolicy || site.overrideUntil || site.passwordRules.size || !site.lastMatched ? hardBindings(site, now, availability, true).bindings : bindings),
         tabCount: site.tabs.size, matchedTabCount: site.matchedTabCount, focused: site.focused, suspended: site.suspended, qualifying: site.requested && site.state === 'allowed',
-        tabs: [...site.tabs].map(([id, {legacyVisit,legacyVisitId,legacyWait,warning,...tab}]) => {
-          const wait = tab.matched && site.state !== 'blocked' ? site.wait ?? legacyWait : null;
-          return {id,...tab,state:!tab.matched?'allowed':site.state==='blocked'?'blocked':wait?.stage??'allowed',...waitDetails(wait,now,site.wait ? ready : tab.waitGate || !site.requireGate),
+        tabs: [...site.tabs].map(([id, {legacyVisit,legacyVisitId,legacyWait,warning,effect,classicMatch:proof,...tab}]) => {
+          const wait = tab.matched && (site.classicPolicy ? !effect : site.state !== 'blocked') ? site.wait ?? legacyWait : null;
+          const state = !tab.matched ? 'allowed' : (site.classicPolicy ? effect : site.state==='blocked') ? 'blocked' : wait?.stage??'allowed';
+          return {id,...tab,state,...waitDetails(wait,now,site.wait ? ready : tab.waitGate || !site.requireGate),
+            ...(site.classicPolicy ? {response:effect,admissionUntil:wallTime(clock,tab.admissionUntil),legacySet:site.classicPolicy.set,
+              timerSeconds:classicTimerSeconds(site,site.rules[0],site.tabs.get(id),now)} : {}),
             ...(site.legacyEntries.length ? {warning:displayWarning(warning)} : {})};
         }),
         lockdownUntil: wallTime(clock, site.lockdownUntil), overrideUntil: wallTime(clock, site.overrideUntil), overrideApplied: site.overrideApplied,
-        passwordAvailable: canAdmitPassword(site, now), passwordGranted: site.passwordRules.size > 0,
+        ...(site.classicPolicy ? {minBlockUntil:wallTime(clock,site.minBlockUntil), accountingSuspended:site.accountingSuspended, legacySet:site.classicPolicy.set,
+          statistics:{start:statistics.get(site.rules[0].id)?.start,total:statistics.get(site.rules[0].id)?.total}} : {}),
+        passwordAvailable: canAdmitPassword(site, now), passwordGranted: site.classicPolicy ? [...site.tabs.values()].some(tab=>tab.admitted) : site.passwordRules.size > 0,
         blockAction: site.blockAction ?? 'block', redirectUrl: site.redirectUrl ?? '', filter: site.filter ?? 'blur', mute: Boolean(site.mute),
         response: site.response ? {...site.response} : null, warning: displayWarning(site.warning),
         repeats: site.rules.filter(r => r.kind === 'repeat').map(r => ({id: r.id, name: r.name, active: r.active, countedMinutes: site.repeats.get(r.id) / MINUTE, intervalMinutes: r.interval})),
@@ -752,14 +1159,14 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
   const emit = label => onEvent?.({time: wallTime(clock, now), label, sites: snapshot()});
   const allQuiescent = () => {
     for (const site of sites.values()) {
-      if (site.matchedTabCount && !site.suspended || site.wait?.stage === 'waiting') return false;
+      if ((site.matchedTabCount || site.classicPolicy && [...site.tabs.values()].some(tab=>tab.classicAccounting)) && !site.suspended || site.wait?.stage === 'waiting') return false;
       if (site.legacyEntries.length) for (const tab of site.tabs.values()) if (tab.legacyWait?.stage==='waiting') return false;
     }
     return true;
   };
 
   function scheduleBoundary(rule, schedule, key) {
-    if (rule[key] === undefined || rule[key] != null && rule[key] <= now) rule[key] = nextScheduleAt(schedule, now, clock);
+    if (rule[key] === undefined || rule[key] != null && rule[key] <= now) rule[key] = nextScheduleAt(schedule, now, rule.clock);
     return rule[key];
   }
 
@@ -770,8 +1177,8 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
         // No matched activity needs the intermediate boundaries, but a
         // navigation-only eligibility from an earlier active period must
         // not survive an unobserved inactive interval.
-        for (const rule of legacyRules) if (!rule.legacyActiveBlock && rule.active) {
-          const boundary = nextScheduleAt(rule.compiledSchedule, now, clock);
+        for (const rule of legacyRules) if (navigationOnly(rule) && ruleBinding(rule)) {
+          const boundary = nextScheduleAt(rule.compiledSchedule, now, rule.clock);
           if (boundary != null && boundary <= target)
             for (const visit of legacyVisits.values()) {
               visit.navigationRules.delete(rule.id);
@@ -794,7 +1201,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
         }
         if (label) boundaries?.push(label);
       };
-      for (const rule of rules) if (rule.enabled) {
+      for (const rule of rules) if (rule.enabled || rule.classicPolicy) {
         consider(scheduleBoundary(rule, rule.compiledSchedule, 'nextSchedule'), onEvent && `${rule.name}: schedule boundary`);
         if (rule.countSchedule !== rule.compiledSchedule) consider(scheduleBoundary(rule, rule.countSchedule, 'nextCountSchedule'), onEvent && `${rule.name}: selected day boundary`);
       }
@@ -803,9 +1210,12 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       for (const site of sites.values()) {
         consider(site.lockdownUntil);
         consider(site.overrideUntil);
+        consider(site.minBlockUntil);
         consider(site.nextWarning);
         if (site.wait?.stage === 'waiting' && waitReady(site)) consider(Math.ceil(site.wait.end), onEvent && `${site.name}: wait elapsed`);
         if (site.legacyEntries.length) for (const tab of site.tabs.values()) {
+          consider(tab.admissionUntil,onEvent && `${site.name}: tab admission expired`);
+          consider(tab.checkAt,onEvent && `${site.name}: delayed block check`);
           if (tab.legacyWait?.stage === 'waiting' && waitReady(site, tab)) consider(Math.ceil(tab.legacyWait.end),onEvent && `${site.name}: tab entry wait elapsed`);
         }
         if (site.state === 'allowed') for (const rule of site.rules) {
@@ -817,18 +1227,25 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       const elapsed = next - now;
       // A newly observed, not-yet-gated matching document also pauses a wait
       // that was already running for another tab in the same website.
-      if (requireGate) for (const site of sites.values()) {
+      if (requireGate || physicalPreview) for (const site of sites.values()) {
         if (site.wait?.stage === 'waiting' && !waitReady(site)) site.wait.end += elapsed;
         if (site.legacyEntries.length) for (const tab of site.tabs.values()) {
           if (tab.legacyWait?.stage === 'waiting' && !waitReady(site, tab)) tab.legacyWait.end += elapsed;
         }
       }
       for (const {rule, counted, earning} of rates) rule.budget.advance(now, elapsed, counted, earning);
-      for (const stat of statistics.values()) if (stat.rule.members.some(id => {
-        const site = sites.get(id);
-        return (site?.state === 'allowed' || site?.response?.action === 'filter') && site.requestedFor(stat.rule);
-      })) stat.total += elapsed;
-      for (const site of sites.values()) if (site.state === 'allowed') {
+      for (const stat of statistics.values()) {
+        if (stat.rule.legacySet && ignoreClassicJump) continue;
+        if (stat.rule.classicPolicy) {
+          for (const id of stat.rule.members) stat.total += elapsed * sites.get(id).accountingRate(stat.rule);
+        } else stat.total += elapsed * nativeRate(stat.rule,true);
+      }
+      for (const site of sites.values()) {
+        if (site.classicPolicy) {
+          if (!ignoreClassicJump) site.counted += elapsed * site.accountingRate(site.rules[0]);
+          continue;
+        }
+        if (site.state !== 'allowed') continue;
         if (site.requested) site.counted += elapsed;
         for (const rule of site.rules) if (rule.kind === 'repeat' && rule.active && rule.interval > 0 && site.requestedFor(rule)) {
           const counted = site.repeats.get(rule.id) + elapsed;
@@ -871,8 +1288,11 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       settleAll();
     }
     const elapsedTarget = now + elapsed;
+    const jump = nonnegative(general.ignoreJumpSecs)*1000;
+    ignoreClassicJump = jump > 0 && elapsed > jump;
     if (!idle || !elapsed) {
       advance(elapsedTarget);
+      ignoreClassicJump = false;
       clockOffset = new Date(wallTime(clock, now)).getTimezoneOffset();
       return;
     }
@@ -891,6 +1311,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       updateActivity(site);
     }
     settleAll();
+    ignoreClassicJump = false;
     clockOffset = new Date(wallTime(clock, now)).getTimezoneOffset();
   }
 
@@ -899,24 +1320,30 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     if (!legacyRules.length) return;
     const opener = legacyVisits.get(openerTabId);
     legacyVisits.set(tabId, {host:opener?.host ?? '',done:new Set(opener?.done),navigation:0,
-      navigationRules:new Map(),navigationCandidates:new Map(),observedAddress:false});
+      admission:opener?.admission ? {...opener.admission} : null,navigationRules:new Map(),navigationCandidates:new Map(),observedAddress:false});
   }
 
   function observeVisit(id, url, {navigation, navigate=false, gated=false, navigationObligations, matchingSites, pendingSites=[], navigationIntervals} = {}) {
-    if (url?.startsWith('view-source:')) url = url.slice(12);
+    url = cleanClassicURL(url);
     const prior = legacyVisits.get(id);
     // Match Classic's quick exits, including its own blocking pages and
     // optional documentation exemption. Other blockable schemes are real
     // departures even when URL.hostname is empty (file:, about:).
     const exempt = url === 'about:blank' || !/^(http|file|about|moz-extension)/i.test(url) ||
       extensionURL && ['blocked.html','delayed.html','password.html','website/gate.html'].some(page => url.startsWith(extensionURL + page)) ||
-      config.legacy?.options?.allowLBWebsite !== false && url.startsWith('https://www.proginosko.com/leechblock/');
+      general.allowLBWebsite !== false && url.startsWith('https://www.proginosko.com/leechblock/');
     const host = exempt ? prior?.host ?? '' : legacyEntryHost(url);
     let visit = prior;
     if (!visit || host !== visit.host) {
       visit = {host,done:new Set(),navigation:prior?.navigation ?? 0,navigationRules:new Map(),
-        navigationCandidates:new Map(),observedAddress:prior?.observedAddress ?? false};
+        admission:prior?.admission ?? null,navigationCandidates:new Map(),observedAddress:prior?.observedAddress ?? false};
       legacyVisits.set(id,visit);
+    }
+    if (!exempt && visit.admission) {
+      const {host,path} = admissionTarget(url);
+      const admission = visit.admission;
+      if (admission.host != null && admission.host !== host || admission.path != null && admission.path !== path ||
+          admission.until != null && admission.until <= now) visit.admission = null;
     }
     // The first real address after Firefox's restore placeholder may be a
     // gate, but only a real navigation (or an older, untyped restored gate)
@@ -935,11 +1362,16 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       visit.navigationCandidates.clear();
       visit.navigationTarget = url;
       for (const rule of legacyRules) {
-        if (rule.legacyActiveBlock || !rule.active || visit.done.has(rule.id)) continue;
+        if (!navigationTracked(rule) || !ruleBinding(rule) || visit.done.has(rule.id) ||
+            visit.admission?.ruleId===rule.id && (visit.admission.until == null || visit.admission.until > now)) continue;
         // Discovery may replay a commit long after its actual schedule
         // interval. Require the same rule interval, even for late metadata.
-        if (navigationIntervals && (!navigationIntervals.has(rule.id) ||
-            navigationIntervals.get(rule.id) !== wallTime(clock,nextScheduleAt(rule.countSchedule,now,clock)))) continue;
+        if (navigationIntervals) {
+          if (!navigationIntervals.has(rule.id)) continue;
+          const expiry = navigationIntervals.get(rule.id);
+          if (rule.classicPolicy ? expiry != null && expiry <= wallTime(clock,now) :
+            expiry !== wallTime(clock,nextScheduleAt(rule.countSchedule,now,rule.clock))) continue;
+        }
         if (!navigated && Array.isArray(navigationObligations)) {
           const proof = navigationObligations.find(entry => Array.isArray(entry) && entry[0] === rule.id &&
             (entry[1] === null || Number.isFinite(entry[1]) && entry[1] > wallTime(clock, now)));
@@ -985,15 +1417,15 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     const owed = [];
     for (const rule of legacyRules) {
       const members = visit.navigationRules.get(rule.id);
-      if (rule.legacyActiveBlock || !rule.active || !members || visit.done.has(rule.id)) continue;
-      owed.push([rule.id,wallTime(clock,nextScheduleAt(rule.countSchedule,now,clock)),members.slice()]);
+      if (!navigationOnly(rule) || !ruleBinding(rule) || !members || visit.done.has(rule.id)) continue;
+      owed.push([rule.id,rule.classicPolicy ? protectionEnd(rule.id) : wallTime(clock,nextScheduleAt(rule.countSchedule,now,rule.clock)),members.slice()]);
     }
     return owed;
   }
 
   // Preview's implicit "main" tabs represent independent website visits,
   // while explicit browser tab IDs can move between website memberships.
-  const visitKey = (id, tab) => id === 'main' ? (tab.legacyVisitId ??= Symbol()) : id;
+  const visitKey = (id, tab) => id === 'main' && !physicalPreview ? (tab.legacyVisitId ??= Symbol()) : id;
 
   function attachVisits() {
     if (!legacyRules.length) return;
@@ -1015,8 +1447,11 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     return false;
   }
 
-  function pruneVisits() {
-    for (const id of legacyVisits.keys()) if (!trackedTab(id)) legacyVisits.delete(id);
+  function pruneVisits(preserve) {
+    for (const [id,visit] of legacyVisits) {
+      if (preserve?.has(id) && !visit.observedAddress) continue;
+      if (!trackedTab(id)) legacyVisits.delete(id);
+    }
   }
 
   function observeBrowserVisits(browserTabs) {
@@ -1034,7 +1469,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     let key = tabId;
     let navigate = false;
     if (!browserObserved && legacyRules.length && action.type !== 'close') {
-      if (tabId === 'main') {
+      if (tabId === 'main' && !physicalPreview) {
         const tab = site.tabs.get(tabId);
         key = tab ? visitKey(tabId,tab) : Symbol();
       }
@@ -1055,6 +1490,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     }
     if (!browserObserved && legacyRules.length && action.type !== 'close') {
       const tab = site.tabs.get(tabId);
+      if (navigate && tab && action.loadedTime === undefined) tab.loadedTime = wallTime(clock,now);
       if (tab) observeVisit(key,tab.url,{navigate,matchingSites:tab.matched ? [site.id] : []});
     }
   }
@@ -1064,7 +1500,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     // matched tab and opening a replacement in that same sample must not
     // manufacture a new visit or cancel a focused wait.
     if (actions.some(action => !tabAction(action) || !sites.has(action.site))) throw new RangeError('Batch requires known-site tab actions.');
-    if (!browserTabs) pruneVisits();
+    if (!browserTabs) pruneVisits(new Set(actions.filter(action=>action.type==='open').map(action=>action.tab ?? 'main')));
     const changed = new Set();
     for (const action of actions) {
       const site = sites.get(action.site);
@@ -1076,6 +1512,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     attachVisits();
     for (const site of changed) updateActivity(site);
     settleAll();
+    if (onEvent) emit(`Visit: ${actions[0]?.type ?? 'activity'}`);
   }
 
   function apply(action) {
@@ -1098,7 +1535,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     if (!site) throw new RangeError(`Unknown preview site: ${action.site}`);
     const before = site.state;
     if (tabAction(action)) {
-      pruneVisits();
+      pruneVisits(action.type==='open' ? new Set([action.tab ?? 'main']) : null);
       mutateTab(site, action);
       pruneVisits();
       attachVisits();
@@ -1113,7 +1550,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
         if (site.wait?.stage === 'continue' && waitReady(site)) completeWait(site, now);
         else {
           const tab = tabForWait(site, action);
-          if (tab?.legacyWait?.stage === 'continue') completeLegacyWait(tab);
+          if (tab?.legacyWait?.stage === 'continue') completeLegacyWait(tab,now);
         }
         break;
       }
@@ -1121,14 +1558,28 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       case 'override': {
         const duration = Math.round(Number(action.minutes) * MINUTE);
         if (!(duration > 0 && Number.isFinite(now + duration))) throw new RangeError('Preview lockdown/override requires a positive finite duration.');
-        const field = action.type === 'lockdown' ? 'lockdownUntil' : 'overrideUntil';
-        site[field] = Math.max(site[field] ?? 0, now + duration);
+        const field = action.type === 'lockdown' ? 'localLockdownUntil' : 'localOverrideUntil';
+        if (action.type === 'lockdown' && site.classicPolicy) lockdowns.set(site.rules[0].id,Math.max(site.lockdownUntil ?? 0,now+duration));
+        else if (action.type === 'override' && site.classicPolicy) setOverride(wallTime(clock,now+duration));
+        else site[field] = Math.max(site[field] ?? 0, now + duration);
         break;
       }
-      case 'set-lockdown': site.lockdownUntil = Number.isFinite(action.until) && action.until > wallTime(clock, now) ? elapsedTime(clock, action.until) : null; break;
-      case 'cancel-lockdown': site.lockdownUntil = null; break;
-      case 'cancel-override': site.overrideUntil = null; break;
+      case 'set-lockdown':
+      case 'cancel-lockdown':
+        if (site.classicPolicy) setLockdowns([site.rules[0].id],action.until);
+        else site.localLockdownUntil = action.until > wallTime(clock,now) ? elapsedTime(clock,action.until) : null;
+        break;
+      case 'set-override':
+      case 'cancel-override':
+        if (site.classicPolicy) setOverride(action.until);
+        else site.localOverrideUntil = action.until > wallTime(clock,now) ? elapsedTime(clock,action.until) : null;
+        break;
       case 'password':
+        if (site.classicPolicy) {
+          const tab = action.tab == null ? site.tabs.get('main') ?? [...site.tabs.values()].find(t=>t.passwordAvailable) : site.tabs.get(action.tab);
+          if (tab?.passwordAvailable && (action.classicVerified === true || site.blockPassword && Array.isArray(action.proofs) && action.proofs.includes(site.blockPassword))) grantClassicAdmission(tab,site.rules[0],now);
+          break;
+        }
         if (canAdmitPassword(site, now) && Array.isArray(action.proofs) && action.proofs.includes(site.blockPassword)) {
           for (const rule of site.rules) if (hardRuleBinds(rule, now)) site.passwordRules.add(rule.id);
         }
@@ -1148,18 +1599,79 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     const rule = budgetRules.find(r => r.id === id && r.active);
     if (!rule) return false;
     if (action === 'discard-time') {
-      if (!rule.budget.discard(now)) return false;
+      if (!rule.budget.discard(now,Boolean(rule.classicPolicy && rule.members.some(siteId=>sites.get(siteId).accountingSuspended)))) return false;
     } else if (action === 'reset-rollover') rule.budget.resetRollover();
     else throw new RangeError('Unknown allowance command.');
     settleAll();
     return true;
   }
 
+  function setLockdowns(ids, until) {
+    for (const id of ids) if (ruleById.has(id)) {
+      if (until > wallTime(clock,now)) lockdowns.set(id,Math.max(lockdowns.get(id) ?? 0,elapsedTime(clock,until)));
+      else lockdowns.delete(id);
+    }
+    settleAll();
+    return true;
+  }
+
+  function normalizeOverridePeriod() {
+    const quota = nonnegative(general.orln), period = nonnegative(general.orlp);
+    // Disabling the quota must not erase usage that would still apply
+    // when it is re-enabled during the original period.
+    if (!quota || !period) return 0;
+    const shift = (Number(general.clockOffset)||0)*MINUTE;
+    const periodStart = (legacyFixedStart({period:period/60,classicClockShift:shift},clock.highWater) + shift)/1000;
+    if (periodStart !== overrideUsage.periodStart) {
+      overrideUsage.periodStart = periodStart;
+      overrideUsage.count = 0;
+    }
+    return quota;
+  }
+
+  function setOverride(until) {
+    const active = until > wallTime(clock,now);
+    const quota = normalizeOverridePeriod();
+    if (active && quota) {
+      if (overrideUsage.count >= quota) return false;
+      overrideUsage.count++;
+    }
+    overrideUsage.until = active ? until : null;
+    for (const site of sites.values()) site.localOverrideUntil = null;
+    settleAll();
+    return true;
+  }
+
+  function protectsSettings(id, atWall = wallTime(clock,now)) {
+    const rule = ruleById.get(id);
+    if (!rule?.enabled) return false;
+    const at = elapsedTime(clock,atWall);
+    if (lockdowns.get(id) > at) return true;
+    return rule.members.some(siteId=>{
+      const site = sites.get(siteId);
+      if (rule.classicPolicy && (site.minBlockUntil > at || site.lockdownUntil > at)) return true;
+      if (!rule.classicPolicy && site.localLockdownUntil > at) return true;
+      const earning = rule.budget?.earning(sites);
+      const available = rule.budget?.timeForBalance(now,0,earning);
+      const exhausted = Boolean(rule.budget && !site.accountingSuspended && (available == null || available > at));
+      if (rule.kind === 'repeat' || rule.kind === 'entry' && !rule.classicPolicy) return false;
+      return scheduleAt(bindingSchedule(rule,exhausted),at,rule.clock);
+    });
+  }
+
+  function protectionEnd(id) {
+    const rule = ruleById.get(id);
+    if (!rule?.enabled) return wallTime(clock,now);
+    const available = new Map();
+    if (rule.budget) available.set(rule.id,rule.budget.timeForBalance(now,0,rule.budget.earning(sites)));
+    return wallTime(clock,earliestClear(rule.members.map(siteId=>[sites.get(siteId),[rule]]),now,available,true,true));
+  }
+
   function restartStatistics(ids) {
     for (const id of ids) {
       const stat = statistics.get(id);
       if (stat) {
-        stat.start = wallTime(clock,now);
+        stat.start = wallTime(clock,now) + classicShift(stat.rule);
         stat.total = 0;
       }
     }
@@ -1173,9 +1685,12 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       clockOffset,
       budgets: Object.fromEntries(budgetRules.map(rule => [rule.id, rule.budget.checkpoint(now)])),
       statistics: Object.fromEntries([...statistics].map(([id,{start,total}]) => [id,{start,total}])),
+      overrideUsage:{...overrideUsage},
+      lockdowns:Object.fromEntries(lockdowns),
       sites: Object.fromEntries([...sites].map(([id, site]) => [id, {
         repeats: Object.fromEntries([...site.repeats].map(([ruleId, counted]) => [ruleId, {counted, due: site.repeatObligations.has(ruleId)}])),
-        lockdownUntil: site.lockdownUntil, overrideUntil: site.overrideUntil,
+        lockdownUntil:site.localLockdownUntil, overrideUntil:site.localOverrideUntil,
+        ...(site.classicPolicy ? {minBlockUntil:site.minBlockUntil,accountingSuspended:site.accountingSuspended} : {}),
       }])),
     };
   }
@@ -1196,7 +1711,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       const sameMatch = sameSelector(previous,site);
       for (const [tabId, tab] of previous.tabs) {
         const {legacyVisit,legacyWait,warning,...copy} = tab;
-        if (!sameMatch) copy.visitPending = copy.waitPending = false;
+        if (!sameMatch) {copy.visitPending = copy.waitPending = false; copy.classicMatch = null;}
         updateTab(site, copy, {});
         site.tabs.set(tabId, copy);
       }
@@ -1212,7 +1727,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
           samePasswordPolicy(previous.rules.find(old => old.id === rule.id),rule)) site.passwordRules.add(rule.id);
       }
       for (const rule of site.rules) {
-        if (rule.kind !== 'entry' || rule.legacyEntry || previous.visitEntry && !previous.entryDone.has(rule.id)) continue;
+        if (rule.kind !== 'entry' || visitRule(rule) || previous.visitEntry && !previous.entryDone.has(rule.id)) continue;
         if (sameEntry(previous.rules.find(r => r.id === rule.id),rule)) site.entryDone.add(rule.id);
       }
     }
@@ -1241,11 +1756,12 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     get time() { return wallTime(clock, now); },
     advanceTo, apply, applyAll, createTab, snapshot, nextAccessTime, waitMayDelayAccess, navigationObligations,
     checkpoint: checkpointNow,
-    allowanceCommand, restartStatistics,
+    allowanceCommand, restartStatistics, setLockdowns, setOverride, protectsSettings, protectionEnd,
+    overrideActive: () => overrideUsage.until > wallTime(clock,now),
     seeds: () => Object.fromEntries(budgetRules.map(rule => [rule.id, rule.budget.seed(now)])),
     reconfigure(nextConfig, convertedCheckpoint = checkpointNow()) {
       if (convertedCheckpoint.time !== wallTime(clock, now) || (convertedCheckpoint.elapsedTime ?? convertedCheckpoint.time) !== now) throw new RangeError('Configuration swap requires current accounting.');
-      return buildEngine(nextConfig, {start: wallTime(clock, now), checkpoint: convertedCheckpoint, liveSites: sites, liveLegacyVisits: legacyVisits, liveRules: rules, requireGate, extensionURL});
+      return buildEngine(nextConfig, {start: wallTime(clock, now), checkpoint: convertedCheckpoint, liveSites: sites, liveLegacyVisits: legacyVisits, liveRules: rules, requireGate, extensionURL, physicalPreview});
     },
   };
 }
@@ -1261,11 +1777,77 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
  * Without a scheduled-budget seed, the balance starts at zero and waits for
  * grants; clean starts for other methods have one base allowance.
  */
-export function simulate(config, {start, seeds = {}, checkpoint, actions = []}) {
+export function simulate(config, {start, seeds = {}, checkpoint, actions = [], visitSite, syntheticSites = []}) {
   const timeline = [];
-  const engine = buildEngine(config, {start, seeds, checkpoint, onEvent: event => timeline.push(event)});
+  config = compileInstalledRules(config);
+  const physicalPreview = visitSite != null;
+  const ordered = [...config.sites].sort((a,b)=>(a.classicPolicy?.set ?? Infinity)-(b.classicPolicy?.set ?? Infinity));
+  function record(row) {
+    if (physicalPreview) {
+      const matched = ordered.filter(site=>row.sites[site.id].matchedTabCount);
+      const gates = ordered.flatMap(site=>{
+        const view = row.sites[site.id], tab = view.tabs.find(t=>t.id==='main');
+        const response = site.classicPolicy ? tab?.response ?? (!tab && view.response?.action==='close' ? view.response : null) : view.response;
+        const rank = effectRank(site,response,tab?.state);
+        return (tab?.matched || !tab && response?.action==='close') && rank < Infinity ? [{site,rank}] : [];
+      }).sort((a,b)=>a.rank-b.rank);
+      const first = gates[0]?.site ?? matched.find(site=>site.id===visitSite) ?? matched[0] ?? ordered.find(site=>site.id===visitSite);
+      row.visit = {id:first?.id ?? null, nextTime:gates[0]?.rank < 5 ?
+        engine.nextAccessTime([...new Set([...matched.map(site=>site.id),first.id])]) : null};
+    }
+    timeline.push(row);
+  }
+  const engine = buildEngine(config, {start, seeds, checkpoint, physicalPreview, onEvent:record});
   const initial = engine.time;
-  timeline.push({time: initial, label: 'Starting snapshot', sites: engine.snapshot()});
-  for (const action of actions) engine.apply(action);
-  return {start: initial, end: engine.time, sites: timeline.at(-1).sites, timeline};
+  record({time: initial, label: 'Starting snapshot', sites: engine.snapshot()});
+  const physicalTabs = new Map();
+  for (const action of actions) {
+    if (!physicalPreview) {
+      engine.apply(action);
+      continue;
+    }
+    const id = action.tab ?? 'main';
+    if (['open','activity','close'].includes(action.type)) {
+      const old = physicalTabs.get(id);
+      const view = timeline.at(-1).sites;
+      if (action.type !== 'open' && !old) continue;
+      // Explicit URLs sample every installed selector; an abstract preview
+      // without a URL models only the selected site and supplied peers.
+      const url = action.url ?? old?.url ?? '';
+      const members = action.type === 'close' ? [] : url ? ordered.map(site=>site.id) :
+        ordered.filter(site=>site.id===visitSite || syntheticSites.includes(site.id)).map(site=>site.id);
+      const navigate = action.type === 'open' || url !== old?.url;
+      const current = {...old,...action,id,url,members,navigate,loadedTime:navigate ? engine.time : old?.loadedTime};
+      if (url !== old?.url) for (const field of ['title','text','referrer']) current[field] = action[field] ?? '';
+      if (action.type === 'close') physicalTabs.delete(id);
+      else {
+        if (!old) engine.createTab(id,action.openerTab);
+        physicalTabs.set(id,current);
+      }
+      const batch = [];
+      for (const site of ordered) {
+        const exists = view[site.id].tabs.some(tab=>tab.id===id);
+        if (members.includes(site.id)) {
+          if (!exists && action.type !== 'open' && !navigate && old?.members.includes(site.id)) continue;
+          batch.push({...(exists ? action : current),site:site.id,url,loadedTime:current.loadedTime,tab:id,type:exists?'activity':'open'});
+        } else if (exists) batch.push({type:'close',site:site.id,tab:id});
+      }
+      engine.applyAll(batch,[...physicalTabs.values()]);
+      for (const tab of physicalTabs.values()) tab.navigate = false;
+    } else if (['click','continue','password'].includes(action.type)) {
+      const views = timeline.at(-1).sites;
+      const candidates = ordered.filter(site=>{
+        const tab = views[site.id].tabs.find(t=>t.id===id);
+        return tab && (action.type==='password' ? tab.passwordAvailable ?? views[site.id].passwordAvailable :
+          action.type==='click' ? tab.state==='click' : tab.state==='continue');
+      });
+      const winner = timeline.at(-1).visit?.id;
+      for (const site of candidates) {
+        if (site.classicPolicy && site.id!==winner || action.type==='password' && site.id!==winner) continue;
+        engine.apply({...action,site:site.id,tab:id,classicVerified:action.classicVerifiedSites?.includes(site.id) === true});
+      }
+    } else if (action.type === 'advance' || action.type === 'suspend' || action.type === 'resume' || config.sites.some(site=>site.id===action.site)) engine.apply(action);
+  }
+  const final = timeline.at(-1);
+  return {start:initial,end:engine.time,sites:final.sites,timeline,...(physicalPreview ? {visit:final.visit} : {})};
 }

@@ -1,3 +1,92 @@
+import '../common.js';
+
+const {PARSE_URL, LEECHBLOCK_URL, getRegExpSites} = globalThis.LeechBlockLegacy;
+const classicRegexCache = new Map();
+function classicRegex(source, flags = 'i') {
+  if (!source) return null;
+  const key = `${flags}:${source}`;
+  if (!classicRegexCache.has(key)) {
+    if (classicRegexCache.size >= 2048) classicRegexCache.clear();
+    classicRegexCache.set(key, new RegExp(source, flags));
+  }
+  return classicRegexCache.get(key);
+}
+
+// Reader View and View Source are matched against their underlying page.
+// Keep the actual tab address outside this matcher for navigation/restoration.
+export function cleanClassicURL(url) {
+  if (typeof url !== 'string') return url;
+  if (url.startsWith('view-source:')) url=url.slice(12);
+  if (url.startsWith('about:reader?')) {
+    const article=new URL(url).searchParams.get('url');
+    if (article && /^https?:\/\//i.test(article)) return article;
+  }
+  return url;
+}
+
+function classicTarget(url, ignoreHash) {
+  const parts = PARSE_URL.exec(url);
+  if (!parts) return null;
+  return parts[1] + (parts[8] || '') + (parts[9] && (!ignoreHash || parts[9].startsWith('#!')) ? parts[9] : '');
+}
+
+function legacyTarget(site, url) {
+  url=cleanClassicURL(url);
+  return typeof url !== 'string' || site.legacyAllowLBWebsite !== false && url.startsWith(LEECHBLOCK_URL)
+    ? null : classicTarget(url,site.ignoreHash);
+}
+
+const legacyPatternCache = new Map();
+function legacyPattern(site, pattern, url) {
+  const key = `${!!site.matchSubdomains}:${pattern}`;
+  if (!legacyPatternCache.has(key)) {
+    const expression = getRegExpSites(pattern, !!site.matchSubdomains).block;
+    if (legacyPatternCache.size >= 2048) legacyPatternCache.clear();
+    legacyPatternCache.set(key, classicRegex(expression));
+  }
+  return !!legacyPatternCache.get(key)?.test(url);
+}
+
+// The compiled list is authoritative, including the snapshot of a hosted
+// list. A custom expression replaces just its respective compiled expression.
+// Classic distinguishes blocking from accounting: keywords, documentation
+// exemptions and active-tab scope do not exclude use from the lifetime total
+// or allowance, and an explicitly allowed URL only counts if it would
+// otherwise match the set.
+export function classicPageMatch(site, page, {ignoreKeywords=false,ignoreReferrer=false,referrerMatch}={}) {
+  const policy = site.classicPolicy;
+  const url = cleanClassicURL(page.url);
+  const empty = {block:false,count:false,countOnly:false,keyword:null};
+  if (typeof url !== 'string' || !/^(http|file|about|moz-extension)/i.test(url) || url === 'about:blank') return empty;
+  const target = classicTarget(url, policy.ignoreHash);
+  const blockRE = classicRegex(policy.regexpBlock || policy.blockRE);
+  const allowRE = classicRegex(policy.regexpAllow || policy.allowRE);
+  const referRE = classicRegex(policy.referRE);
+  const keywordRE = classicRegex(policy.regexpKeyword || policy.keywordRE,'iu');
+  const blockedURL = !!blockRE?.test(target);
+  const allowedURL = !!allowRE?.test(target);
+  const referred = !!referRE && (referrerMatch ?? (!ignoreReferrer && referRE.test(page.referrer ?? '')));
+  const positive = policy.allowRefers ? blockedURL && !referred : blockedURL || referred;
+  const matchedURL = positive && !allowedURL;
+  const countOnly = positive && allowedURL && policy.countAllowed;
+  const count = /^(http|file)/i.test(url) && (matchedURL || countOnly);
+  const result = {block:false,count:!!count,countOnly:!!countOnly,keyword:null};
+
+  if (policy.general.allowLBWebsite && url.startsWith(LEECHBLOCK_URL)) return {...result,countOnly:false};
+  const internal = /^about:(addons|support|profiles|debugging)/i.exec(target);
+  const internalMatch = internal && {
+    addons:policy.prevAddons,support:policy.prevSupport,profiles:policy.prevProfiles,debugging:policy.prevDebugging,
+  }[internal[1].toLowerCase()];
+  if (countOnly || !internalMatch && !matchedURL) return result;
+  if (referRE && policy.allowRefers && page.beforeNav) return result;
+  if (!internal && keywordRE && !ignoreKeywords) {
+    if (page.beforeNav || page.metadataUnknown) return result;
+    result.keyword = keywordRE.exec((page.title || '') + (policy.titleOnly ? '' : `\n${page.text || ''}`))?.[0] ?? null;
+    result.block = policy.allowKeywords ? result.keyword === null : result.keyword !== null;
+  } else result.block = true;
+  return result;
+}
+
 const patternParts = /^(?:(https?|\*):\/\/)?([a-z0-9*-]+(?:\.[a-z0-9*-]+)*)(?::(\d+))?([/?#].*)?$/i;
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const present = value => typeof value === 'string' && value.trim() !== '';
@@ -5,10 +94,6 @@ const list = value => Array.isArray(value) ? value : [];
 const some = (local, remote, test) => list(local).some(test) || list(remote).some(test);
 const hasEntries = (local, remote) => list(local).length > 0 || list(remote).length > 0;
 
-// Production registers the classic URL compiler through its migration
-// adapter. The isolated preview does not load the extension's classic files.
-let legacyMatcher;
-export function registerLegacyMatcher(matcher) { legacyMatcher = matcher; }
 
 function parsePattern(text) {
   if (!present(text) || /\s/.test(text)) return null;
@@ -80,9 +165,9 @@ const activeSnapshot = site => present(site.remoteURL) && site.remoteURL === sit
 
 /** Evaluate only synthetic page metadata; no requests to pages are made. */
 export function matchesPage(site, page) {
+  if (site.classicPolicy) return classicPageMatch(site,page).block;
   const legacy = site.legacyMatch === true;
-  if (legacy && !legacyMatcher) throw Error('The legacy URL matcher has not been initialized.');
-  const url = legacy ? legacyMatcher.url(site, page.url) : webURL(page.url);
+  const url = legacy ? legacyTarget(site,page.url) : webURL(page.url);
   if (!url) return false;
   const remote = activeSnapshot(site);
   const blockRE = present(site.regexBlock) ? regex(site.regexBlock) : null;
@@ -90,13 +175,13 @@ export function matchesPage(site, page) {
   if (present(site.regexBlock) && !blockRE || present(site.regexAllow) && !allowRE) return false;
 
   // A custom regex replaces the generated regex for its respective list.
-  const pageMatches = pattern => legacy ? legacyMatcher.pattern(site, pattern, url) : matchesPattern(pattern, url);
+  const pageMatches = pattern => legacy ? legacyPattern(site, pattern, url) : matchesPattern(pattern, url);
   const target = legacy ? url : url.href;
   if (allowRE ? allowRE.test(target) : some(site.exceptions, remote.remoteExceptions, pageMatches)) return false;
   const block = blockRE ? blockRE.test(target) : some(site.patterns, remote.remotePatterns, pageMatches);
-  const referrer = legacy ? legacyMatcher.url(site, page.referrer) : webURL(page.referrer);
+  const referrer = legacy ? legacyTarget(site,page.referrer) : webURL(page.referrer);
   const refer = referrer && some(site.referrers, remote.remoteReferrers, pattern =>
-    legacy ? legacyMatcher.pattern(site, pattern, referrer) : matchesPattern(pattern, referrer));
+    legacy ? legacyPattern(site, pattern, referrer) : matchesPattern(pattern, referrer));
   // Referrers can independently target a page, or exempt an otherwise targeted page.
   if (!(site.referrerMode === 'allow' ? block && !refer : block || refer)) return false;
   if (!hasEntries(site.keywords, remote.remoteKeywords)) return true;

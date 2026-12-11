@@ -222,6 +222,43 @@ for (const pause of [false,true]) test(`a slow tab scan counts audible time${pau
   assert.equal(live.checkpoint().budgets.usage.spent,(pause?7:8)*1000);
 });
 
+test('an observed audible tab is physically blocked at its deadline before a stalled discovery returns',async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  const cfg=config([rule('usage','budget',{method:'fixed',period:60,amount:2/60})]);
+  cfg.sites[0].basis='audio';
+  const f=clockFixture(time('10:00'),['https://usage.example/']);
+  f.tabs.get(1).audible=true;
+  const paused=[];
+  f.browser.tabs.sendMessage=async(id,message)=>{
+    if (message.type==='website-pause-media') paused.push(id);
+  };
+  const live=createEnforcement(f.browser,{...f.options,sleepCutoffMs:5000,tickMs:1000});
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const query=f.browser.tabs.query;
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  let first=true;
+  f.browser.tabs.query=async()=>{
+    const snapshot=await query();
+    if (first) { first=false; entered.resolve(); await release.promise; }
+    return snapshot;
+  };
+  const scanning=live.flush();
+  await entered.promise;
+  try {
+    for (let i=0;i<8;i++) {
+      f.step(1000);
+      t.mock.timers.tick(1000);
+      await new Promise(setImmediate);
+    }
+    assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'));
+    assert.deepEqual(paused,[1]);
+    assert.equal(live.checkpoint().budgets.usage.spent,2000);
+  } finally { release.resolve(); }
+  await scanning;
+  assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'),'stale tab snapshot cannot undo the physical gate');
+});
+
 test('slow scans charge heartbeats on the correct side of a tab navigating away',async t=>{
   t.mock.timers.enable({apis:['setInterval']});
   const cfg=config([rule('usage','budget',{method:'fixed',period:60,amount:10})]);

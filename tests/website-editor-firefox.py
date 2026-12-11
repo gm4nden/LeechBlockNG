@@ -22,7 +22,9 @@ def backup(name='Alpha', domain='alpha.example'):
 
 
 def nav(w, name):
-    w.b.find_element(By.XPATH, f"//button[.//span[@class='name' and text()='{name}']]").click()
+    # A background settings update may replace the sidebar between lookup and click.
+    until(lambda: w.b.find_element(By.XPATH, f"//button[.//span[@class='name' and text()='{name}']]").click() is None,
+          f'could not open {name}')
 
 
 def fill(w, selector, value):
@@ -43,6 +45,74 @@ def save(w, revision):
     w.click('#save')
     until(lambda: f'Saved version {revision}' in w.text('#notice'), 'draft was not saved')
     return w.op('load')['workspace']['config']
+
+
+def advanced_preview(w):
+    w.settings()
+    raw = json.loads(backup())
+    raw.update(numSets='3',
+               setName2='Short alternative', sites2='alpha.example', limitMins2='7', limitPeriod2='7200',
+               closeTab2=True, activeBlock2=True,
+               setName3='Restricted path', regexpBlock3=r'^https://alpha\.example/restricted',
+               times3='0000-2400', days3=127, activeBlock3=True)
+    candidate = w.op('inspect-import', text=json.dumps(raw))
+    w.op('accept-import', candidate=candidate['candidate'])
+    w.op('commit', base=0, draft=candidate['config'], importId=candidate['candidate'])
+    loaded = w.settings()
+    before_tabs = w.physical()
+    before_usage = loaded['checkpoint']['budgets']
+
+    # Associated block sets are discoverable both from the website and as
+    # advanced entries, without a second everyday website added by projection.
+    nav(w, 'Alpha')
+    assert 'Associated advanced restrictions' in w.text('#content')
+    assert 'Short alternative' in w.text('#content')
+    website_group = w.b.find_element(By.XPATH, "//section[h2='Websites']")
+    assert [item.text for item in website_group.find_elements(By.CSS_SELECTOR, '.navitem')] == ['Alpha']
+    w.button('Short alternative')
+    assert 'Advanced restriction' in w.text('#content')
+    assert 'Open classic advanced settings' in w.text('#content')
+    assert not w.css('#domains').is_displayed(), 'runtime projection should not be editable as an everyday website'
+
+    nav(w, 'Alpha')
+    w.button('Preview')
+    w.click('[data-preview-control="advance-10m"]')
+    assert 'Blocked' in w.text('.preview-gate-title')
+    assert 'Short alternative' in w.text('.preview-gate')
+    w.click('[data-preview-detail="rule-details"] > summary')
+    results = w.b.find_elements(By.CSS_SELECTOR, '.preview-result')
+    assert len(results)==2
+    for result in results:
+        assert 'Blocked' in result.text and 'Short alternative' in result.text
+
+    # A custom expression has no whole-website archive association. Testing
+    # a specific address nevertheless evaluates its independent native rule.
+    nav(w, 'Restricted path')
+    assert 'Advanced restriction' in w.text('#content')
+    w.button('Preview')
+    assert 'blocked' in w.text('.preview-gate-title').lower()
+    assert 'Restricted path' in w.text('.preview-gate-title')
+    nav(w, 'Alpha')
+    w.button('Preview')
+    w.css('[data-preview-control="scenario"] option[value="clean"]').click()
+    until(lambda:w.css('[data-preview-control="scenario"]').get_property('value')=='clean', 'fresh visit was not selected')
+    w.click('[data-preview-detail="page-test"] > summary')
+    fill(w, '[data-preview-control="page-url"]', 'https://alpha.example/ordinary')
+    w.click('[data-preview-control="page-test-submit"]')
+    assert 'Access allowed' in w.text('.preview-gate-title')
+    fill(w, '[data-preview-control="page-url"]', 'https://alpha.example/restricted')
+    w.click('[data-preview-control="page-test-submit"]')
+    assert 'blocked' in w.text('.preview-gate-title').lower()
+    assert 'Restricted path' in w.text('.preview-gate-title')
+    results = w.b.find_elements(By.CSS_SELECTOR, '.preview-result')
+    assert len(results)==2
+    assert all('Restricted path' in result.text and 'Blocked' in result.text for result in results)
+    assert not w.css('#draft-bar').is_displayed()
+    assert w.physical()==before_tabs, 'simulation opened, closed, or redirected a real tab'
+    after = w.op('load')
+    assert after['workspace']['revision']==loaded['workspace']['revision']
+    assert after['checkpoint']['budgets']==before_usage, 'preview spent real usage'
+    print('PASS associated and overlapping advanced restrictions appear in Preview without editing settings, spending real usage or opening a page.', flush=True)
 
 
 def editor_cases(w):
@@ -679,7 +749,7 @@ def recovery_cases(w, xpi):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firefox', required=True)
-    cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'classic-after-import': classic_after_website_import, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files}
+    cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'classic-after-import': classic_after_website_import, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files, 'advanced-preview': advanced_preview}
     parser.add_argument('--case', choices=[*cases, 'both', 'all'], default='all')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
