@@ -9,7 +9,7 @@ import {renderReview} from './review.mjs';
 import {renderProtection,list} from './protection.mjs';
 import {scheduleLabel} from './schedule-labels.mjs';
 import {element as el,button} from './controls.mjs';
-import {DAYS,SURFACES,initialClock,clockTime,dayNumber,timeValue,windowState,shared,changes,changeLockReason,settingsKey,protectionErrors,current,openStore,nextVersion,withCurrentAccess} from './workspace.mjs';
+import {DAYS,SURFACES,initialClock,clockTime,dayNumber,timeValue,windowState,shared,changes,changeLockReason,settingsKey,protectionErrors,current,openStore,nextVersion,withCurrentAccess,classicSetName,missingClassicSetPasswords} from './workspace.mjs';
 
 const $ = id => document.getElementById(id);
 const draftKey = 'leechblock-preview:draft:v1';
@@ -587,7 +587,7 @@ async function addGroup() {
 	draft.rules.push(rule); changed(); navigate('group',rule.id);
 }
 function renderHistory(root) {
-	const info=el('details',undefined,'context-note'); info.append(el('summary','What does History keep?'),el('p','Restore keeps the current settings challenge and existing website passwords. Versions do not store passwords, usage, visited URLs or clock changes. Nothing changes until you save.')); root.append(info);
+	const info=el('details',undefined,'context-note'); info.append(el('summary','What does History keep?'),el('p','Restore keeps the current settings challenge and existing website passwords. Versions do not store passwords, usage, visited URLs or clock changes. A restored Advanced password page may need a replacement set password. Nothing changes until you save.')); root.append(info);
 	if (base !== workspace.revision || needsImportReview()) {
 		const revision=workspace.revision, conflict=base!==revision;
 		const rebased=conflict?withCurrentAccess(draft,saved()):draft, card=el('section',undefined,'card'), diff=changes(saved(),rebased);
@@ -611,10 +611,22 @@ function renderHistory(root) {
 		card.append(head,list(v.summary));
 		const info=el('details'), summary=el('summary','Compare with this draft'); info.append(summary, diff.length ? list(diff.map(d => d.text)) : el('p','Matches the draft.')); card.append(info);
 		const restore=button('Restore as draft',async () => {
-			if(!await dialog(`Restore version ${v.revision} as a draft?`,list(diff.map(d => d.text)),'Restore draft')) return;
+			const box=el('div'), options=target.legacy?.options, missing=missingClassicSetPasswords(options);
+			box.append(list(diff.map(d => d.text)));
+			if(missing.length) box.append(el('p','Enter replacement passwords for the restored Advanced block sets. History does not have their passwords.'));
+			const inputs=missing.map(set=>{
+				const input=field(box,`${classicSetName(options['setName'+set],set)} · replacement set password`,'');
+				input.type='password'; input.autocomplete='new-password';
+				return input;
+			});
+			const accepted=await dialog(`Restore version ${v.revision} as a draft?`,box,'Restore draft');
+			const values=inputs.map(input=>{const value=input.value; input.value=''; return value;});
+			if(!accepted || values.some(value=>!value)) return;
 			if(!workspace || workspace.revision!==revision) {message('A newer version was saved or settings are locked. Review the restore again.',true);return;}
 			const reason=lockReason(diff); if(reason) {message(`Restore is locked. ${reason}`,true); return;}
-			try {await replaceDraft(target,revision); message('Version staged as a draft. Nothing changes until you save.');} catch(e) {visibleError(e);}
+			const restored=missing.length ? structuredClone(target) : target;
+			for(let i=0;i<missing.length;i++) restored.legacy.options['passwordSetSpec'+missing[i]]=values[i];
+			try {await replaceDraft(restored,revision); message('Version staged as a draft. Nothing changes until you save.');} catch(e) {visibleError(e);}
 		}); restore.disabled=!diff.length || !!lockReason(diff); card.append(restore); root.append(card);
 	}
 }

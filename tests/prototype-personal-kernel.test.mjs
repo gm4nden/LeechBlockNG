@@ -20,6 +20,7 @@ const budget = view => view.budgets[0];
 const classicOptions = fields => ({numSets: '1', timerId1: timerId, sites1: 'example.test', days1: Array(7).fill(true),
   activeBlock1: true, countFocus1: false, ...fields});
 const retainedClassic = fields => ({sites: [], rules: [], legacy: {sets: [1], options: classicOptions(fields)}});
+const delayedBlockURL = 'delayed.html?$S&$U';
 
 test('Preview does not regenerate inactive allowance on its own physical gate', () => {
   const config = {sites: [site('a')], rules: [rule('refill', 'a', {
@@ -170,6 +171,56 @@ for (const kind of ['entry','repeat']) test(`Preview completes a background-only
   assert.equal(run.sites.a.countedMinutes,(kind==='repeat' ? 11 : 5)/60);
 });
 
+test('a selected Preview gate keeps its surviving entry wait, not a newly active delay', () => {
+  const beforeBoundary = new Date(2026, 11, 7, 12, 59, 50).getTime();
+  const entry = {kind:'entry',seconds:60,requireFocus:true,autoStart:false,autoContinue:false};
+  const config = {
+    sites: [site('a',{tabScope:'background'})],
+    rules: [
+      rule('surviving','a',entry),
+      rule('expired','a',{...entry,schedule:[{days:[1],start:'00:00',end:'13:00'}]}),
+      rule('later','a',{...entry,seconds:180,schedule:[{days:[1],start:'13:00',end:'14:00'}]}),
+    ],
+  };
+  const run = simulate(config,{start:beforeBoundary,visitSite:'a',actions:[
+    {...open('a'),focused:false},{type:'activity',focused:true},{type:'click',site:'a'},
+    advance(10),advance(49),advance(1),advance(1),{type:'continue',site:'a'},
+  ]});
+  const visitAt = seconds => run.timeline.findLast(row => row.time === beforeBoundary + seconds*1000).visit;
+  assert.equal(visitAt(10).state,'waiting');
+  assert.equal(visitAt(10).waitSeconds,50);
+  assert.equal(visitAt(59).waitSeconds,1);
+  assert.equal(visitAt(60).state,'continue');
+  assert.equal(run.visit.state,'allowed');
+  assert.equal(run.visit.url,target);
+});
+
+test('Preview forecasts the actual hard opening when a selected background wait overlaps an active block', () => {
+  const selectedAt = new Date(2026, 11, 7, 13).getTime();
+  const opening = selectedAt + 120_000;
+  const config = {
+    sites: [site('background',{tabScope:'background'}),site('active',{tabScope:'active'})],
+    rules: [
+      rule('delay','background',{kind:'entry',seconds:90,requireFocus:true,autoStart:true,autoContinue:true}),
+      rule('background hours','background',{schedule:[{days:[1],start:'13:01',end:'14:00'}]}),
+      rule('active hours','active',{schedule:[{days:[1],start:'13:00',end:'13:02'}]}),
+    ],
+  };
+  const run = simulate(config,{start:selectedAt,visitSite:'active',actions:[
+    {...open('active'),focused:false},{type:'activity',focused:true},
+    advance(89),advance(1),advance(29),advance(1),
+  ]});
+  const row = seconds => run.timeline.findLast(item => item.time === selectedAt + seconds*1000);
+  assert.equal(row(0).visit.state,'blocked');
+  assert.equal(row(0).visit.nextTime,opening);
+  assert.equal(row(89).visit.nextTime,opening);
+  assert.equal(row(89).sites.background.waitSeconds,1);
+  assert.equal(row(90).sites.background.state,'allowed');
+  assert.equal(row(119).visit.state,'blocked');
+  assert.equal(run.visit.state,'allowed');
+  assert.equal(run.visit.url,target);
+});
+
 test('a focused Preview wait does not extend a background-only Close into the foreground', () => {
   const config = {
     sites: [site('a', {tabScope:'background',blockAction:'close'})],
@@ -227,6 +278,99 @@ test('Return forecasts only the entry requirement active at the hard opening', (
   assert.equal(run.visit.state,'click');
   entry.schedule = config.rules[0].schedule;
   assert.equal(replay(config,'hard',[open('hard')]).visit.departure.returnWait,undefined);
+});
+
+test('Return predicts the first Advanced response on the fresh document', () => {
+  for (const delaySet of [1, 2]) {
+    const filterSet = 3 - delaySet;
+    const id2 = '22222222-2222-4222-8222-222222222222';
+    const config = retainedClassic({numSets:'2',timerId2:id2,sites2:'example.test',days2:Array(7).fill(true),
+      activeBlock2:true,times1:'0000-2400',times2:'0000-2400',[`applyFilter${filterSet}`]:true,
+      [`blockURL${delaySet}`]:delayedBlockURL,[`delaySecs${delaySet}`]:'60',[`delayAllowMins${delaySet}`]:'5'});
+    config.legacy.sets.push(2);
+    config.sites.push(site('hard',{blockAction:'blank'}));
+    config.rules.push(rule('hours','hard',{schedule:[{days:[1],start:'13:00',end:'13:01'}]}));
+    const run = replay(config,'hard',[open('hard'),advance(30),{type:'return',site:'hard'}]);
+    const prediction = rowAt(run,0).visit.departure;
+    assert.equal(prediction.revisitTime,run.end);
+    assert.equal(run.visit.url,target);
+    if (delaySet === 1) {
+      assert.equal(run.visit.state,'waiting');
+      assert.equal(run.visit.waitSeconds,60);
+      assert.equal(prediction.returnWait.seconds,run.visit.waitSeconds);
+      assert.equal(prediction.returnWait.autoStart,true);
+    } else {
+      assert.equal(run.visit.response.action,'filter');
+      assert.equal(run.visit.waitSeconds,null);
+      assert.equal(prediction.returnWait,undefined);
+    }
+  }
+});
+
+test('Return grace can outlast the Advanced delay schedule', () => {
+  const config = retainedClassic({times1:'1301-1302',blockURL1:delayedBlockURL,
+    delaySecs1:'60',delayAllowMins1:'5',waitSecs1:'120'});
+  config.sites.push(site('hard',{blockAction:'blank'}));
+  config.rules.push(rule('hours','hard',{schedule:[{days:[1],start:'13:00',end:'13:01'}]}));
+  const run = replay(config,'hard',[open('hard'),advance(30),{type:'return',site:'hard'},advance(120)]);
+  const prediction = rowAt(run,0).visit.departure;
+  assert.equal(prediction.revisitTime,start + 30_000);
+  assert.equal(prediction.returnWait,undefined);
+  const returned = run.timeline.slice(run.timeline.findIndex(row=>row.label === 'Visit: return'));
+  assert.equal(returned[0].visit.url,target);
+  assert.equal(returned[0].time,prediction.revisitTime);
+  assert.ok(returned.every(row=>row.visit.state === 'allowed' && row.visit.waitSeconds == null));
+});
+
+test('a later gate can end the earlier Advanced wait’s load grace on Return', () => {
+  const config = retainedClassic({numSets:'2',timerId2:'22222222-2222-4222-8222-222222222222',
+    sites2:'example.test',days2:Array(7).fill(true),activeBlock2:true,
+    times1:'1301-1302',blockURL1:delayedBlockURL,waitSecs1:'120',delaySecs1:'10',delayAllowMins1:'5',
+    times2:'1301-1302',blockURL2:delayedBlockURL,delaySecs2:'60',delayAllowMins2:'5'});
+  config.legacy.sets.push(2);
+  config.sites.push(site('hard',{blockAction:'blank'}));
+  config.rules.push(rule('hours','hard',{schedule:[{days:[1],start:'13:00',end:'13:01'}]}));
+  const run = replay(config,'hard',[open('hard'),advance(30),{type:'return',site:'hard'}]);
+  const {revisitTime,returnWait} = rowAt(run,0).visit.departure;
+  assert.equal(run.end,revisitTime);
+  assert.equal(run.visit.state,'waiting');
+  assert.equal(run.visit.waitSeconds,10);
+  assert.equal(returnWait.seconds,run.visit.waitSeconds);
+});
+
+test('an expiring Return wait opens the page before Continue would be due', () => {
+  const config = overlappingWait({blockAction:'blank'});
+  Object.assign(config.rules[0],{schedule:[{days:[1],start:'14:00',end:'14:21'}]});
+  Object.assign(config.rules[1],{seconds:120,autoStart:true,autoContinue:false,schedule:[{days:[1],start:'14:21',end:'14:22'}]});
+  const at = new Date(2026,11,7,14,20).getTime();
+  const actions = [open('hard'),advance(60),{type:'return',site:'hard'},advance(59),advance(1)];
+  const run = simulate(config,{start:at,visitSite:'hard',actions});
+  const {revisitTime,returnWait} = run.timeline[1].visit.departure;
+  const returned = run.timeline.find(row=>row.label === 'Visit: return');
+  assert.equal(returned.time,revisitTime);
+  assert.equal(returned.visit.state,'waiting');
+  assert.equal(returned.visit.waitSeconds,returnWait.seconds);
+  assert.equal(returnWait.autoContinue,false);
+  assert.equal(run.timeline.findLast(row=>row.time === at + 119_000).visit.waitSeconds,61);
+  assert.equal(run.end,returnWait.scheduleChangeTime);
+  assert.equal(run.visit.state,'allowed');
+  assert.equal(run.visit.waitSeconds,null);
+});
+
+test('a title excluded from blocking still shows an Advanced timer and spends the allowance', () => {
+  const config = retainedClassic({sites1:'example.test ~News',titleOnly1:true,countFocus1:true,
+    limitMins1:'1',limitPeriod1:'3600',warnSecs:'30'});
+  const run = replay(config,classicSite,[{...open(classicSite),title:'Lesson'},advance(35),advance(25)]);
+  const {visit,sites} = rowAt(run,35), view = sites[classicSite], tab = view.tabs[0];
+  assert.equal(visit.state,'allowed');
+  assert.deepEqual(visit.profiles,[]);
+  assert.equal(Math.round(budget(view).balance * 60),25);
+  assert.equal(tab.timerSeconds,25);
+  assert.equal(tab.warning.seconds,25);
+  assert.equal(tab.warning.time,start + 60_000);
+  assert.equal(budget(run.sites[classicSite]).spent,1);
+  assert.equal(run.visit.state,'allowed','spending the allowance does not block the excluded title');
+  assert.equal(run.sites[classicSite].tabs[0].warning,null);
 });
 
 test('Preview matches and accounts for the redirect destination independently of the saved visit', () => {
@@ -330,7 +474,15 @@ test('a local file stays offsite after a custom retry deadline until the user re
 
 test('Preview groups identical retries without drifting off the timer or skipping a release', () => {
   const custom = outside+'lb-custom';
-  const config = retainedClassic({times1:'0000-2400',blockURL1:custom,reloadSecs1:'1'});
+  const graceTimer = '22222222-2222-4222-8222-222222222222', graceSite = legacySiteId(graceTimer);
+  const config = retainedClassic({numSets:'2',times1:'0000-2400',blockURL1:custom,reloadSecs1:'1',
+    timerId2:graceTimer,sites2:'other.test',times2:'0000-2400',days2:Array(7).fill(true),
+    activeBlock2:true,waitSecs2:'1',blockURL2:'blocked.html?$S&$U'});
+  config.legacy.sets.push(2);
+  const matching = replay(config,graceSite,[open(graceSite,'https://other.test/'),advance(.999),advance(.001)]);
+  assert.equal(rowAt(matching,.999).visit.state,'allowed');
+  assert.equal(rowAt(matching,1).visit.state,'blocked','a matching document keeps its exact grace deadline');
+
   const day = replay(config,classicSite,[open(classicSite),advance(86400)]);
   assert.equal(day.visit.url,custom);
   assert.equal(day.visit.departure.retryTime,start+86_401_000);

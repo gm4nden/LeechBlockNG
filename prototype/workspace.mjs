@@ -190,6 +190,17 @@ export function changes(old, draft) {
 	return out;
 }
 export const classicAccessFields = ['oa','ora','password','orp','orcode','hpp','prevPastePassword','accessCodeImage'];
+export const classicSetName = (name, set) => name?.trim() ? name : `Block Set ${set}`;
+export function missingClassicSetPasswords(options) {
+	const sets = [];
+	for (let set = 1; set <= Number(options?.numSets); set++) {
+		const mode = options[`passwordRequire${set}`];
+		if (!options[`closeTab${set}`] && !options[`applyFilter${set}`] && mode !== '1' && mode !== '2' &&
+			!options[`passwordSetSpec${set}`] &&
+			/^(?:\w+\/)?password\.html\?\$S&\$U$/.test(options[`blockURL${set}`])) sets.push(set);
+	}
+	return sets;
+}
 // With no access source this is a history snapshot. With a source it restores
 // settings without restoring the settings challenge or a retired site password.
 export function withCurrentAccess(config, active) {
@@ -214,9 +225,9 @@ export function withCurrentAccess(config, active) {
 			if (Object.hasOwn(live,key)) options[key]=live[key];
 		}
 		const byTimer=new Map();
-		for (const [k,id] of Object.entries(live)) if (/^timerId\d+$/.test(k) && id && live['passwordSetSpec'+k.slice(7)] !== undefined) byTimer.set(id,live['passwordSetSpec'+k.slice(7)]);
+		for (const [k,id] of Object.entries(live)) if (/^timerId\d+$/.test(k) && id && live['passwordSetSpec'+k.slice(7)] !== undefined) byTimer.set(id.toLowerCase(),live['passwordSetSpec'+k.slice(7)]);
 		for (const k of Object.keys(options)) if (/^passwordSetSpec\d+$/.test(k)) delete options[k];
-		for (const [k,id] of Object.entries(options)) if (/^timerId\d+$/.test(k) && byTimer.has(id)) options['passwordSetSpec'+k.slice(7)]=byTimer.get(id);
+		for (const [k,id] of Object.entries(options)) if (/^timerId\d+$/.test(k) && id && byTimer.has(id.toLowerCase())) options['passwordSetSpec'+k.slice(7)]=byTimer.get(id.toLowerCase());
 		config={...config,legacy:{...legacy,options}};
 	}
 	return {...config, sites, protection};

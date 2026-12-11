@@ -1,5 +1,5 @@
-import {changes,withCurrentAccess,classicClosedPeriods} from '../prototype/workspace.mjs';
-import {migrateLegacy,parseImport,exportSettings,validateConfig} from './migration.mjs';
+import {changes,withCurrentAccess,classicClosedPeriods,classicSetName,missingClassicSetPasswords} from '../prototype/workspace.mjs';
+import {migrateLegacy,parseImport,exportSettings,validateConfig,validateClassicZeroLimits} from './migration.mjs';
 import {createRepository} from './repository.mjs';
 import {createSyncTransfer} from './sync.mjs';
 import {createEnforcement} from './enforcement.mjs';
@@ -257,6 +257,7 @@ function classicDraft(current,previous,raw,compile,now) {
   // Resolve missing IDs before looking up usage; imported runtime data is
   // never a source of counters, even if a caller includes it in raw options.
   const input=Object.fromEntries(Object.entries(raw).filter(([key])=>!/^timedata\d+$/.test(key)));
+  validateClassicZeroLimits(previous,input);
   for(const key of ['sync','autoExportSync']) {
     if(!(key in input)) {
       // Physical Classic options turn sync off; keep the historical archive
@@ -434,7 +435,7 @@ export async function connectWebsite(browser,classic) {
   }
   function menuTargets() {
     const c=repo.config(),raw=c.legacy?.options ?? {};
-    return [...c.sites.map(s=>({id:s.id,name:s.name})),...(c.legacy?.sets ?? []).map(n=>({id:'classic:'+n,name:raw['setName'+n] || 'Block Set '+n}))];
+    return [...c.sites.map(s=>({id:s.id,name:s.name})),...(c.legacy?.sets ?? []).map(n=>({id:'classic:'+n,name:classicSetName(raw['setName'+n],n)}))];
   }
   function targets(actor) {
     repo.denyAccess(actor);
@@ -529,8 +530,24 @@ export async function connectWebsite(browser,classic) {
           if(!same(plan.config.legacy,msg.draft.legacy)) throw Error('Review changed classic settings through Import or the advanced editor.');
         }
         if(!same(repo.config().legacy,msg.draft.legacy) && !inspected) {
-          const history=repo.status(actor,true).workspace?.versions ?? [];
-          if(!history.some(v=>same(withCurrentAccess(v.config,repo.config()).legacy,msg.draft.legacy))) throw Error('Review changed classic settings through Import or the advanced editor.');
+          const history=repo.status(actor,true).workspace?.versions ?? [], submitted=msg.draft.legacy;
+          const matches=history.some(v=>{
+            const restored=withCurrentAccess(v.config,repo.config()).legacy;
+            if(same(restored,submitted)) return true;
+            if(!restored || !submitted?.options) return false;
+            const sets=missingClassicSetPasswords(restored.options);
+            if(!sets.length) return false;
+            // Only missing set passwords may differ from the History draft.
+            const options={...submitted.options};
+            for(const set of sets) {
+              const key='passwordSetSpec'+set;
+              if(typeof options[key]!=='string' || !options[key]) return false;
+              if(Object.hasOwn(restored.options,key)) options[key]=restored.options[key];
+              else delete options[key];
+            }
+            return same(restored,{...submitted,options});
+          });
+          if(!matches) throw Error('Review changed classic settings through Import or the advanced editor.');
         }
         const notices=inspected?plan.notices:undefined;
         const reply=await repo.commit({actor,base:msg.base,draft:msg.draft,imported:inspected,allowLossy:msg.allowLossy===true,notices});imported.delete(actor);previews.delete(actor);return importStatus(actor,reply);

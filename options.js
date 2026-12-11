@@ -29,6 +29,7 @@ var gSimplified = false;
 var gClockTimeOpts;
 var gWebsiteBase;
 var gAuthoredOptions = {};
+var gLegacyZeroLimits = new Map();
 var gSavingOptions = false;
 
 // Initialize form (with specified number of block sets)
@@ -451,7 +452,8 @@ function saveOptions(event) {
 			$("#alertBadTimes").dialog("open");
 			return false;
 		}
-		if (!checkPosNumberFormat(limitMins)) {
+		if (!checkPosNumberFormat(limitMins) ||
+			isLegacyZeroLimit(limitMins) && gLegacyZeroLimits.get(getElement(`timerId${set}`).value.toLowerCase()) !== limitMins) {
 			$("#tabs").tabs("option", "active", (set - 1));
 			$(`#limitMins${set}`).focus();
 			$("#alertBadTimeLimit").dialog("open");
@@ -733,6 +735,11 @@ function retrieveOptions() {
 
 	function onGot({ options, lockedSets, generalLocked, activeLockdownSets }) {
 		cleanOptions(options);
+		gLegacyZeroLimits.clear();
+		for (let set = 1; set <= +options.numSets; set++) {
+			const limit = options[`limitMins${set}`];
+			if (isLegacyZeroLimit(limit)) gLegacyZeroLimits.set(options[`timerId${set}`].toLowerCase(),limit);
+		}
 
 		// Initialize form
 		initForm(options["numSets"]);

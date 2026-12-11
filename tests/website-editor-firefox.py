@@ -164,6 +164,55 @@ def history_preview(w):
     print('PASS History Preview, snapshot refresh and Save agree on an archived shared break without changing the saved baseline.',flush=True)
 
 
+def history_password(w):
+    w.settings()
+    with ThreadingHTTPServer(('127.0.0.1',0),helpers['Media']) as server:
+        Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            host=f'127.0.0.1:{server.server_port}'
+            url=f'http://{host}/history-password'
+            first={'numSets':'1','sites1':'retained.example','timerId1':'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}
+            raw={**first,'numSets':'2','setName2':'Protected reading',
+                 'sites2':host+'/history-password','times2':'0000-2400','days2':127,
+                 'activeBlock2':True,'blockURL2':'password.html?$S&$U','passwordSetSpec2':'old-reading-password'}
+            inspected=w.op('inspect-import',text=json.dumps(raw))
+            approved=w.op('accept-import',candidate=inspected['candidate'])
+            w.op('commit',base=approved['base'],importId=approved['importId'],draft=inspected['config'])
+            w.tab(w.root+'options.html')
+            w.op('classic-save',base=1,options=first,allowLossy=True)
+            w.b.close()
+            w.edit()
+            w.settings()
+            nav(w,'General settings')
+            w.button('History')
+            w.b.find_element(By.XPATH,"//article[.//h3[text()='Version 1']]//button[text()='Restore as draft']").click()
+            w.click('#dialog-accept')
+            assert w.css('#confirm').is_displayed(), 'History staged a protected set without a replacement'
+            assert 'Protected reading' in w.text('#dialog-body')
+            replacement='replacement-reading-password'
+            fill(w,'#dialog-body input[type="password"]',replacement)
+            w.click('#dialog-accept')
+            until(lambda:'staged as a draft' in w.text('#notice'),'replacement did not stage a History draft')
+            assert w.op('status')['revision']==2
+            w.tab(url)
+            assert w.b.get_url()==url, 'staging the History draft installed the missing set'
+            w.b.close()
+            w.edit()
+            w.click('#save')
+            until(lambda:'Saved version 3' in w.text('#notice'),'History replacement did not save')
+            w.tab(url)
+            until(lambda:w.b.get_url().startswith(w.root+'website/gate.html#'),'saved replacement did not protect the restored site')
+            until(lambda:w.css('#password-input').is_displayed(),'restored gate did not ask for a password')
+            w.click('#password button')
+            until(lambda:'Password not accepted' in w.text('#notice'),'restored gate accepted a blank password')
+            fill(w,'#password-input',replacement)
+            w.click('#password button')
+            until(lambda:w.b.get_url()==url,'replacement password did not grant access')
+        finally:
+            server.shutdown()
+    print('PASS History requires a replacement for the deleted password gate and only activates it on Save.',flush=True)
+
+
 def editor_cases(w):
     w.settings()
     primary = w.b.current_window_handle
@@ -798,7 +847,7 @@ def recovery_cases(w, xpi):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firefox', required=True)
-    cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'classic-after-import': classic_after_website_import, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files, 'advanced-preview': advanced_preview, 'history-preview': history_preview}
+    cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'classic-after-import': classic_after_website_import, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files, 'advanced-preview': advanced_preview, 'history-preview': history_preview, 'history-password': history_password}
     parser.add_argument('--case', choices=[*cases, 'both', 'all'], default='all')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:

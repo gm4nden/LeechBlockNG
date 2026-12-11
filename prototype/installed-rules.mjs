@@ -1,7 +1,7 @@
 import '../common.js';
 
 const {GENERAL_OPTIONS, PER_SET_OPTIONS, MAX_SETS, getRegExpSites, getMinPeriods, cleanTimePeriods,
-  getTimePeriodStart, updateRolloverTime} = globalThis.LeechBlockLegacy;
+  getTimePeriodStart, isLegacyZeroLimit, updateRolloverTime} = globalThis.LeechBlockLegacy;
 const DERIVED = ['block','allow','refer','keyword'];
 const PAGE_FLAGS = ['prevOpts','prevGenOpts','prevAddons','prevSupport','prevProfiles','prevDebugging','prevOverride'];
 const compiled = new WeakMap();
@@ -41,10 +41,13 @@ function materialize(policy, name) {
   const prefixed = prefix => tokens.filter(token => token.startsWith(prefix)).map(token => token.slice(1));
   const basis = p.countAudio ? (p.countFocus ? 'focused-audio' : 'audio') : p.countFocus ? 'focused' : 'open';
   const delay = !p.closeTab && !p.applyFilter && /^(?:\w+\/)?delayed\.html\?\$S&\$U$/.test(p.blockURL);
-  const password = /^(?:\w+\/)?password\.html\?\$S&\$U$/.test(p.blockURL);
+  const passwordPage = /^(?:\w+\/)?password\.html\?\$S&\$U$/.test(p.blockURL);
+  // A password page without a saved credential stays blocked, including
+  // profiles that already saved a redacted History restore.
+  const password = passwordPage && (p.passwordRequire === '1' ? g.orp : p.passwordRequire === '2' ? g.password : p.passwordSetSpec);
   const blocked = /^(?:\w+\/)?blocked\.html\?\$S&\$U$/.test(p.blockURL);
   const blockAction = p.closeTab ? 'close' : p.applyFilter ? 'filter' : password ? 'password' :
-    blocked || delay ? 'block' : p.blockURL === 'about:blank' ? 'blank' : 'redirect';
+    blocked || delay || passwordPage ? 'block' : p.blockURL === 'about:blank' ? 'blank' : 'redirect';
   const site = {
     id:siteId, name, patterns:tokens.filter(token => !/^[+>~]/.test(token)), exceptions:prefixed('+'),
     basis, privacy:p.incogMode === '1' ? 'normal' : p.incogMode === '2' ? 'private' : 'any',
@@ -60,7 +63,7 @@ function materialize(policy, name) {
   if (blockAction === 'filter') Object.assign(site,{filter:p.filterName,mute:p.filterMute});
   if (positive(g.warnSecs) && (!g.warnImmediate || p.activeBlock)) site.warningSeconds = Number(g.warnSecs);
 
-  const hasBudget = positive(p.limitMins) && positive(p.limitPeriod);
+  const hasBudget = (positive(p.limitMins) || isLegacyZeroLimit(p.limitMins)) && positive(p.limitPeriod);
   const windows = cleanTimePeriods(p.times);
   const days = [0,1,2,3,4,5,6].filter(day => p.days[day]);
   const times = p.conjMode ? (hasBudget ? windows : '') : hasBudget && !windows ? '0000-2400' : windows;

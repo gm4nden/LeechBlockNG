@@ -86,8 +86,9 @@ class Media(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith('/navigation/'):
             self.navigation_requests.append(self.path)
-            if self.path=='/navigation/redirect':
-                self.send_response(302);self.send_header('Location','/navigation/landing');self.end_headers();return
+            if self.path in ('/navigation/redirect','/navigation/cross'):
+                landing='/navigation/landing' if self.path.endswith('/redirect') else f'http://localhost:{self.server.server_port}/navigation/landing'
+                self.send_response(302);self.send_header('Location',landing);self.end_headers();return
             if self.path=='/navigation/empty':
                 self.send_response(204);self.end_headers();return
             if delay:=self.reader_delays.get(self.path):
@@ -103,7 +104,10 @@ class Media(BaseHTTPRequestHandler):
             title='Different subject' if self.path.endswith('nonmatch') else 'Waitmarker article'
             data=f'<!doctype html><title>{title}</title><article><h1>{title}</h1>'.encode()+b'<p>A local article for this reading test. Each paragraph has enough text to be read in the simplified view.</p>'*12+b'</article>'
         else:data=self.page
-        self.send_response(200); self.send_header('Content-Type','text/html'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
+        try:
+            self.send_response(200); self.send_header('Content-Type','text/html'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
+        except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
+            if self.path!='/navigation/break': raise  # The test cancels this request before it gets a response.
     def log_message(self,*_): pass
 
 
@@ -206,23 +210,59 @@ def navigation(w,port):
     until(lambda:any(t['url']==base+'player' for t in w.physical()),'slow return never committed')
     print('PASS selecting and completing a background-only audio interruption; one return request over six seconds of scans.',flush=True)
 
+    def cap(c):
+        audio=site('capped',blockAction='redirect',redirectUrl=base+'break')
+        audio['basis']='audio'
+        c['sites']=[audio]
+        c['rules']=[rule('capped','budget',amount=0.1,method='fixed',period=120,offset=0,rollover=False)]
+    w.commit(cap)
+    w.tab(base+'capped')
+    w.click('#play');w.edit()
+    capped=until(lambda:next((t['id'] for t in w.physical() if t['url']==base+'capped' and t['audible']),None),
+                 'capped audio never started')
+    requested,release=Event(),Event()
+    replacing,resume=Event(),Event()
+    Media.navigation_requests.clear()
+    Media.reader_delays['/navigation/break']=(requested,release)
+    Media.reader_delays['/navigation/allowed']=(replacing,resume)
+    try:
+        for seconds in (72,76): w.reach(CLOCK+timedelta(seconds=seconds))
+        assert requested.wait(8),'the allowance did not redirect the playing tab'
+        until(lambda:any(t['id']==capped and t['url']==base+'capped' and not t['audible'] for t in w.physical()),
+              'the player was still audible while the break server withheld its response')
+        w.reach(CLOCK+timedelta(seconds=80))
+        w.api('await api.tabs.update(args[0],{url:args[1]});',capped,base+'allowed')
+        assert replacing.wait(8),'the replacement navigation was not started'
+        w.reach(CLOCK+timedelta(seconds=84))
+        assert Media.navigation_requests==['/navigation/break','/navigation/allowed'],Media.navigation_requests
+    finally:
+        resume.set();release.set()
+        Media.reader_delays.pop('/navigation/break')
+        Media.reader_delays.pop('/navigation/allowed')
+    until(lambda:any(t['id']==capped and t['url']==base+'allowed' for t in w.physical()),
+          'the fallback gate replaced the user navigation')
+    print('PASS a capped player falls silent before the redirect commits; a slow replacement navigation wins.',flush=True)
+
+    cross_base=base.replace('127.0.0.1','localhost')
     def redirects(c):
-        routes=[('source','redirect'),('landing','source'),('refused','empty')]
+        routes=[('source','redirect'),('landing','source'),('refused','empty'),('foreign','cross'),('other-origin','foreign')]
         c['sites']=[site(path,blockAction='redirect',redirectUrl=base+dest) for path,dest in routes]
+        c['sites'][-1]['patterns']=['localhost/navigation/landing']
         c['rules']=[rule(path,'block') for path,_ in routes]
     w.commit(redirects)
-    for path,expected,route in [('source','landing','redirect'),('refused','refused','empty')]:
+    scenarios=[('source',base+'landing','redirect'),('refused',base+'refused','empty'),('foreign',cross_base+'landing','cross')]
+    for index,(path,expected,route) in enumerate(scenarios):
         Media.navigation_requests.clear()
         tab=w.api('return (await api.tabs.create({url:args[0],active:false})).id;',base+path)
         def gated():
             url=next((t['url'] for t in w.physical() if t['id']==tab),'')
-            return url.startswith(prefix) and json.loads(unquote(urlsplit(url).fragment))['url']==base+expected
+            return url.startswith(prefix) and json.loads(unquote(urlsplit(url).fragment))['url']==expected
         try: until(gated,'missing fallback gate for '+path)
         except AssertionError as error:
             raise AssertionError((Media.navigation_requests[:10],w.physical())) from error
-        w.reach(CLOCK+timedelta(seconds=72 if path=='source' else 76))
+        w.reach(CLOCK+timedelta(seconds=88+4*index))
         assert gated() and Media.navigation_requests.count('/navigation/'+route)==1,Media.navigation_requests
-    print('PASS a server-side redirect cycle and a 204 destination each stop at a single Firefox gate.',flush=True)
+    print('PASS same- and cross-site server redirect cycles and a 204 stop at a single Firefox gate.',flush=True)
 
 
 def fresh(w,port):

@@ -67,6 +67,33 @@ test('whitespace-only Classic names use numbered labels without changing the sav
   assert.ok(notices.some(notice=>notice.startsWith('Block set 2 (Block Set 2):')));
 });
 
+test('only the previous editor’s decimal-zero allowance spelling is preserved in migrated archives', () => {
+  const input=optionsFor(2,[
+    {sites:'one.example',limitMins:'0.0',limitPeriod:'3600'},
+    {sites:'two.example',limitMins:'0.00',limitPeriod:'3600',times:'0900-1700',conjMode:true},
+  ]);
+  const {config}=migration(input);
+  assert.deepEqual(config.legacy.sets,[1,2]);
+  const restored=parseImport(exportSettings(config),{now:NOW}).config;
+  const effective=compileInstalledRules(restored);
+  const openBoth=(start)=>{
+    const engine=createEngine(effective,{start});
+    for(const site of effective.sites.filter(site=>site.classicPolicy)) {
+      engine.apply({type:'open',site:site.id,url:`https://${site.patterns[0]}/`,focused:true});
+    }
+    return effective.rules.map(rule=>engine.snapshot()[rule.members[0]].state);
+  };
+  assert.deepEqual(openBoth(NOW),['blocked','blocked']);
+  assert.deepEqual(openBoth(new Date(2025,11,9,17).getTime()),['blocked','allowed']);
+  const text=JSON.stringify(input);
+  assert.throws(()=>parseImport(text,{now:NOW}),/Invalid value for limitMins1/);
+  assert.throws(()=>parseImport(text,{now:NOW,classicSync:true}),/Invalid value for limitMins1/);
+  for(const limitMins1 of ['0','-0.0','00.0','0.0 ']) {
+    assert.throws(()=>migration({...input,limitMins1}),/Invalid value for limitMins1/);
+  }
+  assert.throws(()=>migration({...input,limitPeriod1:'0.0'}),/Invalid value for limitPeriod1/);
+});
+
 test('12 sets become four websites plus individually preserved restrictions and an incomplete Options set', () => {
   const {config,seeds,legacySets,notices} = migration();
   assert.equal(config.sites.length,4);

@@ -236,6 +236,91 @@ async function assertBudget(p,n,balance,total) {
   if(total!==undefined)assert.equal(view.options['timedata'+n][1],total,`lifetime use for set ${n}`);
   return view;
 }
+test('decimal-zero Classic limits already on disk enforce immediately and survive a Classic save and restart',async t=>{
+  const time=clock(t);
+  const saved={numSets:'3',timerId1:timerIds[0],timerId2:timerIds[1],timerId3:timerIds[2],
+    sites1:'limits.example',limitMins1:'0.0',limitPeriod1:'3600',days1:dayNames,activeBlock1:true,
+    sites2:'conjunction.example',limitMins2:'0.00',limitPeriod2:'3600',times2:'0000-2400',conjMode2:true,days2:dayNames,activeBlock2:true,
+    sites3:'unrelated.example',times3:'0000-2400',days3:dayNames,activeBlock3:true};
+  let p=await launch(t,saved,[],{}, {time});
+  async function assertRestrictions() {
+    for(const [id,url] of [[1,target],[2,'https://conjunction.example/'],[3,'https://unrelated.example/']]) {
+      await p.visit({...tab(id),url});
+      assert.equal(outcome(p,id),'blocked',url);
+    }
+    await assertBudget(p,1,0);
+    await assertBudget(p,2,0);
+  }
+  await assertRestrictions();
+  await assert.rejects(p.classicSave({limitMins3:'0.00',limitPeriod3:'3600'}),/Invalid value for limitMins3/);
+  await p.classicSave({setName3:'Renamed website'});
+  assert.equal((await p.readOptions()).setName3,'Renamed website');
+  await p.api.live.stop();
+  p=await launch(t,saved,[],{}, {time});
+  await assertRestrictions();
+});
+
+test('reordered pre-ID imports preserve normal and private Advanced balances on their own browser scopes',async t=>{
+  const time=clock(t);
+  const raw={numSets:'2',sites1:'limits.example',sites2:'limits.example',limitMins1:'0.05',limitMins2:'0.05',
+    limitPeriod1:'3600',limitPeriod2:'3600',incogMode1:'1',incogMode2:'2',activeBlock1:true,activeBlock2:true,
+    days1:dayNames,days2:dayNames,countFocus1:false,countFocus2:false};
+  const p=await launch(t,{...raw,timerId1:timerIds[0],timerId2:timerIds[1]},[tab()],{}, {time});
+  await p.elapse(3);
+  await assertBudget(p,1,0,3);
+  await assertBudget(p,2,3,0);
+  const candidate=await editorOp(p,'inspect-import',{text:JSON.stringify({...raw,incogMode1:'2',incogMode2:'1'})});
+  const approved=await editorOp(p,'accept-import',{candidate:candidate.candidate});
+  await editorOp(p,'commit',{base:approved.base,draft:candidate.config,importId:approved.importId});
+  await assertBudget(p,1,3,0);
+  await assertBudget(p,2,0,3);
+  await p.visit({...tab(2),incognito:true});
+  await p.visit(tab(3));
+  assert.equal(outcome(p,2),'allowed');
+  assert.equal(outcome(p,3),'blocked');
+});
+
+test('Add Sites and archived Statistics distinguish blank labels and target only the selected set',async t=>{
+  clock(t);
+  const saved=profile({setName1:' ',setName2:' \t ',sites1:'first.example',sites2:'second.example',closeTab1:true,closeTab2:true});
+  const p=await launch(t,saved,[]);
+  const menu=await p.send({type:'website-targets'},'add-sites.html');
+  assert.deepEqual(menu.targets.filter(item=>item.id.startsWith('classic:')),[
+    {id:'classic:1',name:'Block Set 1'},{id:'classic:2',name:'Block Set 2'},
+  ]);
+  await p.send({type:'add-sites',set:'classic:2',sites:'added.example',base:menu.base},'add-sites.html');
+  const options=await p.readOptions();
+  assert.equal(options.sites1,'first.example');
+  assert.equal(options.sites2,'second.example added.example');
+  await p.classicSave({numSets:'1',timerId1:timerIds[2],setName1:'Remaining set',sites1:'remaining.example'});
+  const archived=async()=>(await p.stats()).rows.filter(row=>[ruleId(1),ruleId(2)].includes(row.id));
+  const [first,second]=await archived();
+  assert.deepEqual([first.name,second.name],['Block Set 1 (archived)','Block Set 2 (archived)']);
+  assert.deepEqual([first.total,second.total],[1200,900]);
+  await p.send({type:'restart',id:second.id},'stats.html');
+  assert.deepEqual(Array.from(await archived(),row=>row.total),[1200,0]);
+});
+
+test('an installed History commit allows a missing set password to be replaced but no other Advanced edit',async t=>{
+  clock(t);
+  const p=await launch(t,profile({sites1:'retained.example',blockURL2:'password.html?$S&$U',passwordSetSpec2:'deleted-password'}),[]);
+  await p.classicSave({numSets:'1'});
+  const old=p.api.repo.status(99,true).workspace.versions[0].config;
+  const target=withCurrentAccess(old,p.api.repo.config()),base=p.api.repo.revision();
+  await assert.rejects(editorOp(p,'commit',{base,draft:target}),/missing its set password/);
+  target.legacy.options.passwordSetSpec2='';
+  await assert.rejects(editorOp(p,'commit',{base,draft:target}),/Review changed classic settings/);
+  target.legacy.options.passwordSetSpec2='replacement-password';
+  const forged=structuredClone(target);
+  forged.legacy.options.customMsg2='Unreviewed change';
+  await assert.rejects(editorOp(p,'commit',{base,draft:forged}),/Review changed classic settings/);
+  assert.equal(p.api.repo.revision(),base);
+  await editorOp(p,'commit',{base,draft:target});
+  const {workspace}=p.api.repo.status(99,true);
+  assert.equal(workspace.revision,base+1);
+  assert.doesNotMatch(JSON.stringify(workspace.versions),/deleted-password|replacement-password/);
+});
+
 test('toolbar, overlay and allowance commands use the same limiting restriction',async t=>{
   const time=clock(t),p=await launch(t,profile(),[tab()],{}, {time});
   assert.equal(p.badges.get(1),'0:30');

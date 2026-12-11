@@ -329,6 +329,66 @@ test('a shared filter minimum follows the secondary tab after departure',()=>{
   }
 });
 
+test('a canonical redirect landing starts a shared regex minimum only in scope',()=>{
+  const start=new Date(2026,11,7,13,59).getTime(), landingAt=start+60_000, minimumAt=start+120_000;
+  const primary='https://primary.example/', secondary='https://secondary.example/', landing='https://landing.example';
+  const cfg=withAdvanced([
+    {sites:'primary.example',times:'1359-1404'},
+    {sites:'secondary.example',times:'1400-1410',blockURL:landing},
+    {sites:'',regexpBlock:'^https://(primary[.]example|landing[.]example)/',times:'1401-1402',minBlock:'5',activeTabMode:'1'},
+  ]);
+  const ids=cfg.sites.map(site=>site.id), [site,,shared]=ids;
+  for (const active of [true,false]) {
+    const minimumUntil=active ? minimumAt+300_000 : null;
+    const opening=minimumUntil ?? start+300_000;
+    const preview=simulate(cfg,{start,visitSite:site,actions:[
+      {type:'open',site,url:primary,active:true},
+      {type:'open',site,tab:'second',url:secondary,active},
+      {type:'advance',seconds:120},
+      {type:'advance',seconds:(opening-minimumAt)/1000},
+    ]});
+    const minimum=preview.timeline.findLast(row=>row.time===minimumAt).sites[shared];
+    assert.equal(preview.timeline[2].visit.nextTime,opening);
+    assert.equal(minimum.tabs.find(tab=>tab.id==='second').url,landing+'/');
+    assert.equal(minimum.minBlockUntil,minimumUntil);
+    assert.equal(preview.visit.state,'allowed');
+
+    const live=createEngine(cfg,{start,requireGate:true});
+    live.applyAll(ids.flatMap(site=>[
+      {type:'open',site,tab:1,url:primary,active:true,gated:true},
+      {type:'open',site,tab:2,url:secondary,active},
+    ]));
+    assert.equal(live.nextAccessTime(ids,{tabId:1}),opening);
+    live.advanceTo(landingAt,{sampled:false});
+    live.applyAll(ids.map(site=>({type:'activity',site,tab:2,url:landing+'/',active})));
+    live.advanceTo(minimumAt,{sampled:false});
+    assert.equal(live.snapshot()[shared].minBlockUntil,minimumUntil);
+  }
+});
+
+test('a fresh request after departure can owe a shared minimum the old document did not',()=>{
+  const start=new Date(2026,11,7,13,59).getTime(), opening=start+420_000;
+  const url='https://primary.example/';
+  const cfg=withAdvanced([
+    {sites:'primary.example',times:'1359-1400'},
+    {sites:'primary.example',times:'1400-1401',blockURL:'https://away.example/'},
+    {sites:'second.example',times:'1401-1402',blockURL:'https://landing.example/'},
+    {sites:'primary.example landing.example',times:'1400-1402',activeBlock:false,minBlock:'5'},
+  ]);
+  const [site,,,shared]=cfg.sites.map(site=>site.id);
+  const run=simulate(cfg,{start,visitSite:site,actions:[
+    {type:'open',site,url},{type:'open',site,tab:'second',url:'https://second.example/'},
+    {type:'advance',seconds:120},{type:'advance',seconds:180},
+    {type:'return',site},{type:'advance',seconds:120},
+  ]});
+  assert.equal(run.timeline[2].visit.nextTime,opening);
+  const landing=run.timeline.findLast(row=>row.time===start+120_000);
+  assert.equal(landing.visit.departure.revisitTime,opening);
+  assert.equal(landing.sites[shared].minBlockUntil,opening);
+  assert.equal(run.timeline.find(row=>row.label==='Visit: return').visit.state,'blocked');
+  assert.equal(run.visit.state,'allowed');
+});
+
 test('a secondary tab starts the shared filter minimum at its first successful automatic return',()=>{
   const bandStart=new Date(2026,11,7,14).getTime(), start=bandStart-60_000, opening=bandStart+420_000;
   const native={...visit('primary'),patterns:['example.com/primary']};
@@ -357,30 +417,85 @@ test('a secondary tab starts the shared filter minimum at its first successful a
   }
 });
 
-test('forecasting a permanent password gate does not run unrelated repeating waits',{timeout:5000},async t=>{
-  const password={blockURL:'password.html?$S&$U',passwordRequire:'3',passwordSetSpec:'sample'};
+test('forecasting a permanent gate does not synchronize repeating admissions',{timeout:5000},async t=>{
+  const previousTZ=process.env.TZ;
+  process.env.TZ='UTC';
+  t.after(()=>{
+    if (previousTZ === undefined) delete process.env.TZ;
+    else process.env.TZ=previousTZ;
+  });
+  const start=Date.UTC(2026,11,7,18);
+  const password={sites:'gate.example',blockURL:'password.html?$S&$U',passwordRequire:'3',passwordSetSpec:'sample'};
   const delay={blockURL:'delayed.html?$S&$U',delaySecs:'5',delayCancel:false,delayAutoLoad:true};
-  const cfg=withAdvanced([
-    {sites:'gate.example',...password},
-    {sites:'first.example',delayAllowMins:'5',...delay},
-    {sites:'second.example',delayAllowMins:'10',...delay},
-    {sites:'redirect.example',blockURL:'https://away.example/',times:'0900-1700',activeBlock:false,minBlock:'5'},
-  ]);
+  const waits=[
+    {sites:'first.example',delayAllowMins:'10',...delay},
+    {sites:'second.example',delayAllowMins:'14',...delay},
+  ];
+  const overlap='gate.example first.example second.example';
+  const unowed={sites:overlap,blockURL:'https://away.example/',times:'0900-1700',activeBlock:false,minBlock:'5'};
+  const filter={sites:overlap,applyFilter:true,times:'1700-2000',minBlock:'5'};
+  const cases=[
+    withAdvanced([password,...waits,{...unowed,sites:'redirect.example'}]),
+    // No one set is permanent: only pruning the ineligible shared edge
+    // avoids waiting for all three admission/schedule clocks to align.
+    withAdvanced([{...password,times:'1200-2400'},{...password,times:'0000-1200'},...waits,unowed]),
+    withAdvanced([password,...waits,filter]),
+    withAdvanced([{sites:'gate.example',applyFilter:true,times:'1801-1810'},password,...waits,filter]),
+  ];
   const urls=['gate','first','second','redirect'].map(host=>`https://${host}.example/`);
   const source=`
     import {parentPort,workerData} from 'node:worker_threads';
     const {createEngine}=await import(workerData.kernel);
-    const {cfg,urls,start}=workerData, ids=cfg.sites.map(site=>site.id);
-    const engine=createEngine(cfg,{start,requireGate:true});
-    engine.applyAll(ids.flatMap(site=>urls.map((url,index)=>({type:'open',site,tab:index+1,url,gated:true,waitGate:true}))));
-    parentPort.postMessage(engine.nextAccessTime(ids,{tabId:1}));
+    const {cases,urls,start}=workerData;
+    for (const [index,cfg] of cases.entries()) {
+      const ids=cfg.sites.map(site=>site.id), gate=cfg.sites.find(site=>site.blockAction==='password').id;
+      const engine=createEngine(cfg,{start,requireGate:true});
+      engine.applyAll(ids.flatMap(site=>urls.map((url,i)=>({type:'open',site,tab:i+1,url,gated:true,waitGate:true}))));
+      const {response,passwordAvailable}=engine.snapshot()[gate].tabs.find(tab=>tab.id===1);
+      const opening=engine.nextAccessTime(ids,{tabId:1});
+      let sharedAction, minimumUntil, releasedAction;
+      if (index >= 2) {
+        engine.advanceTo(start+5000,{sampled:false});
+        const shared=engine.snapshot()[ids.at(-1)];
+        sharedAction=shared.tabs.find(tab=>tab.id===2).response?.action;
+        minimumUntil=shared.minBlockUntil;
+      }
+      if (opening != null) {
+        engine.advanceTo(opening,{sampled:false});
+        releasedAction=engine.snapshot()[ids[0]].tabs.find(tab=>tab.id===1).response?.action;
+      }
+      parentPort.postMessage({index,action:response?.action,passwordAvailable,opening,sharedAction,minimumUntil,releasedAction});
+    }
   `;
   const worker=new Worker(new URL('data:text/javascript,'+encodeURIComponent(source)),{workerData:{
-    kernel:new URL('../prototype/simulation.mjs',import.meta.url).href,cfg,urls,start:new Date(2026,11,7,18).getTime(),
+    kernel:new URL('../prototype/simulation.mjs',import.meta.url).href,cases,urls,start,
   }});
   t.after(()=>worker.terminate());
-  const [opening]=await once(worker,'message',{signal:t.signal});
-  assert.equal(opening,null);
+  // Wait for the whole batch; rapid consecutive worker messages can arrive
+  // before a new one-shot listener is registered.
+  const results=[];
+  worker.on('message',result=>results.push(result));
+  const [code]=await once(worker,'exit',{signal:t.signal});
+  assert.equal(code,0);
+  assert.deepEqual(results,cases.map((_,index)=>({
+    index,action:'password',passwordAvailable:true,opening:index===3 ? start+60_000 : null,
+    sharedAction:index>=2 ? 'filter' : undefined,minimumUntil:index>=2 ? start+305_000 : undefined,
+    releasedAction:index===3 ? 'filter' : undefined,
+  })));
+});
+
+test('a continuous Advanced gate can still release into an override after a distant lockdown',()=>{
+  const start=new Date(2026,11,7,18).getTime(), opening=start+35*24*3600_000;
+  const cfg=withAdvanced([{allowOverride:true,allowOverLock:false}]);
+  const [site]=cfg.sites, [rule]=cfg.rules;
+  const engine=createEngine(cfg,{start,requireGate:true});
+  engine.apply({type:'open',site:site.id,tab:1,url:'https://example.com/',gated:true});
+  engine.setLockdowns([rule.id],opening);
+  engine.setOverride(opening+60_000);
+  assert.equal(engine.snapshot()[site.id].state,'blocked');
+  assert.equal(engine.nextAccessTime([site.id],{tabId:1}),opening);
+  engine.advanceTo(opening,{sampled:false});
+  assert.equal(engine.snapshot()[site.id].state,'allowed');
 });
 
 test('departing a blocked document re-arms a later navigation-only rule for the original page',()=>{

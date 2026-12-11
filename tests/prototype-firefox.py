@@ -741,6 +741,33 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
                 rule(entry,always,{kind:'entry',seconds:10,autoStart,autoContinue:autoStart})],
             });
           }
+          const returnDelay='delayed.html?$S&$U$';
+          for (const [id, options] of [
+            ['filter-return',{numSets:'2',timerId2:'88888888-8888-4888-8888-000000000005',
+              applyFilter1:true,times1:'0000-2400',sites2:'example.test',times2:'0000-2400',
+              days2:Array(7).fill(true),activeBlock2:true,blockURL2:returnDelay,delayAllowMins2:'5'}],
+            ['grace-return',{times1:'1421-1422',blockURL1:returnDelay,delayAllowMins1:'5',waitSecs1:'120'}],
+          ]) {
+            mount(id,id,compileInstalledRules({
+              sites:[site(id,'blank')],rules:[rule(id,until('14:21'))],
+              legacy:{sets:options.numSets ? [1,2] : [1],options:{
+                numSets:'1',timerId1:'88888888-8888-4888-8888-000000000004',
+                sites1:'example.test',days1:Array(7).fill(true),activeBlock1:true,...options,
+              }},
+            }));
+          }
+          mount('expiring-return','expiring-return',{
+            sites:[site('expiring-return','blank'),site('expiring-entry','block')],
+            rules:[rule('expiring-return',until('14:21')),
+              rule('expiring-entry',[{days:[1],start:'14:21',end:'14:22'}],
+                {kind:'entry',seconds:120,autoStart:true,autoContinue:false})],
+          });
+          const titleTimer=compileInstalledRules({sites:[],rules:[],legacy:{sets:[1],options:{
+            numSets:'1',timerId1:'88888888-8888-4888-8888-000000000006',setName1:'Headline limit',
+            sites1:'example.test ~News',titleOnly1:true,days1:Array(7).fill(true),
+            activeBlock1:true,countFocus1:true,limitMins1:'1',limitPeriod1:'3600',warnSecs:'30',
+          }}});
+          mount('title-timer',titleTimer.sites[0].id,titleTimer);
           mount('selected-lock','selected-lock',{
             sites:[{...site('selected-lock','redirect'),name:'Selected website',redirectUrl:'https://break.test/'},
               {...site('break','block'),patterns:['break.test']}],
@@ -770,11 +797,15 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
         selector=f'#{root} [data-preview-detail={key}]'
         if not css(selector).get_property('open'):
             css(selector+' > summary').click()
-    def test_page(root, url):
+    def test_page(root, url, title=None):
         open_detail(root,'page-test')
         field=control(root,'page-url')
         field.clear()
         field.send_keys(url)
+        if title is not None:
+            title_field=control(root,'page-title')
+            title_field.clear()
+            title_field.send_keys(title)
         control(root,'page-test-submit').click()
     def advance_seconds(root, seconds):
         field=control(root,'step-seconds')
@@ -823,6 +854,44 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
                 assert 'The wait is over' in text(f'#{root} .preview-gate-title')
                 control(root,'continue').click()
             assert 'Access allowed' in text(f'#{root} .preview-gate-title')
+
+        for root in ('filter-return','grace-return'):
+            test_page(root,'https://example.test/article')
+            gate=text(f'#{root} .preview-gate')
+            assert 'Hard block clears on the original page' in gate and 'entry wait' not in gate, gate
+            control(root,'advance-1m').click()
+            control(root,'return').click()
+            assert ('is filtered' if root=='filter-return' else 'Access allowed') in text(f'#{root} .preview-gate-title')
+            assert not browser.find_elements(By.CSS_SELECTOR,f'#{root} [data-preview-control=finish-wait]')
+            if root=='grace-return':
+                advance_seconds(root,120)
+                assert 'Access allowed' in text(f'#{root} .preview-gate-title')
+
+        root='expiring-return'
+        gate=text(f'#{root} .preview-gate')
+        assert 'starts a 120-second entry wait' in gate and 'the page may open sooner' in gate, gate
+        assert 'Click Continue only if it appears' in gate and 'Click Continue once the wait ends' not in gate, gate
+        shot('preview-expiring-wait','#expiring-return .preview-gate')
+        control(root,'advance-1m').click()
+        control(root,'return').click()
+        assert '120 seconds left' in text(f'#{root} .preview-gate-title')
+        control(root,'advance-1m').click()
+        assert 'Access allowed' in text(f'#{root} .preview-gate-title')
+        assert not browser.find_elements(By.CSS_SELECTOR,f'#{root} [data-preview-control=continue]')
+
+        root='title-timer'
+        test_page(root,'https://example.test/article','Lesson')
+        advance_seconds(root,35)
+        gate=text(f'#{root} .preview-gate')
+        assert 'Accounting only: 25 s left' in gate and 'This profile does not block this page' in gate, gate
+        assert 'Headline limit timer has 25 s left' in gate and 'will block access' not in gate, gate
+        shot('preview-accounting-only','#title-timer .preview-gate')
+        open_detail(root,'rule-details')
+        comparison=text(f'#{root} .preview-comparison')
+        assert comparison.count('Accounting only: 25 s left')==2 and 'No active time limit' not in comparison, comparison
+        advance_seconds(root,25)
+        assert 'Normal browsing' in text(f'#{root} .preview-gate-title')
+        assert not browser.find_elements(By.CSS_SELECTOR,f'#{root} .preview-gate .preview-warning')
 
         test_page('selected-lock','https://example.test/article')
         open_detail('selected-lock','timed-access')

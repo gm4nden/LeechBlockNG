@@ -478,7 +478,7 @@ test('first Classic import archives lifetime Statistics from a cleared slot with
     sites1:'',timedata1:[at(8,15)/1000,540,0,0,0,0,0,0,0]};
   const {config,seeds}=migrateLegacy(physical,{now:start});
   const p=await profile(config,{}, {seeds,readLegacyProfile:()=>physical});
-  const id=ruleId(config,1),expected={id,start:at(8,15),total:540_000,clockShift:15*60_000,legacySet:1,name:undefined};
+  const id=ruleId(config,1),expected={id,start:at(8,15),total:540_000,clockShift:15*60_000,legacySet:1,name:'Block Set 1'};
   const assertArchived=profile=>{
     assert.deepEqual(profile.repo.effectiveConfig().rules,[]);
     assert.deepEqual(profile.checkpoint().budgets,{});
@@ -509,8 +509,8 @@ test('schema1 recovers cleared-slot Statistics without installing rules or undoi
     assert.deepEqual(p.checkpoint().statistics,{});
     const rows=new Map([...p.repo.retiredStatistics()].map(row=>[row.id,row]));
     assert.deepEqual(rows,new Map([
-      [first,{id:first,start:at(8,15),total:540_000,clockShift:offset,legacySet:1,name:undefined}],
-      [second,{id:second,...reset,clockShift:offset,legacySet:2,name:undefined}]
+      [first,{id:first,start:at(8,15),total:540_000,clockShift:offset,legacySet:1,name:'Block Set 1'}],
+      [second,{id:second,...reset,clockShift:offset,legacySet:2,name:'Block Set 2'}]
     ]));
   };
   expectArchived(await profile(config,saved,{managedSets:new Set(),readLegacyProfile:()=>physical}));
@@ -839,11 +839,26 @@ test('one tab completing a challenge does not authorize a second tab, a context 
   p.set(at(11));await assert.rejects(p.save(change(p,55)),/Locked/);p.repo.forget(7);assert.equal(p.repo.status(7,true).workspace,null);
 });
 
-test('history omits classic and native credentials; restorations retain active secrets by identity',()=>{
-  const a=sampleConfig(),id='classic-A';a.protection.accessPassword='native-secret';a.legacy={options:{password:'old-settings',orp:'old-override',orcode:'old-code',timerId1:id,passwordSetSpec1:'old-site'}};
+test('history omits classic and native credentials; restorations retain active secrets by UUID regardless of casing or slot',()=>{
+  const a=sampleConfig(),id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';a.protection.accessPassword='native-secret';a.legacy={options:{password:'old-settings',orp:'old-override',orcode:'old-code',timerId1:id,passwordSetSpec1:'old-site'}};
   const h=withCurrentAccess(a);assert.doesNotMatch(JSON.stringify(h),/native-secret|old-settings|old-override|old-code|old-site/);
-  const b=structuredClone(a);b.legacy.options={timerId3:id,passwordSetSpec3:'current-site',password:'current-settings'};
+  const b=structuredClone(a);b.legacy.options={timerId3:id.toUpperCase(),passwordSetSpec3:'current-site',password:'current-settings'};
   const restored=withCurrentAccess(h,b);assert.equal(restored.legacy.options.password,'current-settings');assert.equal(restored.legacy.options.passwordSetSpec1,'current-site');
+});
+
+test('History cannot activate a deleted Advanced set without its omitted password',async()=>{
+  const passwordPage='password.html?$S&$U';
+  const original=migrateLegacy({numSets:'1',setName1:'Protected site',sites1:'protected.example',times1:'0000-2400',
+    blockURL1:passwordPage,passwordSetSpec1:'removed-password'}).config;
+  const p=await profile(original);
+  await p.save(migrateLegacy({numSets:'1',sites1:'other.example',times1:'0000-2400',
+    blockURL1:passwordPage,passwordSetSpec1:'other-set-password'}).config);
+  const target=withCurrentAccess(p.repo.status(7,true).workspace.versions[0].config,p.repo.config());
+  assert.throws(()=>p.repo.inspect(7,target),/Protected site.*missing its set password/);
+  await assert.rejects(p.save(target),/Protected site.*missing its set password/);
+  assert.equal(p.repo.revision(),1);
+  assert.doesNotMatch(JSON.stringify(p.saved[STATE]),/removed-password/);
+  assert.doesNotMatch(JSON.stringify(p.saved[STATE].workspace.versions),/other-set-password/);
 });
 
 test('history with an absent or empty archive preserves current Classic access without restoring sets',async()=>{

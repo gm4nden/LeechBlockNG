@@ -448,6 +448,11 @@ function checkPosNumberFormat(value) {
   return (value == "") || /^(0\.\d+|[1-9]\d*(\.\d+)?)$/.test(value);
 }
 
+// Older Classic settings accepted this spelling as a nonempty time limit.
+function isLegacyZeroLimit(value) {
+	return /^0\.0+$/.test(value);
+}
+
 // Check blocking page URL format
 //
 function checkBlockURLFormat(url) {
@@ -696,5 +701,5 @@ function getTimestampSuffix() {
 globalThis.LeechBlockLegacy = {
 	PER_SET_OPTIONS, GENERAL_OPTIONS, MAX_SETS, PARSE_URL, LEECHBLOCK_URL,
 	getRegExpSites, getTimePeriodStart, getMinPeriods, cleanTimePeriods,
-	decodeDays, checkTimerOffsetFormat, updateRolloverTime, cleanOptions
+	decodeDays, checkTimerOffsetFormat, isLegacyZeroLimit, updateRolloverTime, cleanOptions
 };

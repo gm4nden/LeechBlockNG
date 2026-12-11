@@ -45,9 +45,16 @@ const responseLabels = {block: 'Block access', close: 'Close tab', redirect: 'Re
 const filterLabels = {blur: 'Blur', grayscale: 'Grayscale', fade: 'Fade'};
 const filterLabel = value => Object.hasOwn(filterLabels,value) ? filterLabels[value] : value ?? 'Unknown';
 
-function warningText(site, now) {
-  if (!site.warning || site.warning.time <= now) return null;
-  return `Advance warning: ${site.warning.ruleName} will block access in ${Math.ceil((site.warning.time - now) / 1000)} s (${clock(site.warning.time)}).`;
+function warningText(warning, now, accountingOnly = false) {
+  if (!warning || warning.time <= now) return null;
+  const seconds = Math.ceil((warning.time - now) / 1000);
+  const message = accountingOnly ? `timer has ${seconds} s left` : `will block access in ${seconds} s`;
+  return `Advance warning: ${warning.ruleName} ${message} (${clock(warning.time)}).`;
+}
+
+function accountingText({id, seconds}, config) {
+  const name = config.sites.find(site => site.id === id)?.name ?? id;
+  return `${name} · Accounting only: ${duration(seconds / 60)} left. This profile does not block this page.`;
 }
 
 function timerText(site, {time:now, sites, visit}, siteId, name) {
@@ -118,7 +125,10 @@ function revisitText({revisitTime, retryTime, returnWait, manualFileReturn}, now
       text += returnWait.autoStart ? ` Returning starts a ${wait} automatically.` : ` After returning, click Start wait to begin the ${wait}.`;
       if (returnWait.requireFocus) text += ' The tab must stay focused for the wait.';
     } else if (!returnWait.autoStart) text += ' After returning, click Start wait.';
-    if (!returnWait.autoContinue) text += returnWait.seconds > 0 ? ' Click Continue once the wait ends.' : ' Click Continue to finish.';
+    if (returnWait.scheduleChangeTime != null) {
+      text += ` A wait schedule changes at ${clock(returnWait.scheduleChangeTime)}; the page may open sooner.`;
+      if (!returnWait.autoContinue) text += ' Click Continue only if it appears.';
+    } else if (!returnWait.autoContinue) text += returnWait.seconds > 0 ? ' Click Continue once the wait ends.' : ' Click Continue to finish.';
   }
   if (manualFileReturn) text += ' Firefox cannot automatically reopen a local file. Use Return to revisit it in Preview.';
   else if (retryTime != null) text += ` Automatic retry from the custom block page: ${clock(retryTime)}.`;
@@ -189,7 +199,8 @@ function limitText(site) {
       : site.bindings.some(rule => rule.filterOnly) ? 'Restrictions now' : 'Blocking now';
     return `${label}: ${[...new Set(site.bindings.map(rule => rule.name))].join(' · ')}`;
   }
-  if (!site.profiles.length && site.tabOpen) return 'No matching restrictions apply to this tab.';
+  if (!site.profiles.length && site.tabOpen) return site.accounting.length ?
+    'No matching restrictions block this page.' : 'No matching restrictions apply to this tab.';
   if (site.overrideApplied || site.passwordGranted) return 'Access grant active; firm restrictions still apply.';
   if (site.remainingMinutes == null) return 'No time limit currently applies.';
   const limiting = limitingBudgets(site);
@@ -228,15 +239,23 @@ function canonicalActions(site) {
 function visitResult(row, siteId) {
   if (!row) return null;
   const selected = row.sites[siteId];
-  const {id, state, profiles, nextTime, unfilteredTime, gate, waitSeconds, passwordSites, departure, tabOpen, url, canReturn} = row.visit;
-  const context = {departure, tabOpen, url, canReturn};
+  const {id, state, nextTime, unfilteredTime, gate, waitSeconds, passwordSites, departure, tabOpen, url, canReturn} = row.visit;
+  const profiles = row.visit.profiles.filter(profileId => !mainTab(row.sites[profileId])?.countOnly);
+  const accounting = [];
+  for (const view of Object.values(row.sites)) {
+    if (view.legacySet == null) continue;
+    const tab = mainTab(view);
+    if (tab?.timerSeconds == null || tab.matched && !tab.countOnly) continue;
+    accounting.push({id:view.id,seconds:tab.timerSeconds,warning:tab.warning,budgetId:view.budgets[0]?.id});
+  }
+  const context = {departure, tabOpen, url, canReturn, accounting};
   if (!profiles.length) {
     const view = selected ?? row.sites[id];
     return view && {...view,...context,state,profiles,response:row.visit.response,bindings:[],remainingMinutes:null,
-      gate,waitSeconds,warning:null,passwordAvailable:false,passwordSites,passwordGranted:false,overrideApplied:false};
+      gate,waitSeconds,matchedTabCount:0,warning:null,passwordAvailable:false,passwordSites,passwordGranted:false,overrideApplied:false};
   }
   const matches = profiles.map(id => row.sites[id]);
-  const primary = row.sites[id], tab = mainTab(primary);
+  const primary = profiles.includes(id) ? row.sites[id] : matches[0], tab = mainTab(primary);
   const blocked = matches.filter(site => mainTab(site)?.state === 'blocked' || state === 'closed' && site.id === id);
   const budgets = [...new Map(matches.flatMap(site=>site.budgets.map(rule=>[rule.id,rule]))).values()];
   const bindings = new Map();
@@ -248,7 +267,7 @@ function visitResult(row, siteId) {
     }
   }
   const balances = matches.map(site=>site.remainingMinutes).filter(value=>value!=null);
-  const warnings = matches.map(site=>site.warning).filter(Boolean);
+  const warnings = matches.map(site=>site.legacySet == null ? site.warning : mainTab(site)?.warning).filter(Boolean);
   return {...primary, ...context, state, response:row.visit.response,
     tabs:selected?.tabs ?? primary.tabs,
     tabCount:state === 'closed' ? 0 : Math.max(...matches.map(site=>site.tabCount)),
@@ -269,7 +288,7 @@ function visitResult(row, siteId) {
 
 const profileNames = (site, config) => site?.profiles?.map(id=>config.sites.find(candidate=>candidate.id===id)?.name ?? id) ?? [];
 const previewRules = (config, site, siteId) => {
-  const members = new Set([siteId,...(site?.profiles ?? [])]);
+  const members = new Set([siteId,...(site?.profiles ?? []),...(site?.accounting.map(entry=>entry.id) ?? [])]);
   return config.rules.filter(rule=>rule.members.some(id=>members.has(id)));
 };
 
@@ -362,11 +381,19 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     node.dateTime = new Date(time).toISOString();
     return node;
   }
+  function accountingDetails(container, site, now, config) {
+    for (const entry of site.accounting) {
+      container.append(el('p', 'preview-accounting', accountingText(entry,config)));
+      const warning = warningText(entry.warning,now,true);
+      if (warning) container.append(el('p', 'preview-warning', warning));
+    }
+  }
   function budgetCard(rule, now, config, site) {
     const item = el('li', 'preview-budget');
     const line = el('div', 'preview-budget-head');
-    const status = !rule.enabled ? 'Off · settings kept' : !site.profiles.length ? site.tabOpen ? 'Outside page or tab scope' : 'No open page'
-      : rule.active ? 'Applies now' : 'Outside schedule';
+    const status = !rule.enabled ? 'Off · settings kept' :
+      site.accounting.some(entry=>entry.budgetId === rule.id) ? 'Accounting only · does not block this page' :
+      !site.profiles.length ? site.tabOpen ? 'Outside page or tab scope' : 'No open page' : rule.active ? 'Applies now' : 'Outside schedule';
     line.append(el('strong', '', rule.name), el('span', 'muted', status));
     item.append(line);
     const configured = config.rules.find(candidate => candidate.id === rule.id);
@@ -409,7 +436,9 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       return card;
     }
     card.append(el('span', `preview-state preview-state-${site.state}`, stateText(site)));
-    card.append(el('div', 'preview-amount', duration(site.remainingMinutes)));
+    if (site.remainingMinutes != null || !site.accounting.length)
+      card.append(el('div', 'preview-amount', duration(site.remainingMinutes)), el('p', 'muted', 'Time left in active allowances'));
+    accountingDetails(card,site,now,config);
     if (site.state === 'allowed' && site.remainingMinutes === 0) {
       const explanation = site.passwordGranted || site.overrideApplied
         ? 'No time stored, but an access grant permits this visit.'
@@ -418,17 +447,17 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
           : 'No time stored, but access can continue because earlier use stops counting as new time is used.';
       card.append(el('p', 'muted', explanation));
     }
-    card.append(el('p', 'muted', 'Time left in active allowances'));
     card.append(el('strong', 'preview-reason', limitText(site)));
     const contextTab = mainTab(site);
     const configuredSite = config.sites.find(candidate => candidate.id === siteId);
     if (contextTab && (tab.url || excluded(site) || tab.private || configuredSite?.tabScope && configuredSite.tabScope !== 'any' || configuredSite?.privacy && configuredSite.privacy !== 'any')) {
-      card.append(el('p', 'preview-binding', contextTab.matched ? 'Page and tab match the selected website policy.' : `Excluded from the selected profile: ${contextTab.excludedReason}`));
+      const match = contextTab.countOnly ? 'The selected profile counts time without blocking this page.' : 'Page and tab match the selected website policy.';
+      card.append(el('p', 'preview-binding', contextTab.matched ? match : `Excluded from the selected profile: ${contextTab.excludedReason}`));
     }
     const profiles = profileNames(site,config);
     if (profiles.length>1 || profiles.length && !site.profiles.includes(siteId)) card.append(el('p', 'preview-binding', `Matching profiles: ${profiles.join(' · ')}`));
     if (timers) card.append(el('p', 'preview-binding', timers));
-    const warning = warningText(site, now);
+    const warning = warningText(site.warning, now);
     if (warning) card.append(el('p', 'preview-warning', warning));
     if (site.departure) card.append(el('p', 'preview-binding', departureText(site.departure)), el('p', '', revisitText(site.departure,now)));
     if (site.response?.action === 'filter') card.append(el('p', 'preview-binding', `Filter: ${filterLabel(site.response.filter)} · ${site.response.muted ? 'Audio muted' : 'Audio not muted'}`));
@@ -488,7 +517,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       ? `The configured block response${current.bindings.length ? ` (${current.bindings.map(rule=>rule.name).join(' and ')})` : ''} closed the simulated tab automatically. Return to test access again.`
       : 'The simulated tab is closed. Time away does not complete an unstarted wait. Return to see which restrictions apply.';
   } else if (!current.departure && excluded(current)) {
-    gateMessage = `${mainTab(current)?.excludedReason ?? 'The simulated page is excluded'}. No matching restrictions apply to this tab.`;
+    gateMessage = `${mainTab(current)?.excludedReason ?? 'The simulated page is excluded'}. ${limitText(current)}`;
   }
   const gateTitle = el('h2', 'preview-gate-title', gateHeading);
   gateTitle.tabIndex = -1;
@@ -501,7 +530,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   const profiles = profileNames(current,draft);
   if(profiles.length>1 || profiles.length && !current.profiles.includes(siteId)) gate.append(el('p','preview-binding',`Matching profiles: ${profiles.join(' · ')}`));
   if(!tab.url && !current.departure) gate.append(el('p','setting-help','The synthetic page assumes a match to the selected profile and its associated restrictions. Enter an address to evaluate actual matching, including other overlapping targets.'));
-  const gateWarning = warningText(current, currentRun.end);
+  const gateWarning = warningText(current.warning, currentRun.end);
   if (gateWarning) gate.append(el('p', 'preview-warning', gateWarning));
   if (draftTimers) gate.append(el('p', 'preview-binding', draftTimers));
   if (current.response?.action === 'filter') {
@@ -603,7 +632,8 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
         : `${names} has ${other ? 'the least time left: ' : ''}${duration(current.remainingMinutes)}${other ? '' : ' left'}.`;
       balance.append(el('p', 'muted', other ? `${why} ${other.name} has ${duration(other.balance)} left.` : why));
     }
-  } else if (!excluded(current)) balance.append(el('p', '', 'No time allowance limits this visit.'));
+  } else if (!current.accounting.length && !excluded(current)) balance.append(el('p', '', 'No time allowance limits this visit.'));
+  accountingDetails(balance,current,currentRun.end,draft);
   if (impact.length) {
     const delta = el('div', 'preview-impact');
     delta.append(el('h3', '', 'What your draft changes'), ...impact.map(text => el('p', '', text)));
@@ -799,7 +829,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   }
   picker.after(setup.node);
 
-  function trace(run, siteName) {
+  function trace(run, siteName, config) {
     const list = el('ol', 'preview-timeline');
     const rows = run.sites[siteId] ? run.timeline : run.timeline.filter(row => row.sites[row.visit.id]);
     function showRows(start, end) {
@@ -814,8 +844,9 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
           el('p', 'muted', `Time counted: ${duration(snapshot.countedMinutes)} · ${limitText(snapshot)}`));
         const timers = timerText(snapshot, row, siteId, siteName);
         if (timers) event.append(el('p', 'muted', timers));
-        const warning = warningText(snapshot, row.time);
+        const warning = warningText(snapshot.warning, row.time);
         if (warning) event.append(el('p', 'preview-warning', warning));
+        accountingDetails(event,snapshot,row.time,config);
         const balances = snapshot.budgets.filter(rule => budgetApplies(snapshot,rule)).map(rule => `${rule.name}: ${duration(rule.balance)}`);
         if (balances.length) event.append(el('p', 'preview-trace-balances', balances.join(' · ')));
         const predicted = nextAccess(snapshot);
@@ -859,12 +890,12 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     return wrapper;
   }
   const timeline = section('Timeline', 'Simulated events aren’t saved in configuration history.');
-  timeline.append(el('h4', '', 'Draft timeline'), trace(currentRun,name));
+  timeline.append(el('h4', '', 'Draft timeline'), trace(currentRun,name,draft));
   if (savedRun) {
     const details = el('details');
     details.open = scenario.savedTimelineOpen ?? false;
     const showSaved = () => {
-      if (details.open && details.childElementCount === 1) details.append(trace(savedRun,savedSite?.name ?? name));
+      if (details.open && details.childElementCount === 1) details.append(trace(savedRun,savedSite?.name ?? name,saved));
     };
     details.addEventListener('toggle', () => {
       if (!root.contains(details)) return;
@@ -885,5 +916,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     announcement.setAttribute('role', 'status');
     root.replaceChildren(page, announcement);
   }
-  announcement.textContent = `${timerNotice ? timerNotice+' ' : ''}${clock(currentRun.end)}. Draft: ${stateText(current)}. Time left: ${duration(current.remainingMinutes)}. ${limitText(current)}.`;
+  const allowance = current.remainingMinutes != null || !current.accounting.length ? ` Time left: ${duration(current.remainingMinutes)}.` : '';
+  const accounting = current.accounting.map(entry=>accountingText(entry,draft)).join(' ');
+  announcement.textContent = `${timerNotice ? timerNotice+' ' : ''}${clock(currentRun.end)}. Draft: ${stateText(current)}.${allowance} ${limitText(current)}. ${accounting}`.trim();
 }

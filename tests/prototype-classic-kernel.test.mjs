@@ -77,6 +77,28 @@ for (const [name,delayFirst,delayFirstMode,expected] of [['page',false,0,['waiti
   });
 }
 
+test('Preview can finish an already-gated inactive-only Advanced delay in focus', () => {
+  const config = profile([{times:'0000-2400',activeTabMode:'2',blockURL:'delayed.html?$S&$U',
+    delaySecs:'8',delayCancel:true,delayAutoLoad:false,delayFirst:true,delayFirstMode:'0',delayAllowMins:'1'}]);
+  const url='https://example.test/';
+  const run = simulate(config,{start:at,visitSite:site(1),actions:[
+    {type:'open',url,focused:true},
+    {type:'activity',focused:false},{type:'advance',seconds:1},
+    {type:'activity',focused:true},{type:'advance',seconds:3},
+    {type:'activity',focused:false},{type:'advance',seconds:1},
+    {type:'activity',focused:true},{type:'advance',seconds:7},
+    {type:'advance',seconds:1},{type:'advance',seconds:1},
+    {type:'continue',site:site(1)},{type:'activity',focused:false},
+  ]});
+  const physicalVisits = run.timeline.filter(row=>row.label==='Visit: activity' || row.label==='Visit: open').map(row=>row.visit);
+  assert.deepEqual(physicalVisits.map(v=>v.state),['allowed','click','waiting','click','waiting','allowed']);
+  const visitAt = seconds => run.timeline.findLast(row=>row.time===at+seconds*1000).visit;
+  assert.equal(visitAt(12).waitSeconds,1);
+  assert.equal(visitAt(13).state,'continue');
+  assert.equal(run.visit.state,'allowed');
+  assert.equal(run.visit.url,url);
+});
+
 test('activeBlock false does not interrupt existing visits at a budget threshold, but a new navigation blocks', () => {
   const engine = createEngine(profile([{activeBlock:false,limitMins:'1',limitPeriod:'3600'}]),{start:at});
   visit(engine);

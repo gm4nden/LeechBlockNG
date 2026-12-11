@@ -1,4 +1,4 @@
-import {changes,changeLockReason,settingsKey,windowState,withCurrentAccess,protectionErrors} from '../prototype/workspace.mjs';
+import {changes,changeLockReason,settingsKey,windowState,withCurrentAccess,protectionErrors,classicSetName,missingClassicSetPasswords} from '../prototype/workspace.mjs';
 import {sanitizeSchemaOne,validateConfig as validate} from './migration.mjs';
 import {passwordProofs,randomAccessCode} from '../prototype/demo-credentials.mjs';
 import {createEngine,convertCheckpoint} from '../prototype/simulation.mjs';
@@ -478,6 +478,11 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
   const recoveryFor=cfg=>protectionErrors(cfg.protection,{legacyOptions:effectiveLegacyOptions(cfg)})[0] || '';
   function validateCandidate(cfg) {
     validate(cfg,{effectiveLegacyOptions});
+    const options=cfg.legacy?.options;
+    for(const set of missingClassicSetPasswords(options)) {
+      const key='passwordSetSpec'+set;
+      if(!Object.hasOwn(options,key)) fail(`“${classicSetName(options['setName'+set],set)}” is missing its set password. Restore it from History with a replacement password, or edit the set in Advanced options.`);
+    }
   }
   function credential() {
     const p=config().protection, legacy=legacyAccess(),archived=config().legacy?.options;
@@ -631,7 +636,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
         const options=config.legacy?.options;
         for(let set=1;set<=Number(options?.numSets);set++) if(legacyRuleId(options['timerId'+set])===id) {
           legacySet??=set;
-          name=options['setName'+set] || undefined;
+          name=classicSetName(options['setName'+set],set);
           break;
         }
       }

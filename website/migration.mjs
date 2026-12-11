@@ -7,7 +7,7 @@ import {isPasswordVerifier} from '../prototype/demo-credentials.mjs';
 
 const {PER_SET_OPTIONS, GENERAL_OPTIONS, MAX_SETS, LEECHBLOCK_URL,
   getRegExpSites, getTimePeriodStart, getMinPeriods, cleanTimePeriods,
-  decodeDays, cleanOptions} = globalThis.LeechBlockLegacy;
+  decodeDays, cleanOptions, isLegacyZeroLimit} = globalThis.LeechBlockLegacy;
 const FORMAT = 'leechblock-website-settings';
 const VERSION = 1;
 const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
@@ -92,7 +92,7 @@ function safeTimes(value, field) {
   return cleanTimePeriods(value);
 }
 
-function validateLegacyOptions(options) {
+function validateLegacyOptions(options, allowLegacyZeroLimit = false) {
   safeTimes(options.apt, 'apt');
   if (options.oa !== undefined && !/^[0-4]$/.test(options.oa)) error('Invalid legacy settings access method.');
   if (options.ora !== undefined && !/^[0-489]$/.test(options.ora)) error('Invalid legacy override access method.');
@@ -104,12 +104,29 @@ function validateLegacyOptions(options) {
     safeTimes(options[`times${set}`], `times${set}`);
     for (const key of ['limitMins','limitPeriod','delaySecs','delayAllowMins','reloadSecs','minBlock','waitSecs','limitOffset']) {
       const value = options[`${key}${set}`];
+      if (allowLegacyZeroLimit && key === 'limitMins' && isLegacyZeroLimit(value)) continue;
       if (value && (!/^-?\d+(?:\.\d+)?$/.test(value) || !Number.isFinite(Number(value)) || key !== 'limitOffset' && Number(value) <= 0)) error(`Invalid value for ${key}${set}.`);
     }
     for (const [key, flags] of [['regexpBlock','i'],['regexpAllow','i'],['regexpKeyword','iu'],['blockRE','i'],['allowRE','i'],['referRE','i'],['keywordRE','iu']]) {
       const expression = options[`${key}${set}`];
       if (expression) try { new RegExp(expression, flags); } catch { error(`Invalid regular expression in ${key}${set}.`); }
     }
+  }
+}
+
+// A Classic edit may carry a previously accepted zero allowance with the
+// same timer, but may not create one or change its spelling.
+export function validateClassicZeroLimits(previous, input) {
+  const prior = new Map();
+  for (let set = 1; set <= Number(previous.numSets); set++) {
+    const limit = previous[`limitMins${set}`], id = previous[`timerId${set}`];
+    if (id && isLegacyZeroLimit(limit)) prior.set(id.toLowerCase(), limit);
+  }
+  for (const [key, limit] of Object.entries(input)) {
+    const set = /^limitMins(\d+)$/.exec(key)?.[1];
+    if (!set || !isLegacyZeroLimit(limit)) continue;
+    const id = input[`timerId${set}`];
+    if (typeof id !== 'string' || prior.get(id.toLowerCase()) !== limit) error(`Invalid value for ${key}.`);
   }
 }
 
@@ -131,7 +148,7 @@ function fingerprint(options, set, exact = false) {
   const get = key => options[`${key}${set}`] ?? PER_SET_OPTIONS[key].def;
   return JSON.stringify([targetList(get('sites')), get('regexpBlock'), get('regexpAllow'), get('regexpKeyword'), get('sitesURL'),
     get('blockURL'), !!(get('limitMins') && get('limitPeriod')), !!get('times'), get('conjMode'),
-    ...(exact ? [get('limitMins'), get('limitPeriod'), get('times'), get('days'), get('delaySecs')] : [])]);
+    ...(exact ? [get('limitMins'), get('limitPeriod'), get('times'), get('days'), get('delaySecs'), get('incogMode')] : [])]);
 }
 function priorSet(options, set, previous, used, exact, namedOnly) {
   const key = fingerprint(options, set, exact);
@@ -264,7 +281,9 @@ function normalizeLegacy(input, source, previous, notices) {
     const number = /\d+$/.exec(key);
     if (number && Number(number[0]) > count) delete options[key];
   }
-  validateLegacyOptions(options);
+  // Keep a previously accepted decimal zero as an Advanced zero-capacity
+  // budget. Classic imports still validate new allowance input strictly.
+  validateLegacyOptions(options, source === 'profile' || source === 'normalized');
   for (let set = 1; set <= count; set++) {
     const compiled = getRegExpSites(options[`sites${set}`], options.matchSubdomains);
     for (const [index, name] of DERIVED.entries()) {
@@ -996,7 +1015,7 @@ function validateArchive(legacy, rules) {
       for (const key of [...Object.keys(PER_SET_OPTIONS),...DERIVED]) if (key !== 'passwordSetSpec' && !own(options,`${key}${set}`)) error('Incomplete legacy archive.');
     }
   }
-  validateLegacyOptions(options);
+  validateLegacyOptions(options, true);
   const all = [...sets,...converted];
   if (new Set(all).size !== all.length || all.some(set => !Number.isInteger(set) || set < 1 || set > count) ||
     order.some(id => !safeID(id)) || new Set(order).size !== order.length ||
