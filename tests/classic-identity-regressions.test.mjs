@@ -606,6 +606,35 @@ test('adding Classic-only Alpha and expanding its native rule in one save preser
   assert.deepEqual(renamed.legacy.members[2],[site.id]);
 });
 
+test('moving a Classic-only restriction to the added domain in the same save preserves the sequential split',()=>{
+  const alpha=budget(1,'alpha.example');
+  const protectedSet=budget(2,'alpha.example',{prevAddons:true});
+  const {config:current}=migrateLegacy(optionsFor([alpha,protectedSet]),{now:NOW});
+  const [site]=current.sites;
+  Object.assign(site,{name:'My Alpha',blockAction:'filter',filter:'grayscale',mute:true});
+  const expanded={...alpha,sites:'alpha.example beta.example'};
+  const moved={...protectedSet,sites:'beta.example'};
+  const simultaneous=save(current,optionsFor([expanded,moved]));
+  const sequential=save(save(current,optionsFor([expanded,protectedSet])),optionsFor([expanded,moved]));
+  assert.deepEqual(simultaneous,sequential);
+  const beta=simultaneous.sites.find(s=>s.id!==site.id);
+  assert.deepEqual(simultaneous.sites.find(s=>s.id===site.id),site);
+  assert.deepEqual(beta.patterns,['beta.example']);
+  assert.deepEqual(byId(simultaneous,ruleId(1)).members,[site.id,beta.id]);
+  assert.deepEqual(simultaneous.legacy.members,{2:[beta.id]});
+  const restored=parseImport(exportSettings(simultaneous),{now:NOW}).config;
+  assert.deepEqual(restored.legacy.members,{2:[beta.id]});
+  const engine=createEngine(restored,{start:NOW,seeds:{[ruleId(1)]:{spent:8}}});
+  for(const [id,url,remaining] of [[site.id,'https://alpha.example/',1],[beta.id,'https://beta.example/',0]]) {
+    assert.ok(matchesPage(restored.sites.find(s=>s.id===id),{url}));
+    engine.apply({type:'open',site:id,url,focused:true});
+    engine.apply({type:'advance',seconds:60});
+    assert.equal(balance(engine,site.id,ruleId(1)),remaining);
+    assert.equal(balance(engine,beta.id,ruleId(1)),remaining);
+    engine.apply({type:'close',site:id});
+  }
+});
+
 test('removing and re-adding a Classic scope reuses the Website-authored rule’s customized website',()=>{
   const initial=budget(1,'alpha.example'), other=budget(2,'beta.example');
   const {config:current}=migrateLegacy(optionsFor([initial,other]),{now:NOW});
@@ -770,6 +799,23 @@ test('re-adding an audio-only Classic allowance preserves the retained open-basi
   engine.apply({type:'advance',seconds:60});
   assert.equal(balance(engine,site.id,authored.id),18);
   assert.equal(balance(engine,site.id,ruleId(3)),9);
+  const renamed=save(readded,{...readded.legacy.options,setName1:'Audio allowance renamed'});
+  assert.equal(byId(renamed,ruleId(3)).basis,'audio','an unrelated Classic edit retains the explicit basis');
+  const open=save(renamed,{...renamed.legacy.options,countAudio1:false});
+  assert.deepEqual(open.sites,[site]);
+  assert.deepEqual(byId(open,authored.id),authored);
+  const next=engine.reconfigure(renamed).reconfigure(open);
+  next.apply({type:'activity',site:site.id,audio:false});
+  next.apply({type:'advance',seconds:60});
+  assert.equal(balance(next,site.id,ruleId(3)),8,'the explicit Classic change charges silent use again');
+  assert.equal(balance(next,site.id,authored.id),17);
+
+  const audio=save(open,{...open.legacy.options,countAudio1:true});
+  assert.deepEqual(audio.sites,[site]);
+  const changed=next.reconfigure(audio);
+  changed.apply({type:'advance',seconds:60});
+  assert.equal(balance(changed,site.id,ruleId(3)),8);
+  assert.equal(balance(changed,site.id,authored.id),16,'enabling audio-only does not change the Website-authored allowance');
 });
 
 test('pre-partition restore retains a deleted shared restriction’s surviving website for its Classic association',()=>{
@@ -806,6 +852,68 @@ test('pre-partition restore retains a deleted shared restriction’s surviving w
   assert.ok(!deleted.sites.some(s=>s.id===b));
   assert.deepEqual(deleted.legacy.members[3],[a]);
   assert.equal(byId(deleted,ruleId(2)),undefined);
+});
+
+test('pre-partition restore keeps a verified Classic singleton ahead of an orphaned native group',async()=>{
+  const protectedSet=budget(1,'alpha.example',{prevOpts:true,times:'0000-2400'});
+  const shared=budget(2,'alpha.example beta.example');
+  const {config:initial}=migrateLegacy(optionsFor([protectedSet]),{now:NOW});
+  const [alpha]=initial.legacy.members[1];
+  const current=save(initial,optionsFor([protectedSet,shared]));
+  const beta=byId(current,ruleId(2)).members.find(id=>id!==alpha);
+  assert.ok(beta);
+  assert.deepEqual(current.legacy.members,{1:[alpha]});
+  current.rules=current.rules.filter(r=>r.id!==ruleId(2));
+  const file=JSON.parse(exportSettings(current));
+  delete file.config.legacy.partition;
+  const plan=parseImport(JSON.stringify(file),{now:NOW});
+  assert.deepEqual(plan.config.sites,current.sites);
+  assert.deepEqual(plan.config.rules,[]);
+  assert.deepEqual(plan.config.legacy.converted,[2]);
+  assert.deepEqual(plan.config.legacy.sets,[1]);
+  assert.deepEqual(plan.config.legacy.members,{1:[alpha]});
+  assert.deepEqual(plan.config.legacy.partition.find(s=>s.id===alpha)?.patterns,['alpha.example']);
+  assert.deepEqual(plan.config.legacy.partition.find(s=>s.id===beta)?.patterns,['beta.example']);
+  const resaved=save(plan.config,{...plan.config.legacy.options,setName2:'Renamed deleted allowance'});
+  assert.deepEqual(resaved.legacy.members,{1:[alpha]});
+  assert.deepEqual(resaved.rules,[]);
+
+  let engine;
+  const repo=createRepository({
+    storage:{get:async()=>({}),set:async()=>{}},initial:()=>plan,clock:()=>NOW,
+    legacyPolicy:config=>({lockedSets:new Set(config.legacy.sets.filter(n=>config.legacy.options[`prevOpts${n}`]))}),
+    live:{configure(config,{checkpoint}){engine=createEngine(config,{start:NOW,checkpoint});},
+      snapshot:()=>engine.snapshot(),checkpoint:()=>engine.checkpoint(),seeds:()=>engine.seeds(),
+      async transaction(work){const next=await work(engine.checkpoint());engine=engine.reconfigure(next.config,next.checkpoint);}},
+  });
+  await repo.start();
+  const status=repo.status(7,true);
+  assert.deepEqual(status.workspace.config.legacy.members,{1:[alpha]});
+  assert.deepEqual(status.lockedSiteIds,[alpha]);
+  assert.equal(balance(engine,alpha,ruleId(2)),undefined);
+  assert.equal(balance(engine,beta,ruleId(2)),undefined);
+  const forbidden=structuredClone(repo.config());
+  forbidden.sites.find(s=>s.id===alpha).patterns.push('not-editable.example');
+  await assert.rejects(repo.commit({actor:7,base:repo.revision(),draft:forbidden}),/protected classic block set/i);
+  const allowed=structuredClone(repo.config());
+  allowed.sites.find(s=>s.id===beta).name='My Beta';
+  await repo.commit({actor:7,base:repo.revision(),draft:allowed});
+  assert.deepEqual(repo.status(7).lockedSiteIds,[alpha]);
+  assert.deepEqual(repo.config().rules,[]);
+
+  // The archived membership is not sufficient to manufacture an association
+  // with a combined A+B website if there was never a verified singleton.
+  const {config:ambiguous}=migrateLegacy(optionsFor([protectedSet,shared]),{now:NOW});
+  assert.equal(ambiguous.legacy.members[1],undefined);
+  const group=byId(ambiguous,ruleId(2)).members[0];
+  ambiguous.rules=[];
+  const stale=JSON.parse(exportSettings(ambiguous));
+  delete stale.config.legacy.partition;
+  stale.config.legacy.members[1]=[group];
+  const rejected=parseImport(JSON.stringify(stale),{now:NOW}).config;
+  assert.deepEqual(rejected.legacy.members,{});
+  assert.deepEqual(rejected.rules,[]);
+  assert.deepEqual(patterns(rejected,group),['alpha.example','beta.example']);
 });
 
 test('a verified archived Classic singleton association wins over the former website ID and new alias',()=>{

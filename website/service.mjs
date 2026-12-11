@@ -18,7 +18,7 @@ function mergeClassic(before,after,current,losses) {
   const merge=(a,b,c)=>{
     if(same(a,b)) return c;
     if(!a || !b || !c || typeof b!=='object' || Array.isArray(b)) return b;
-    const out={...c};for(const k of new Set([...Object.keys(a),...Object.keys(b)])) if(!same(a[k],b[k])) {
+    const out={...c};for(const k of new Set([...Object.keys(a),...Object.keys(b)])) if(k!=='basis' && !same(a[k],b[k])) {
       if(k==='members') out[k]=mergeMembers(a[k],b[k],c[k]);
       else if(k in b) out[k]=merge(a[k],b[k],c[k]);else delete out[k];
     }
@@ -70,13 +70,30 @@ function mergeClassic(before,after,current,losses) {
       config.rules=config.rules.map(r=>next.has(r.id)?ordered.shift():r);
     }
   }
-  // A new Classic rule may reuse a Website-edited site whose actual basis
-  // differs from the projection's default. Keep the existing site's basis
-  // for its other rules, and make the new rule's accounting explicit.
+  // Site and rule bases in the Classic projection are derived together from
+  // all the sets sharing a scope. A different projection default is not
+  // itself an edit of an installed Website usage preference. Apply counting
+  // controls to their own rule, including newly converted or re-added sets.
+  const oldSlots=new Map(), installedRules=new Map(current.rules.map(rule=>[rule.id,rule]));
+  for(let n=1;n<=+before.legacy.options.numSets;n++) {
+    oldSlots.set('legacy-rule-'+before.legacy.options['timerId'+n].toLowerCase(),n);
+  }
   config.rules=config.rules.map(rule=>{
-    if(present.has(rule.id) || rule.basis) return rule;
-    const basis=after.sites.find(site=>site.id===rule.members[0]).basis;
-    return rule.members.some(id=>config.sites.find(site=>site.id===id).basis!==basis)?{...rule,basis}:rule;
+    const projected=after.rules.find(r=>r.id===rule.id);
+    if(!projected) return rule;
+    const installed=installedRules.get(rule.id), oldN=oldSlots.get(rule.id), n=projected.legacySet;
+    const changed=['countFocus','countAudio'].some(key=>before.legacy.options[key+oldN]!==after.legacy.options[key+n]);
+    const basis=projected.basis ?? after.sites.find(site=>site.id===projected.members[0]).basis;
+    if(installed && !changed && !(rule.kind==='budget' && installed.kind!==rule.kind)) {
+      // A newly added member should count the same way as the original
+      // members, unless Website settings already chose a different basis.
+      if(installed.basis || same(installed.members,rule.members) ||
+          installed.members.some(id=>current.sites.find(site=>site.id===id).basis!==basis)) return rule;
+    }
+    if(rule.members.some(id=>config.sites.find(site=>site.id===id).basis!==basis)) return {...rule,basis};
+    if(!rule.basis) return rule;
+    const {basis:_,...inherited}=rule;
+    return inherited;
   });
   if(removed.size) config.legacy={...config.legacy,order:config.legacy.order.filter(id=>!removed.has(id))};
   // A Website-authored rule may outlive every Classic set that originally

@@ -17,7 +17,7 @@ async function bootWebsite() {
   }
   const initial={...raw};cleanOptions(initial);cleanTimeData(initial);
   const runtime=['orlps','orlc','oret','lockdownHours','lockdownMins'];
-  const ids=()=>new Map(Array.from({length:gNumSets || 0},(_,i)=>[gOptions['timerId'+(i+1)].toLowerCase(),gOptions['timedata'+(i+1)]]));
+  const ids=()=>new Map(Array.from({length:gNumSets || 0},(_,i)=>[gOptions['timerId'+(i+1)].toLowerCase(),i+1]));
   const options=()=>{
     const result={...gOptions};for(let i=1;i<=gNumSets;i++) result['timedata'+i]=gOptions['timedata'+i].slice();
     return result;
@@ -63,7 +63,11 @@ async function bootWebsite() {
     // authority; remote settings are imported through review, never auto-run.
     data.sync=false;
     for(const key of runtime) data[key]=gGotOptions?gOptions[key]:initial[key];
-    const byId=ids();for(let i=1;i<=+data.numSets;i++) data['timedata'+i]=byId.get(data['timerId'+i].toLowerCase()) ?? (!gGotOptions && data['timerId'+i].toLowerCase()===initial['timerId'+i]?.toLowerCase()?initial['timedata'+i]:undefined);
+    const byId=ids();
+    for(let i=1;i<=+data.numSets;i++) {
+      const id=data['timerId'+i].toLowerCase(),oldSet=byId.get(id);
+      data['timedata'+i]=oldSet?gOptions['timedata'+oldSet]:!gGotOptions && id===initial['timerId'+i]?.toLowerCase()?initial['timedata'+i]:undefined;
+    }
     cleanTimeData(data);
     for(let i=1;i<=+data.numSets;i++) {
       const re=getRegExpSites(data['sites'+i],data.matchSubdomains);
@@ -75,13 +79,18 @@ async function bootWebsite() {
       const id=ruleId(data,n),stat=checkpoint?.statistics?.[id],b=checkpoint?.budgets[id];
       if(!stat && !b && !shiftDelta) continue;
       const td=data['timedata'+n].slice();
-      // Classic period rows are stored in the configured clock's coordinates,
-      // not the real wall clock's. Re-express a carried row when editing that
-      // offset, so a later physical period cannot be confused with a genuine
-      // backward wall-clock correction.
-      if(shiftDelta) {
-        if(td[2]>0) td[2]+=shiftDelta;
-        if(td[7]>0) td[7]+=shiftDelta;
+      // Rebase the row by the change in the source timer's current period
+      // boundary, not by the raw clock shift. Keep a corrected (future) or
+      // expired row in its relative period instead of making it current.
+      const oldSet=byId.get(data['timerId'+n].toLowerCase());
+      if(shiftDelta && oldSet) {
+        const period=+gOptions['limitPeriod'+oldSet],offset=+gOptions['limitOffset'+oldSet];
+        if(period>0) {
+          const now=Math.floor(checkpoint.time/1000)+shift;
+          const delta=getTimePeriodStart(now,period,offset)-getTimePeriodStart(now-shiftDelta,period,offset);
+          if(td[2]>0) td[2]+=delta;
+          if(td[7]>0) td[7]+=delta;
+        }
       }
       if(stat) {td[0]=stat.start/1000;td[1]=stat.total/1000;}
       const period=+data['limitPeriod'+n],amount=+data['limitMins'+n]*60;
@@ -135,11 +144,12 @@ async function bootWebsite() {
     // into an unobserved hour must not supersede rollover already tracked
     // there, whereas a real rollover reset in that hour should.
     const sourceStart=(Math.max(+td[2],+td[7]-seconds)-shift)*1000;
-    // If no new spend followed a backward clock correction, Classic still
-    // holds the later physical period's debit. Snapshot that actual row.
-    if(td[2]>start && getTimePeriodStart(+td[2],seconds,offset)===+td[2]) {
+    // Snapshot the observed debit before aging it to the destination. A
+    // closed tab can still hold an earlier or later period's actual use;
+    // a rollover already tracked in a newer period is not that debit's row.
+    if(td[2]>0 && (td[2]>start || td[7]<=td[2]+seconds) && getTimePeriodStart(+td[2],seconds,offset)===+td[2]) {
+      if(td[2]!==start) time=(td[2]-shift)*1000;
       start=+td[2];
-      time=(start-shift)*1000;
     }
     updateRolloverTime(td,amount,seconds,start);
     // For short epoch-aligned periods, whole periods of clock shift are

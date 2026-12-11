@@ -195,6 +195,61 @@ test('elapsed rolling releases and first-use expiry keep their timing after cloc
   assert.equal(engine.snapshot().rolling.budgets[0].balance,2);
 });
 
+for (const pause of [false,true]) test(`a slow tab scan counts audible time${pause?' but not a real sleep':''}`,async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  const cfg=config([rule('usage','budget',{method:'fixed',period:60,amount:10})]);
+  cfg.sites[0].basis='audio';
+  const f=clockFixture(time('10:00'),['https://usage.example/']);
+  f.tabs.get(1).audible=true;
+  const live=createEnforcement(f.browser,{...f.options,sleepCutoffMs:5000,tickMs:1000});
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const query=f.browser.tabs.query;
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  f.browser.tabs.query=async()=>{
+    entered.resolve();
+    await release.promise;
+    return query();
+  };
+  const scanning=live.flush();
+  await entered.promise;
+  for (let i=0;i<8;i++) {
+    f.step(pause && i===3?60_000:1000);
+    t.mock.timers.tick(1000);
+  }
+  release.resolve();
+  await scanning;
+  assert.equal(live.checkpoint().budgets.usage.spent,(pause?7:8)*1000);
+});
+
+test('slow scans charge heartbeats on the correct side of a tab navigating away',async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  const cfg=config([rule('usage','budget',{method:'fixed',period:60,amount:10})]);
+  const f=clockFixture(time('10:00'),['https://usage.example/']);
+  const live=createEnforcement(f.browser,{...f.options,sleepCutoffMs:5000,tickMs:1000});
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const query=f.browser.tabs.query;
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  f.browser.tabs.query=async()=>{
+    const snapshot=await query();
+    entered.resolve();
+    await release.promise;
+    return snapshot;
+  };
+  const scanning=live.flush();
+  await entered.promise;
+  for (let i=0;i<9;i++) {
+    f.step(1000);
+    t.mock.timers.tick(1000);
+    if (i===5) f.navigate(1,'https://elsewhere.example/');
+  }
+  release.resolve();
+  await scanning;
+  await live.flush();
+  assert.equal(live.checkpoint().budgets.usage.spent,6000);
+});
+
 test('sleep with a paused monotonic clock expires rolling usage and cancels a focused wait',async t=>{
   const cfg=config([
     rule('wait','entry',{seconds:60,requireFocus:true,autoStart:false,autoContinue:true}),

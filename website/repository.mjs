@@ -138,15 +138,49 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
   function classicRules(cfg) {
     return (cfg.legacy?.sets ?? []).map(n=>({id:'legacy-rule-'+cfg.legacy.options['timerId'+n].toLowerCase(),legacySet:n,members:[],kind:'block'}));
   }
-  function preferClassic(carried,previous,time) {
-    // Compare equivalent destination periods, not the wall clock of an
-    // earlier sample. Actual Classic accounting takes precedence on a method
-    // or alignment change, but a replayed boundary cannot mint fresh rollover
-    // over a native ledger which had already reached that period.
-    return !previous || !sameAccounting(carried.rule,previous.budget,time) ||
-      previous.budget.legacyStart!==carried.budget.legacyStart || previous.budget.reset!==carried.budget.reset ||
-      previous.budget.spent<carried.budget.spent ||
-      (previous.budget.spent===carried.budget.spent && previous.sourceStart<=carried.sourceStart);
+  // Older profiles stored a single Classic sample. Read that shape without
+  // changing its period identity, then write collections on the next save.
+  function classicSamples(old) {
+    return old?.classicBudgets ?? (old?.classicBudget?[old.classicBudget]:[]);
+  }
+  function classicAt(old,time) {
+    const samples=classicSamples(old);
+    const sample=samples.findLast(row=>row.budget.legacyStart<=time) ?? samples[0];
+    return sample && ageClassic(sample,time);
+  }
+  function mergeClassic(carried,previous,time) {
+    if(!previous || !sameAccounting(carried.rule,previous.budget,time) ||
+      previous.budget.legacyStart!==carried.budget.legacyStart || previous.budget.reset!==carried.budget.reset) return carried;
+    // Debit and rollover are separate facts. In the same reached period a
+    // repeat visit after a correction may have less debit, but an actual
+    // newer observation (not an inferred rollover) owns the carry fields.
+    const source=carried.sourceStart ?? carried.budget.legacyStart, priorSource=previous.sourceStart ?? previous.budget.legacyStart;
+    const latest=priorSource>source?previous:carried;
+    const b=latest.budget, spent=Math.max(carried.budget.spent,previous.budget.spent);
+    // Carry cannot increase within one actually observed period. A prior
+    // explicit reset is also authoritative if the boundary was replayed.
+    const carry=source===b.legacyStart && priorSource===b.legacyStart
+      ?Math.min(carried.budget.carry,previous.budget.carry):b.carry;
+    if(spent===b.spent && carry===b.carry) return latest;
+    return {...latest,budget:{...b,spent,carry,balance:Math.max(0,b.capacity+(b.rollover?carry:0)-spent),
+      legacyTrackedCarry:Math.min(b.legacyTrackedCarry,Math.max(0,b.capacity-spent))}};
+  }
+  function archiveClassic(old,carried,time) {
+    // A different accounting period/alignment starts a different ledger.
+    // Rollover enablement only changes availability, not period identity.
+    const samples=classicSamples(old).filter(row=>
+      sameAccounting({...carried.rule,rollover:row.budget.rollover},row.budget,row.budget.legacyStart) &&
+      !((row.sourceStart ?? row.budget.legacyStart)<row.budget.legacyStart && carried.sourceStart>=row.sourceStart));
+    const index=samples.findIndex(row=>row.budget.legacyStart===carried.budget.legacyStart);
+    if(index<0) samples.push(carried);
+    else samples[index]=mergeClassic(carried,samples[index],carried.budget.legacyStart);
+    samples.sort((a,b)=>a.budget.legacyStart-b.budget.legacyStart);
+    // Retain the periods still ahead of a corrected clock, plus the latest
+    // preceding sample for aging. Normal forward time does not accumulate
+    // an ever-growing archive.
+    const current=samples.findIndex(row=>row.budget.legacyStart>=time ||
+      row.budget.legacyStart+row.budget.period>time);
+    return samples.slice(Math.max(0,(current<0?samples.length:current)-1));
   }
   function conversion(draft,cp) {
     let restored=cp;
@@ -170,15 +204,13 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
         };
         // Retain both source ledgers when leaving Classic. Age each directly
         // to its destination before comparing its debit and rollover.
-        if(restoring && old.classicBudget) {
-          const carried=ageClassic(old.classicBudget,time);
-          if(preferClassic(carried,candidate,time)) candidate=carried;
-        }
+        const archivedClassic=restoring && classicAt(old,time);
+        if(archivedClassic) candidate=mergeClassic(archivedClassic,candidate,time);
         if(native && rule.kind==='budget') {
           const sample=classicCheckpoint(rule,cp);
           if(sample) {
             const carried=ageClassic(sample,time);
-            if(preferClassic(carried,candidate,time)) candidate=carried;
+            candidate=mergeClassic(carried,candidate,time);
           }
         }
         if(candidate) {
@@ -218,12 +250,8 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       // periods while the civil clock is corrected. Keep the original
       // native checkpoint and the current Classic sample independently.
       if(carried) {
-        const previous=old?.classicBudget;
-        // Compare both samples in the latest period either actually reached.
-        // A correction can overwrite the physical row with an earlier hour,
-        // even if this identity was already restored from History.
-        const time=Math.max(cp.time,previous?.budget.legacyStart ?? cp.time,carried.budget.legacyStart);
-        if(!previous || preferClassic(ageClassic(carried,time),ageClassic(previous,time),time)) archived.classicBudget=carried;
+        archived.classicBudgets=archiveClassic(old,carried,cp.time);
+        delete archived.classicBudget;
       }
       retired[id]=archived;
     }
@@ -261,7 +289,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       sampleLeavingClassic(draft,cp,retired,active);
       for(const r of previous.rules) if(!active.has(r.id) || cp.budgets[r.id] && active.get(r.id).kind!=='budget') {
         const sites=Object.fromEntries(Object.entries(cp.sites).filter(([,s])=>s.repeats?.[r.id]).map(([id,s])=>[id,{repeats:{[r.id]:s.repeats[r.id]}}]));
-        const stat=cp.statistics?.[r.id], budget=cp.budgets[r.id], old=retired[r.id];
+        const stat=cp.statistics?.[r.id], budget=cp.budgets[r.id], old=retired[r.id], classic=classicSamples(old);
         // A native budget can cease to exist without its stable identity
         // disappearing. When another kind later retires, keep the independent
         // budget checkpoint alongside that owner's lifetime and repeat data.
@@ -269,12 +297,12 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
         if(budget || stat || Object.keys(sites).length) retired[r.id]={
           config:{sites:previous.sites.filter(s=>r.members.includes(s.id)).map(({id,basis})=>({id,basis})),rules:[r]},
           checkpoint:{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:budget?{[r.id]:budget}:{},statistics:stat?{[r.id]:stat}:{},sites},
-          ...(old?.classicBudget?{classicBudget:old.classicBudget}:{}),
+          ...(classic.length?{classicBudgets:classic}:{}),
           ...(allowance?{nativeBudget:{config:allowance.config,checkpoint:allowance.checkpoint}}:{})
         };
       }
       // A non-budget owner cannot consume the archived allowance.
-      for(const [id,rule] of active) if(rule.kind==='budget' || !retired[id]?.classicBudget && !nativeArchive(retired[id],id)) delete retired[id];
+      for(const [id,rule] of active) if(rule.kind==='budget' || !classicSamples(retired[id]).length && !nativeArchive(retired[id],id)) delete retired[id];
       // Recheck saved policy after async reconciliation, never the draft's schedule.
       authorize(actor,authDiff,{protectionRepair});
       const version={revision:base+1,date:new Date(clock()).toISOString(),summary:diff.map(d=>d.text),config:withCurrentAccess(draft)};

@@ -498,7 +498,9 @@ function partitionHints(candidates, partition, previous, classicTargets) {
     if (!owners.every(scope => scope.patterns.length > hint.patterns.length &&
         hints.filter(item => includes(scope,item)).length === 1 &&
         JSON.stringify(scope.patterns) === JSON.stringify(owners[0].patterns))) return true;
-    if (classicScopes.some(scope => includes(scope,hint) && !includes(scope,owners[0]))) return true;
+    const owner = owners[0];
+    if (classicScopes.some(scope => !includes(scope,owner) && (includes(scope,hint) ||
+        includes(owner,scope) && scope.patterns.every(pattern => !hint.patterns.some(item => patternOverlap(pattern,item,hint.site.matchSubdomains)))))) return true;
     const rules = old.rules.filter(rule => rule.members.includes(hint.id));
     return !rules.length || rules.some(rule => rule.members.length !== 1 || !owners.some(scope => scope.rule.id === rule.id));
   });
@@ -693,7 +695,7 @@ export function migrateLegacy(input, {source='profile',now=Date.now(),previous}=
   return projectLegacy(input,{source,now,previous});
 }
 
-function projectLegacy(input, {source,now,previous}, savedNativeSets, partition, savedConvertedSets = savedNativeSets) {
+function projectLegacy(input, {source,now,previous,restored}, savedNativeSets, partition, savedConvertedSets = savedNativeSets) {
   if (source === 'options' || source === 'import') source = 'options-only';
   if (!['profile','options-only','classic-sync','normalized'].includes(source) || !Number.isFinite(now)) error('Invalid migration source or time.');
   const notices = [];
@@ -744,11 +746,36 @@ function projectLegacy(input, {source,now,previous}, savedNativeSets, partition,
   // that no surviving native rule covers. Recover its disjoint archived
   // scope for pre-partition restores without giving the deleted rule an
   // opportunity to compete with active owners.
-  if (inferredScopes) for (const {site,patterns} of partitionHints(inferred,inferredScopes)) {
+  if (inferredScopes) for (const {site,patterns,key} of partitionHints(inferred,inferredScopes)) {
     if (config.sites.some(existing => targetList(existing.patterns.join(' ')).some(a =>
       patterns.some(b => patternOverlap(a,b,site.matchSubdomains || existing.matchSubdomains))))) continue;
-    const {id,name} = identifySite(site);
-    config.sites.push({...site,id,name:name ?? siteName({site,name:''})});
+    // A saved Classic singleton may have established an independent site
+    // before the deleted native group was added. Verify its original scope
+    // against the saved site's identity or matcher before subdividing that
+    // orphan group; a stray membership is not evidence of a split.
+    const scopes = meaningful.flatMap(set => {
+      if (savedConvertedSets.has(set) || !Array.isArray(restored?.legacy.sets) || !restored.legacy.sets.includes(set)) return [];
+      const members = restored.legacy.members?.[set];
+      if (!Array.isArray(members) || members.length !== 1) return [];
+      const target = legacySite(options,set), saved = restored.sites.find(item => item.id === members[0]);
+      if (!target || !saved || exceptionKey(target) !== key) return [];
+      const targets = targetList(target.patterns.join(' '));
+      if (!targets.every(pattern => patterns.includes(pattern))) return [];
+      const actual = targetList(saved.patterns.join(' '));
+      // Do not use a former deterministic identity to override evidence
+      // that this website still covers another part of the orphan group.
+      if (patterns.some(pattern => !targets.includes(pattern) &&
+          actual.some(item => patternOverlap(item,pattern,saved.matchSubdomains || site.matchSubdomains)))) return [];
+      if (saved.id !== siteIdentity()(target).id &&
+          (!saved.legacyMatch || exceptionKey(saved) !== key || !targets.every(pattern => actual.includes(pattern)) ||
+           saved.regexBlock || saved.regexAllow || saved.referrers?.length || saved.keywords?.length || saved.remoteURL)) return [];
+      return [{site:target,rule:{legacySet:set}}];
+    });
+    const parts = scopes.length ? inferredPartition([{site,rule:{legacySet:0}},...scopes]) : [site];
+    for (const part of parts) {
+      const {id,name} = identifySite(part);
+      config.sites.push({...part,id,name:name ?? siteName({site:part,name:''})});
+    }
   }
   const converted = config.rules.map(rule => rule.legacySet);
   const legacySets = meaningful.filter(set => !converted.includes(set));
@@ -988,7 +1015,7 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false,cla
     // deleted native rule) compete for their website scopes. Deleting a
     // singleton may have removed the reason those groups were originally
     // split; use the saved partition rather than recombining the scopes.
-    const saved = projectLegacy(original.config.legacy.options,{source:'normalized',now},active,config.legacy.partition,converted).config;
+    const saved = projectLegacy(original.config.legacy.options,{source:'normalized',now,restored:config},active,config.legacy.partition,converted).config;
     const retained = new Set(saved.legacy.converted);
     const count = Number(original.config.legacy.options.numSets || 0);
     if (converted.size !== config.legacy.converted.length || [...converted].some(set =>

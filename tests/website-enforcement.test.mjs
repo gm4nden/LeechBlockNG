@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {createEnforcement} from '../website/enforcement.mjs';
 import {sampleConfig} from '../prototype/sample.mjs';
 import {makePasswordVerifier} from '../prototype/demo-credentials.mjs';
+import '../website/migration.mjs'; // Register the real Classic URL matcher.
 
 const minute = 60_000;
 const now = () => new Date(2026,11,10,14,10).getTime();
@@ -98,9 +99,11 @@ function browserFixture(initial) {
       api.tabs.onUpdated.emit(id,patch,structuredClone(t));
     },
     open(t) { documentIds.set(t.id,String(++documentSequence)); tabs.set(t.id,t); api.tabs.onCreated.emit(structuredClone(t)); },
-    activate(id) {
-      for (const t of tabs.values()) if (t.windowId===tabs.get(id).windowId) t.active=t.id===id;
-      api.tabs.onActivated.emit({tabId:id,windowId:tabs.get(id).windowId});
+    activate(id,reportPrevious=false) {
+      const {windowId}=tabs.get(id);
+      const previousTabId=[...tabs.values()].find(t=>t.windowId===windowId && t.active)?.id;
+      for (const t of tabs.values()) if (t.windowId===windowId) t.active=t.id===id;
+      api.tabs.onActivated.emit({tabId:id,windowId,...(reportPrevious?{previousTabId}:{})});
     },
     focus(value) { api.focused=value; api.windows.onFocusChanged.emit(value?1:-1); },
     navigate(id,url,history=false) {
@@ -431,6 +434,59 @@ for (const activationFirst of [false,true]) test(`cold ${activationFirst?'active
   }
 });
 
+for (const id of [1,2]) test(`cold commit scope survives the first switch away and back using previousTabId (tab ${id})`,async t=>{
+  const config=navigationDelayFixture();
+  const outside='https://outside.invalid/';
+  const api=browserFixture([tab(1,outside),tab(2,outside)]);
+  const query=holdFirstRead(api.tabs,'query'), lookup=holdFirstRead(api.tabs,'get');
+  const {live,flush}=await prepare(t,config,api);
+  const starting=live.start();
+  await query.entered;
+  api.navigate(id,yt);
+  await lookup.entered;
+  api.activate(2,true);
+  api.activate(1,true);
+  lookup.release();
+  query.release();
+  await starting;
+  if (id===1) {
+    assert.equal(gate(api.tabsById.get(id).url).url,yt);
+    assert.equal((await api.gateAction(id,'status')).waitSeconds,30);
+  } else {
+    api.activate(id,true);
+    await flush();
+    assert.equal(api.tabsById.get(id).url,yt,'an initially background navigation was not eligible');
+    api.navigate(id,other);
+    await flush();
+    assert.equal(gate(api.tabsById.get(id).url).url,other);
+  }
+});
+
+test('a cold background navigation retains the earlier tab baseline despite an unrelated move',async t=>{
+  const config=navigationDelayFixture();
+  config.sites[0].tabScope='background';
+  const outside='https://outside.invalid/';
+  const api=browserFixture([tab(1,outside),tab(2,outside),tab(3,outside)]);
+  const window=holdFirstRead(api.windows,'getLastFocused'), lookup=holdFirstRead(api.tabs,'get');
+  const {live}=await prepare(t,config,api);
+  const starting=live.start();
+  await window.entered;
+  await new Promise(setImmediate); // The tab baseline completed, independently of the window query.
+  api.navigate(2,yt);
+  await lookup.entered;
+  api.tabs.onDetached.emit(3,{oldWindowId:1,oldPosition:2});
+  Object.assign(api.tabsById.get(3),{windowId:2,active:true});
+  api.tabs.onAttached.emit(3,{newWindowId:2,newPosition:0});
+  window.release();
+  try {
+    await starting; // The direct lookup is still pending: only the baseline proves scope at commit.
+    assert.equal(gate(api.tabsById.get(2).url).url,yt);
+    assert.equal((await api.gateAction(2,'status')).waitSeconds,30);
+  } finally {
+    lookup.release();
+  }
+});
+
 for (const [owner,key] of [['tabs','query'],['windows','getLastFocused']]) test(`a cold active navigation remains owed when the tab later loses focus (${key} held)`,async t=>{
   const config=navigationDelayFixture();
   const outside='https://outside.invalid/';
@@ -491,6 +547,87 @@ test('cold history cannot arm a navigation-only delay for a URL reached only by 
   await starting;
   assert.equal(api.tabsById.get(1).url,yt);
   api.navigate(1,other); await flush();
+  assert.equal(gate(api.tabsById.get(1).url).url,other);
+});
+
+const dailyBand = (start,end) => ({days:[0,1,2,3,4,5,6],start,end});
+for (const [name,schedule,wait] of [
+  ['before opening',[dailyBand('14:11','15:00')],false],
+  ['before closing and reopening',[dailyBand('14:00','14:11'),dailyBand('14:12','15:00')],false],
+  ['within one active interval',[dailyBand('14:00','15:00')],true],
+]) for (const delayed of [false,true]) test(`cold navigation ${name} uses its commit interval (${delayed?'late keyword':'immediate URL'})`,async t=>{
+  const config=navigationDelayFixture();
+  config.rules[0].schedule=schedule;
+  if (delayed) Object.assign(config.sites[0],{keywords:['Special'],keywordScope:'title'});
+  const outside='https://outside.invalid/';
+  const api=browserFixture([tab(1,outside),tab(2,outside)]);
+  const held=holdFirstRead(api.tabs,'query');
+  const {live,advance,flush}=await prepare(t,config,api);
+  const starting=live.start();
+  await held.entered;
+  api.navigate(1,yt);
+  if (delayed) api.change(1,{status:'loading'});
+  await new Promise(setImmediate);
+  api.activate(2);
+  advance(121);
+  held.release();
+  await starting;
+  assert.equal(api.tabsById.get(1).url,yt);
+  if (delayed) {
+    api.change(1,{status:'complete',title:'Special article'});
+    await flush();
+  }
+  api.activate(1);
+  await flush();
+  if (wait) {
+    assert.equal(gate(api.tabsById.get(1).url).url,yt);
+    assert.equal((await api.gateAction(1,'status')).waitSeconds,30);
+  } else {
+    assert.equal(api.tabsById.get(1).url,yt,'the now-active rule did not apply at the original commit interval');
+    api.navigate(1,other);
+    await flush();
+    assert.equal(gate(api.tabsById.get(1).url).url,other,'a new navigation in this interval owes the delay');
+  }
+});
+
+test('rules sharing one cold target keep separate commit schedule eligibility',async t=>{
+  const config=navigationDelayFixture();
+  config.rules[0].schedule=[dailyBand('14:00','15:00')];
+  config.rules.push({...config.rules[0],id:'later-entry',legacySet:2,seconds:90,schedule:[dailyBand('14:11','15:00')]});
+  config.legacy.options.activeBlock2=false;
+  const api=browserFixture([tab(1,'https://outside.invalid/')]);
+  const held=holdFirstRead(api.tabs,'query');
+  const {live,advance}=await prepare(t,config,api);
+  const starting=live.start();
+  await held.entered;
+  api.navigate(1,yt);
+  advance(121);
+  held.release();
+  await starting;
+  assert.equal(gate(api.tabsById.get(1).url).url,yt);
+  assert.equal((await api.gateAction(1,'status')).waitSeconds,30,'only the rule active at commit is owed');
+});
+
+test('late cold metadata cannot rearm a wait after the commit interval expires',async t=>{
+  const config=navigationDelayFixture();
+  config.rules[0].schedule=[dailyBand('14:00','14:11'),dailyBand('14:12','15:00')];
+  Object.assign(config.sites[0],{keywords:['Special'],keywordScope:'title'});
+  const api=browserFixture([tab(1,'https://outside.invalid/')]);
+  const held=holdFirstRead(api.tabs,'query');
+  const {live,step,flush}=await prepare(t,config,api);
+  const starting=live.start();
+  await held.entered;
+  api.navigate(1,yt);
+  api.change(1,{status:'loading'});
+  held.release();
+  await starting;
+  assert.equal(api.tabsById.get(1).url,yt);
+  await step(121);
+  api.change(1,{status:'complete',title:'Special article'});
+  await flush();
+  assert.equal(api.tabsById.get(1).url,yt);
+  api.navigate(1,other);
+  await flush();
   assert.equal(gate(api.tabsById.get(1).url).url,other);
 });
 
@@ -570,6 +707,47 @@ test('metadata settling after cold discovery preserves the scope of the pending 
   api.activate(1);
   await flush();
   assert.equal(gate(api.tabsById.get(1).url).url,yt);
+});
+
+for (const [name,selector,ignoreHash,fragment,wait] of [
+  ['keyword',{keywords:['Special'],keywordScope:'title'},true,'#section',true],
+  ['referrer',{patterns:[],referrers:['source.invalid']},true,'#section',true],
+  ['sensitive fragment',{keywords:['Special'],keywordScope:'title'},false,'#section',false],
+  ['hashbang',{keywords:['Special'],keywordScope:'title'},true,'#!section',false],
+]) test(`cold ${name} metadata settles only on its committed effective target`,async t=>{
+  const config=navigationDelayFixture();
+  Object.assign(config.sites[0],{legacyMatch:true,ignoreHash,...selector});
+  if (wait) {
+    // Both selectors match the settled page, but only the one ignoring
+    // ordinary fragments can use that metadata to establish an obligation.
+    config.sites.push({...config.sites[0],id:'sensitive',name:'Sensitive',ignoreHash:false});
+    config.rules.push({...config.rules[0],id:'sensitive-entry',legacySet:2,seconds:90,members:['sensitive']});
+    config.legacy.options.activeBlock2=false;
+  }
+  const api=browserFixture([tab(1,'https://outside.invalid/')]);
+  const held=holdFirstRead(api.tabs,'query');
+  const {live,flush}=await prepare(t,config,api);
+  const starting=live.start();
+  await held.entered;
+  api.navigate(1,yt);
+  api.change(1,{status:'loading'});
+  const changed=yt+fragment;
+  api.tabsById.get(1).url=changed;
+  api.webNavigation.onReferenceFragmentUpdated.emit({tabId:1,frameId:0,url:changed});
+  held.release();
+  await starting;
+  assert.equal(api.tabsById.get(1).url,changed,'metadata is still unresolved');
+  api.change(1,{status:'complete',title:'Special article',referrer:'https://source.invalid/previous'});
+  await flush();
+  if (wait) {
+    assert.equal(gate(api.tabsById.get(1).url).url,changed);
+    assert.equal((await api.gateAction(1,'status')).waitSeconds,30,'the sensitive selector did not establish an obligation');
+  } else {
+    assert.equal(api.tabsById.get(1).url,changed);
+    api.navigate(1,changed);
+    await flush();
+    assert.equal(gate(api.tabsById.get(1).url).url,changed,'a real commit of the changed route owes the delay');
+  }
 });
 
 test('audible and navigation observations charge only the preceding interval; sleep never charges phantom playback',async t=>{

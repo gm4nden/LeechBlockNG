@@ -302,7 +302,7 @@ export function selectorIdentity(site, {scope = true, ordered = false, privacy =
 const sameSelector = (old, next) => selectorIdentity(old) === selectorIdentity(next);
 // Classic's ignoreHash excludes ordinary fragments, but hashbang routes
 // remain part of the effective target.
-const navigationTargetFor = (site, url) => {
+export const navigationTargetFor = (site, url) => {
   const hash = url?.indexOf('#') ?? -1;
   return site.legacyMatch && site.ignoreHash && hash >= 0 && url[hash+1] !== '!' ? url.slice(0,hash) : url;
 };
@@ -902,7 +902,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       navigationRules:new Map(),navigationCandidates:new Map(),observedAddress:false});
   }
 
-  function observeVisit(id, url, {navigation, navigate=false, gated=false, navigationObligations, matchingSites, pendingSites=[]} = {}) {
+  function observeVisit(id, url, {navigation, navigate=false, gated=false, navigationObligations, matchingSites, pendingSites=[], navigationIntervals} = {}) {
     if (url?.startsWith('view-source:')) url = url.slice(12);
     const prior = legacyVisits.get(id);
     // Match Classic's quick exits, including its own blocking pages and
@@ -936,6 +936,10 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       visit.navigationTarget = url;
       for (const rule of legacyRules) {
         if (rule.legacyActiveBlock || !rule.active || visit.done.has(rule.id)) continue;
+        // Discovery may replay a commit long after its actual schedule
+        // interval. Require the same rule interval, even for late metadata.
+        if (navigationIntervals && (!navigationIntervals.has(rule.id) ||
+            navigationIntervals.get(rule.id) !== wallTime(clock,nextScheduleAt(rule.countSchedule,now,clock)))) continue;
         if (!navigated && Array.isArray(navigationObligations)) {
           const proof = navigationObligations.find(entry => Array.isArray(entry) && entry[0] === rule.id &&
             (entry[1] === null || Number.isFinite(entry[1]) && entry[1] > wallTime(clock, now)));

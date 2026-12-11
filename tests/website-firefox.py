@@ -419,13 +419,14 @@ def shared_wait(w,port,new):
     print('PASS Reader shell completion did not release a pending title; only the matching article was gated, and the shared wait completed.',flush=True)
 
 
-def upgrade(w,old,new):
+def upgrade(w,old,new,port):
     w.install(old);w.b.navigate(w.root+'options.html');until(lambda:w.css('#form').is_displayed(),'classic editor not loaded')
     # An actual legacy extension owns the profile and writes its original format.
     raw={'numSets':'1','setName1':'Upgrade allowance','sites1':'example.org','limitMins1':'40','limitPeriod1':'7200','activeBlock1':True,'times1':'','timerId1':'11111111-1111-4111-8111-111111111111'}
-    raw.update(numSets='2',setName2='Classic exception',sites2='example.net',times2='',limitMins2='30',limitPeriod2='7200',activeBlock2=True,allowOverride2=True,timerId2='22222222-2222-4222-8222-222222222222')
+    raw.update(numSets='2',setName2='Classic exception',sites2=f'127.0.0.1:{port}',times2='',limitMins2='30',limitPeriod2='3600',activeBlock2=True,allowOverride2=True,timerId2='22222222-2222-4222-8222-222222222222')
     sec=millis(CLOCK)//1000;offset=int(CLOCK.astimezone().utcoffset().total_seconds());boundary=((sec+offset)//7200)*7200-offset
     raw['timedata1']=[sec,2100,boundary,2100,0,0,0,0,0]
+    raw['timedata2']=[sec,1800,sec-sec%3600,1800,0,0,0,0,0]
     w.api('await api.storage.local.set(JSON.parse(args[0]));return true;',json.dumps(raw))
     # Replacing a temporary add-on closes its owned tabs. Keep a browser-owned
     # tab open; otherwise Firefox exits before the update finishes.
@@ -458,6 +459,24 @@ def upgrade(w,old,new):
     assert limit['amount']-imported['seeds'][limit['id']]['spent']==5
     print('PASS pre-ID backup imported and saved through the Classic file picker: same timer, 5 of 40 minutes remaining',flush=True)
 
+    # A physical Classic-only timer must still block a real navigation after
+    # a fractional-hour offset edit, not just display the old statistics.
+    w.b.navigate(w.root+'options.html')
+    until(lambda:w.css('#setName1').is_displayed(),'advanced editor not loaded')
+    target=f'http://127.0.0.1:{port}/offset'
+    def expect_blocked():
+        tab=w.api('return (await api.tabs.create({url:args[0],active:false})).id;',target)
+        def blocked():
+            url=w.api('return (await api.tabs.get(args[0])).url;',tab)
+            return url.startswith(w.root) and urlsplit(url).path.endswith('/blocked.html')
+        until(blocked,'exhausted Classic allowance did not block the local page')
+        w.api('await api.tabs.remove(args[0]);',tab)
+    expect_blocked()
+    scope=w.op('classic-read')
+    w.op('classic-save',base=scope['base'],options={**scope['options'],'clockOffset':'15'},allowLossy=True)
+    expect_blocked()
+    print('PASS exhausted Classic hourly allowance blocked a new visit before and after a +15-minute offset edit',flush=True)
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','gates','shared-wait','both','all'],default='all');args=p.parse_args()
@@ -472,7 +491,7 @@ def main():
                 if case=='fresh':w.install(new);fresh(w,server.server_port)
                 elif case=='gates':w.install(new);w.settings();gates(w,server.server_port)
                 elif case=='shared-wait':shared_wait(w,server.server_port,new)
-                else:upgrade(w,old,new)
+                else:upgrade(w,old,new,server.server_port)
             finally:
                 browser.cleanup()
 
