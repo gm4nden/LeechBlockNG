@@ -952,6 +952,86 @@ test('managed Classic and authored firm rules are evaluated together',async t=>{
   assert.deepEqual(balances(live),[40,180]);
 });
 
+function redirectRules(routes) {
+  const sites=routes.map(([url,redirectUrl],i)=>({
+    id:`redirect-${i}`,name:`Redirect ${i}`,basis:'open',patterns:[new URL(url).hostname],blockAction:'redirect',redirectUrl,
+  }));
+  const rules=sites.map(({id,name},i)=>({id,name,kind:'block',enabled:true,members:[id],
+    schedule:[dailyBand(routes[i][2] ?? '00:00','24:00')]}));
+  return {sites,rules};
+}
+
+function trackRedirects(api,limit) {
+  const destinations=[], update=api.tabs.update;
+  api.tabs.update=async (id,patch)=>{
+    if (patch.url?.startsWith('https://') && destinations.push(patch.url)>limit) throw Error('redirect did not stop');
+    return update(id,patch);
+  };
+  return destinations;
+}
+
+test('Firefox gates a reciprocal redirect and a fresh navigation gets its own chain',async t=>{
+  const source='https://source.example/article', breakPage='https://break.example/';
+  const config=redirectRules([[source,breakPage],[breakPage,'https://SOURCE.example:443/article','14:11']]);
+  const api=browserFixture([tab(1,source,{status:'complete'})]);
+  api.loadingNavigation=true;
+  const redirects=trackRedirects(api,4);
+  const {flush,step}=await setup(t,config,api);
+  assert.equal(api.tabsById.get(1).url,breakPage);
+  const commit={tabId:1,frameId:0,url:breakPage};
+  api.webNavigation.onBeforeNavigate.emit(commit);
+  api.webNavigation.onCommitted.emit(commit);
+  api.change(1,{status:'complete'});
+  await step(60);
+  const fallback=api.tabsById.get(1).url;
+  assert.equal(gate(fallback).url,breakPage);
+  assert.deepEqual(redirects,[breakPage]);
+
+  assert.equal((await api.gateAction(1,'status')).state,'blocked');
+  await step(1);
+  assert.equal(api.tabsById.get(1).url,fallback,'polls keep the same gate');
+  api.navigate(1,breakPage);
+  await flush();
+  assert.equal(new URL(gate(api.tabsById.get(1).url).url).href,source);
+  assert.deepEqual(redirects,[breakPage,'https://SOURCE.example:443/article']);
+});
+
+for (const [name,returnTo] of [['source','source'],['intermediate page','break'],['no earlier page',null]]) {
+  test(`Firefox follows two distinct redirects before ${returnTo ? `gating a return to the ${name}` : 'letting the final page open'}`,async t=>{
+    const source='https://source.example/article', breakPage='https://break.example/', last='https://third.example/';
+    const routes=[[source,breakPage],[breakPage,last]];
+    if (returnTo) routes.push([last,returnTo==='source' ? source : breakPage]);
+    const api=browserFixture([tab(1,source)]);
+    const redirects=trackRedirects(api,3);
+    const {flush}=await setup(t,redirectRules(routes),api);
+    await flush();
+    assert.deepEqual(redirects,[breakPage,last]);
+    const address=api.tabsById.get(1).url;
+    if (returnTo) assert.equal(gate(address).url,last);
+    else assert.equal(address,last);
+  });
+}
+
+test('Firefox gates a repeated redirect by the same Advanced set without polling the redirects again',async t=>{
+  const source='https://redirect.example/article', destination=`https://redirect.example/break?from=${source}`;
+  const {config}=migrateLegacy({
+    numSets:'1',sites1:'redirect.example',days1:Array(7).fill(true),times1:'0000-2400',
+    activeBlock1:true,blockURL1:'https://redirect.example/break?from=$U',reloadSecs1:'5',
+  },{source:'profile',now:now()});
+  const api=browserFixture([tab(1,source)]);
+  const redirects=trackRedirects(api,2);
+  const {flush,step}=await setup(t,config,api);
+  await flush();
+  const fallback=api.tabsById.get(1).url;
+  assert.equal(gate(fallback).url,destination);
+  await step(6);
+  const info=await api.gateAction(1,'status');
+  assert.equal(info.state,'blocked');
+  assert.equal(info.reloadSeconds,0);
+  assert.equal(api.tabsById.get(1).url,fallback);
+  assert.deepEqual(redirects,[destination]);
+});
+
 test('advanced custom filter, history and redirects retain their selected effects',async t=>{
   const filterTarget='https://filter.example/';
   const redirectTarget='https://redirect.example/path#section';
@@ -987,6 +1067,10 @@ test('advanced custom filter, history and redirects retain their selected effect
   assert.equal(await live.retryCustomBlock(2,destination),true);
   await flush();
   assert.equal(api.tabsById.get(2).url,destination,'retry is a real new restriction check, not admission');
+  await step(5);
+  assert.equal(await live.retryCustomBlock(2,destination),true);
+  await flush();
+  assert.equal(api.tabsById.get(2).url,destination,'retry in the same live session starts a new redirect chain');
   await live.configure({...migrated.config,legacy:{...migrated.config.legacy,options:{...migrated.config.legacy.options,customMsg2:'Changed settings'}}});
   assert.equal(await live.customBlockInfo(2,destination),null,'a configuration edit retires the old redirect proof');
   api.navigate(2,redirectTarget);

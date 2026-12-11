@@ -1,5 +1,5 @@
 """Isolated GM4-57 prototype walkthrough. Requires Firefox and marionette_driver.
-Usage: python tests/prototype-firefox.py --firefox <binary> [--screenshots <dir>]
+Usage: python tests/prototype-firefox.py --firefox <binary> [--screenshots <dir>] [--preview-parity]
 The driver creates a disposable profile; the server serves only the prototype.
 """
 import argparse
@@ -31,6 +31,15 @@ class QuietHandler(PreviewHandler):
         pass
 
 
+def screenshotter(browser, screenshots):
+    def shot(name, selector=None):
+        if screenshots:
+            screenshots.mkdir(parents=True, exist_ok=True)
+            element=browser.find_element(By.CSS_SELECTOR,selector) if selector else None
+            (screenshots / (name + '.png')).write_bytes(browser.screenshot(element=element, format='binary', full=False))
+    return shot
+
+
 def walkthrough(browser, url, screenshots):
     css = lambda selector: browser.find_element(By.CSS_SELECTOR, selector)
     many = lambda selector: browser.find_elements(By.CSS_SELECTOR, selector)
@@ -49,10 +58,7 @@ def walkthrough(browser, url, screenshots):
     def section(label):
         browser.find_element(By.XPATH, f"//nav[@id='sections']/button[text()='{label}']").click()
 
-    def shot(name, selector=None):
-        if screenshots:
-            screenshots.mkdir(parents=True, exist_ok=True)
-            (screenshots / (name + '.png')).write_bytes(browser.screenshot(element=css(selector) if selector else None, format='binary', full=False))
+    shot=screenshotter(browser,screenshots)
 
     def enter(field, value):
         field.clear()
@@ -470,10 +476,7 @@ def planner_walkthrough(browser, url, screenshots):
         assert scroll <= width, (width, scroll)
         return width
 
-    def shot(name, selector=None):
-        if screenshots:
-            screenshots.mkdir(parents=True, exist_ok=True)
-            (screenshots / (name + '.png')).write_bytes(browser.screenshot(element=css(selector) if selector else None, format='binary', full=False))
+    shot=screenshotter(browser,screenshots)
 
     browser.navigate(url)
     wait(lambda: text('#window-status') == 'Editing open until 10:20')
@@ -643,7 +646,8 @@ def upgraded_history(browser, url):
     print('PASS existing history upgraded in place: restored allowance, current passwords retained, retired password rejected after reload.')
 
 
-def preview_parity(browser, url):
+def preview_parity(browser, url, screenshots):
+    shot=screenshotter(browser,screenshots)
     browser.navigate(url+'test-blocklist.txt')
     rendered=browser.execute_async_script("""
       const done=arguments[0], module=file=>import(new URL(file,document.baseURI).href);
@@ -658,12 +662,12 @@ def preview_parity(browser, url):
           const until=end=>[{days:[1],start:'14:00',end}];
           const site=(id,blockAction)=>({id,name:id,basis:'open',patterns:['example.test'],blockAction});
           const rule=(id,schedule,fields)=>({id:id+'-rule',name:id,kind:'block',enabled:true,members:[id],schedule,...fields});
-          const mount=(id,siteId,draft,saved=draft)=>{
+          const mount=(id,siteId,draft,saved=draft,capturedAt=new Date(2026,11,7,14,20).getTime())=>{
             const root=document.createElement('main');
             root.id=id;
             document.body.append(root);
             const peers=config=>config.sites.filter(site=>site.id!==siteId).map(site=>site.id);
-            renderPreview(root,{draft,saved,siteId,live:true,snapshot:{capturedAt:new Date(2026,11,7,14,20).getTime(),seeds:{}},
+            renderPreview(root,{draft,saved,siteId,live:true,snapshot:{capturedAt,seeds:{}},
               draftSyntheticSites:peers(draft),savedSyntheticSites:peers(saved)});
           };
           const sites=[site('hard','block'),site('filter','filter')], hard=rule('hard',until('14:30'));
@@ -684,6 +688,22 @@ def preview_parity(browser, url):
             activeBlock1:true,blockURL1:'password.html?$S&$U',passwordRequire1:'3',passwordSetSpec1:'sample',
           }}});
           mount('blank-response','blank',blank);
+          const blankSites=[site('blank-source','blank')];
+          mount('blank-opening','blank-source',{sites:blankSites,rules:[rule('blank-source',until('15:00'))]},
+            {sites:blankSites,rules:[rule('blank-source',until('14:30'))]});
+          const redirects=[{...site('redirect-source','redirect'),redirectUrl:'https://break.test/'},
+            {...site('break','block'),patterns:['break.test']}];
+          const breakRule=rule('break',until('14:50'));
+          mount('redirected-opening','redirect-source',{sites:redirects,rules:[rule('redirect-source',until('14:30')),breakRule]},
+            {sites:redirects,rules:[rule('redirect-source',always),breakRule]});
+          const custom=compileInstalledRules({sites:[],rules:[],legacy:{sets:[1],options:{
+            numSets:'1',timerId1:'88888888-8888-4888-8888-000000000002',sites1:'example.test',times1:'1400-1421',days1:Array(7).fill(true),
+            activeBlock1:true,blockURL1:'https://break.test/lb-custom',reloadSecs1:'5',
+          }}});
+          mount('custom-retry',custom.sites[0].id,custom,custom,new Date(2026,11,7,14,20,57).getTime());
+          const scoped={sites:[site('firm','block'),{...site('opted','block'),patterns:['opted.test']}],
+            rules:[rule('firm',always),rule('opted',always,{allowOverride:true})]};
+          mount('override-scope','firm',{...scoped,classicGeneral:{orm:'5'}},{...scoped,classicGeneral:{orm:'9'}});
           const roles=[site('role-hard','block'),site('role-filter','filter')];
           const shared=rule('shared',until('14:50'),{name:'Reading limit',members:roles.map(s=>s.id)});
           mount('shared-roles','role-hard',{sites:roles,rules:[shared]},{sites:[...roles].reverse(),rules:[shared]});
@@ -693,11 +713,28 @@ def preview_parity(browser, url):
     assert rendered is True, rendered
     css=lambda selector: browser.find_element(By.CSS_SELECTOR,selector)
     text=lambda selector: css(selector).text
-    def local_time(minute):
+    def local_time(minute, second=0):
         return browser.execute_script("""
           return new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'})
-            .format(new Date(2026,11,7,14,arguments[0]));
-        """, script_args=[minute])
+            .format(new Date(2026,11,7,14,arguments[0],arguments[1]));
+        """, script_args=[minute,second])
+    def control(root, key):
+        return css(f'#{root} [data-preview-control={key}]')
+    def open_detail(root, key):
+        selector=f'#{root} [data-preview-detail={key}]'
+        if not css(selector).get_property('open'):
+            css(selector+' > summary').click()
+    def test_page(root, url):
+        open_detail(root,'page-test')
+        field=control(root,'page-url')
+        field.clear()
+        field.send_keys(url)
+        control(root,'page-test-submit').click()
+    def advance_seconds(root, seconds):
+        field=control(root,'step-seconds')
+        field.clear()
+        field.send_keys(str(seconds))
+        control(root,'step-submit').click()
     page_return, filter_end = local_time(30), local_time(50)
     assert page_return in text('#predictions .preview-gate')
     assert 'No unfiltered access predicted' in text('#predictions .preview-gate')
@@ -719,6 +756,54 @@ def preview_parity(browser, url):
     assert not browser.find_elements(By.CSS_SELECTOR,'#blank-response [data-preview-control=password-submit]')
     css('#blank-response [data-preview-control=return]').click()
     assert css('#blank-response [data-preview-control=password-submit]').is_displayed()
+
+    # The blank destination is unchanged, but the source opening moves.
+    revisit='Earliest access if you return to the original page:'
+    changed_opening=local_time(60)
+    impact=text('#blank-opening .preview-impact')
+    assert 'Original page access if you return:' in impact and page_return in impact and changed_opening in impact, impact
+    gate=text('#blank-opening .preview-gate')
+    assert any(revisit in line and changed_opening in line for line in gate.splitlines()), gate
+    assert 'Automatic retry' not in gate
+    open_detail('blank-opening','rule-details')
+    saved=text('#blank-opening .preview-comparison > section:first-child')
+    assert revisit in saved and page_return in saved, saved
+    shot('preview-blank-revisit','#blank-opening .preview-gate')
+    advance_seconds('blank-opening',40*60)
+    assert css('#blank-opening [aria-label="Simulated blank page"]').is_displayed()
+    assert 'Showing a blank page' in text('#blank-opening .preview-comparison > section:first-child')
+    control('blank-opening','return').click()
+    assert 'Access allowed' in text('#blank-opening .preview-gate-title')
+
+    # Destination access and an explicit return to the source have independent openings.
+    test_page('redirected-opening','https://example.test/article')
+    gate=text('#redirected-opening .preview-gate')
+    assert 'The destination is blocked' in gate and 'https://break.test/' in gate, gate
+    assert any('Earliest possible access to the destination:' in line and filter_end in line for line in gate.splitlines()), gate
+    assert any(revisit in line and page_return in line for line in gate.splitlines()), gate
+    assert 'Automatic retry' not in gate
+    open_detail('redirected-opening','rule-details')
+    saved=text('#redirected-opening .preview-comparison > section:first-child')
+    assert 'No opening predicted if you return to the original page.' in saved, saved
+    impact=text('#redirected-opening .preview-impact')
+    assert 'Original page access if you return: no predicted opening →' in impact and page_return in impact, impact
+    shot('preview-redirect-revisit','#redirected-opening .preview-gate')
+    control('redirected-opening','advance-15m').click()
+    assert 'The destination is blocked' in text('#redirected-opening .preview-gate-title')
+    control('redirected-opening','return').click()
+    assert 'Access allowed' in text('#redirected-opening .preview-gate-title')
+
+    # Only the configured custom page retries; its retry does not define the opening.
+    test_page('custom-retry','https://example.test/article')
+    gate=text('#custom-retry .preview-gate')
+    assert revisit in gate and local_time(21) in gate, gate
+    assert 'Automatic retry from the custom block page:' in gate and local_time(21,2) in gate, gate
+    shot('preview-custom-retry','#custom-retry .preview-gate')
+    advance_seconds('custom-retry',3)
+    assert 'Tab redirected' in text('#custom-retry .preview-gate-title')
+    advance_seconds('custom-retry',2)
+    assert 'Access allowed' in text('#custom-retry .preview-gate-title')
+
     assert 'Start the 20-second entry wait' in text('#waits .preview-gate-title')
     css('#waits [data-preview-control=start-wait]').click()
     assert '20 s' in text('#waits [data-preview-control=finish-wait]')
@@ -750,7 +835,32 @@ def preview_parity(browser, url):
     css('#quota [data-preview-control=timer-override]').click()
     message=text('#quota [data-preview-detail=timed-access]')
     assert 'Override denied' in message and 'No active lockdown or override' in message, message
-    print('PASS Preview compares opening times, tests web and file addresses, and reports denied overrides without changing access.')
+
+    # An override requested on a firm rule is still global, even off-policy.
+    test_page('override-scope','https://example.test/article')
+    open_detail('override-scope','timed-access')
+    control('override-scope','timer-override').click()
+    timer=text('#override-scope [data-preview-detail=timed-access]')
+    assert any('Draft: Temporary override active until' in line and local_time(25) in line for line in timer.splitlines()), timer
+    assert any('Saved: Temporary override active until' in line and local_time(29) in line for line in timer.splitlines()), timer
+    gate=text('#override-scope .preview-gate')
+    assert 'firm is blocked' in gate and 'No restriction bypassed on this page.' in gate, gate
+    assert control('override-scope','timer-cancel').is_displayed()
+    shot('preview-global-override','#override-scope [data-preview-detail=timed-access]')
+    test_page('override-scope','https://opted.test/article')
+    assert 'Access granted · temporary override' in text('#override-scope .preview-gate-title')
+    test_page('override-scope','https://unmatched.test/article')
+    assert 'No restriction bypassed on this page.' in text('#override-scope .preview-gate')
+    control('override-scope','advance-5m').click()
+    timer=text('#override-scope [data-preview-detail=timed-access]')
+    assert 'Draft: No active lockdown or override.' in timer and 'Saved: Temporary override active until' in timer, timer
+    control('override-scope','timer-cancel').click()
+    timer=text('#override-scope [data-preview-detail=timed-access]')
+    assert 'No active lockdown or override.' in timer and 'Temporary override active until' not in timer, timer
+    assert not browser.find_elements(By.CSS_SELECTOR,'#override-scope [data-preview-control=timer-cancel]')
+    test_page('override-scope','https://opted.test/article')
+    assert 'is blocked by opted' in text('#override-scope .preview-gate-title')
+    print('PASS Preview compares source and destination openings and custom retries, tests web and file addresses, and cancels global overrides off-policy.')
 
 
 def main():
@@ -771,7 +881,7 @@ def main():
             cap=browser.start_session();print('Firefox',cap['browserVersion']);browser.set_window_rect(width=1280,height=960)
             origin=f'http://127.0.0.1:{server.server_port}/'
             if args.preview_parity:
-                preview_parity(browser,origin+'settings/')
+                preview_parity(browser,origin+'settings/',args.screenshots)
                 return
             browser.navigate(origin)
             Wait(browser, timeout=10).until(lambda _: browser.find_element(By.ID,'view-title').text=='YouTube')

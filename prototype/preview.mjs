@@ -49,12 +49,15 @@ function warningText(site, now) {
   return `Advance warning: ${site.warning.ruleName} will block access in ${Math.ceil((site.warning.time - now) / 1000)} s (${clock(site.warning.time)}).`;
 }
 
-function timerText(site, now) {
+function timerText(site, now, overrideUntil) {
   const messages = [];
-  if (site.lockdownUntil > now) messages.push(`Lockdown active until ${clock(site.lockdownUntil)}.`);
-  if (site.overrideUntil > now) {
-    const effect = site.overrideApplied ? 'opted-in restrictions bypassed; other restrictions still apply' : 'no restriction bypassed';
-    messages.push(`Temporary override active until ${clock(site.overrideUntil)}; ${effect}.`);
+  if (site?.lockdownUntil > now) messages.push(`Lockdown active until ${clock(site.lockdownUntil)}.`);
+  if (overrideUntil > now) messages.push(`Temporary override active until ${clock(overrideUntil)}.`);
+  if (site?.overrideUntil > now && site.overrideUntil !== overrideUntil) {
+    messages.push(`Site-specific override active until ${clock(site.overrideUntil)}.`);
+  }
+  if (overrideUntil > now || site?.overrideUntil > now) {
+    messages.push(site?.overrideApplied ? 'This visit bypasses opted-in restrictions; other restrictions still apply.' : 'No restriction bypassed on this page.');
   }
   return messages.join(' ');
 }
@@ -94,7 +97,16 @@ function stateText(site) {
 
 const departureText = ({response,to}) => response.action === 'blank'
   ? 'The block response replaced the simulated document with a blank page.'
-  : `The simulated tab redirected to ${to}. No address was opened.`;
+  : `The simulated tab redirected to ${to}. Preview did not open the address in Firefox.`;
+
+function revisitText({revisitTime, retryTime}) {
+  const opening = revisitTime == null ? 'No opening predicted if you return to the original page.'
+    : `Earliest access if you return to the original page: ${clock(revisitTime)}.`;
+  return retryTime == null ? opening : `${opening} Automatic retry from the custom block page: ${clock(retryTime)}.`;
+}
+
+const openingTime = time => time == null ? 'no predicted opening' : clock(time);
+const originalOpening = site => site.departure ? site.departure.revisitTime : site.state === 'blocked' ? site.nextTime : undefined;
 const sameBalance = (a, b) => a === b || (a != null && b != null && Math.abs(a - b) < 1e-7);
 const limitingBudgets = site => site.budgets.filter(rule => rule.active && sameBalance(rule.balance, site.remainingMinutes));
 
@@ -104,12 +116,18 @@ function draftImpact(before, after, limiting) {
   if (stateText(before) !== stateText(after)) lines.push(`Access: ${stateText(before)} → ${stateText(after)}.`);
   if (before.departure && after.departure && before.departure.to !== after.departure.to)
     lines.push(`Redirect destination: ${before.departure.to} → ${after.departure.to}.`);
-  if (before.state === 'blocked' && after.state === 'blocked') {
-    const opening = time => time == null ? 'no predicted opening' : clock(time);
-    if (before.nextTime !== after.nextTime) lines.push(`Page access: ${opening(before.nextTime)} → ${opening(after.nextTime)}.`);
+  if (before.departure || after.departure) {
+    const oldTime = originalOpening(before), newTime = originalOpening(after);
+    if (oldTime !== undefined && newTime !== undefined && oldTime !== newTime) {
+      lines.push(`Original page access if you return: ${openingTime(oldTime)} → ${openingTime(newTime)}.`);
+    }
+  }
+  if (before.state === 'blocked' && after.state === 'blocked' && Boolean(before.departure) === Boolean(after.departure)) {
+    const page = after.departure ? 'Destination' : 'Page';
+    if (before.nextTime !== after.nextTime) lines.push(`${page} access: ${openingTime(before.nextTime)} → ${openingTime(after.nextTime)}.`);
     if (before.unfilteredTime !== after.unfilteredTime &&
         (before.unfilteredTime !== before.nextTime || after.unfilteredTime !== after.nextTime)) {
-      lines.push(`Unfiltered access: ${opening(before.unfilteredTime)} → ${opening(after.unfilteredTime)}.`);
+      lines.push(`Unfiltered ${after.departure ? 'destination access' : 'access'}: ${openingTime(before.unfilteredTime)} → ${openingTime(after.unfilteredTime)}.`);
     }
   }
   const active = new Map(before.budgets.filter(rule => rule.active).map(rule => [rule.id, rule]));
@@ -131,12 +149,14 @@ function draftImpact(before, after, limiting) {
 
 function nextAccess(site) {
   if (site.state !== 'blocked') return null;
-  if (site.nextTime == null) return 'No page opening predicted with the current settings and tab activity. Time away or a different schedule may be needed.';
-  if (site.nextTime === site.unfilteredTime) return `Earliest possible access: ${clock(site.nextTime)} (other restrictions may still apply).`;
-  const pageAccess = site.response?.action === 'filter' ? 'If Firefox can apply the filter, the page is accessible now.'
-    : `Earliest possible access: ${clock(site.nextTime)} if Firefox can apply the filter.`;
-  const unfiltered = site.unfilteredTime == null ? 'No unfiltered access predicted with the current settings.'
-    : `Earliest unfiltered access: ${clock(site.unfilteredTime)} (other restrictions may still apply).`;
+  const page = site.departure ? 'destination' : 'page';
+  const target = site.departure ? ' to the destination' : '';
+  if (site.nextTime == null) return `No ${page} opening predicted with the current settings and tab activity. Time away or a different schedule may be needed.`;
+  if (site.nextTime === site.unfilteredTime) return `Earliest possible access${target}: ${clock(site.nextTime)} (other restrictions may still apply).`;
+  const pageAccess = site.response?.action === 'filter' ? `If Firefox can apply the filter, the ${page} is accessible now.`
+    : `Earliest possible access${target}: ${clock(site.nextTime)} if Firefox can apply the filter.`;
+  const unfiltered = site.unfilteredTime == null ? `No unfiltered access${target} predicted with the current settings.`
+    : `Earliest unfiltered access${target}: ${clock(site.unfilteredTime)} (other restrictions may still apply).`;
   return `${pageAccess} ${unfiltered}`;
 }
 
@@ -246,6 +266,8 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   const savedRun = savedSite || tab.url ? simulate(saved, {...args,actions:visitActions(scenario.actions,saved),syntheticSites:savedSyntheticSites,...(snapshotMode && snapshot.checkpoint && {checkpoint:snapshot.checkpoint})}) : null;
   const current = visitResult(currentRun.timeline.at(-1),siteId);
   const previous = visitResult(savedRun?.timeline.at(-1),siteId);
+  const draftTimers = timerText(current, currentRun.end, currentRun.visit.overrideUntil);
+  const savedTimers = savedRun ? timerText(previous, savedRun.end, savedRun.visit.overrideUntil) : '';
 
   function el(tag, cls, text) {
     const node = doc.createElement(tag);
@@ -354,11 +376,12 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     }
     return item;
   }
-  function resultCard(title, site, now, config) {
+  function resultCard(title, site, now, config, timers) {
     const card = el('section', 'card stack preview-result');
     card.append(el('h3', '', title));
     if (!site) {
       card.append(el('p', 'muted', tab.url ? 'No matching profile in the saved version.' : 'This site is not in the saved version.'));
+      if (timers) card.append(el('p', 'preview-binding', timers));
       return card;
     }
     card.append(el('span', `preview-state preview-state-${site.state}`, stateText(site)));
@@ -380,11 +403,10 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     }
     const profiles = profileNames(site,config);
     if (profiles.length>1 || profiles.length && !site.profiles.includes(siteId)) card.append(el('p', 'preview-binding', `Matching profiles: ${profiles.join(' · ')}`));
-    const timers = timerText(site, now);
     if (timers) card.append(el('p', 'preview-binding', timers));
     const warning = warningText(site, now);
     if (warning) card.append(el('p', 'preview-warning', warning));
-    if (site.departure) card.append(el('p', 'preview-binding', departureText(site.departure)));
+    if (site.departure) card.append(el('p', 'preview-binding', departureText(site.departure)), el('p', '', revisitText(site.departure)));
     if (site.response?.action === 'filter') card.append(el('p', 'preview-binding', `Filter: ${filterLabel(site.response.filter)} · ${site.response.muted ? 'Audio muted' : 'Audio not muted'}`));
     else if (site.response?.muted) card.append(el('p', 'preview-binding', 'Audio muted.'));
     if (site.response?.filterUnavailable) card.append(el('p', 'preview-binding', 'Firefox cannot filter this address. It would show the block page instead.'));
@@ -406,7 +428,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   const page = el('div', 'preview-page stack');
   const picker = el('div', 'preview-scenario-bar');
   const comparison = el('div', 'preview-comparison');
-  comparison.append(resultCard('Saved rules', previous, savedRun?.end, saved), resultCard('Draft rules', current, currentRun.end, draft));
+  comparison.append(resultCard('Saved rules', previous, savedRun?.end, saved, savedTimers), resultCard('Draft rules', current, currentRun.end, draft, draftTimers));
   const assumptions=el('details','context-note');
   assumptions.append(el('summary','','How to read the comparison'),el('p','','Both versions replay the same visit. The time left reflects time limits, not entry waits or scheduled blocks. Predictions assume no further counted use and unchanged tab activity. The usage clock moves only when you advance it, independently of editing windows.'));
   if(live && snapshotMode) assumptions.append(el('p','','Starting balances and pending interruption accounting are copied from the saved engine snapshot. The simulation never changes real usage, tabs, settings or editing windows.'));
@@ -448,15 +470,15 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   gateTitle.tabIndex = -1;
   gate.append(gateTitle);
   if (gateMessage) gate.append(el('p', '', gateMessage));
-  if (current.departure) gate.append(el('p', '', `${departureText(current.departure)} Return to revisit the previous page.`));
-  else if (tab.url || tab.private) gate.append(el('p', 'muted preview-context', `${tab.private ? 'Private tab' : 'Normal tab'} · ${current.url || tab.url || 'Synthetic page'}`));
+  if (current.departure) {
+    gate.append(el('p', '', `${departureText(current.departure)} Use Return to revisit the original page.`), el('p', '', revisitText(current.departure)));
+  } else if (tab.url || tab.private) gate.append(el('p', 'muted preview-context', `${tab.private ? 'Private tab' : 'Normal tab'} · ${current.url || tab.url || 'Synthetic page'}`));
   const profiles = profileNames(current,draft);
   if(profiles.length>1 || profiles.length && !current.profiles.includes(siteId)) gate.append(el('p','preview-binding',`Matching profiles: ${profiles.join(' · ')}`));
   if(!tab.url && !current.departure) gate.append(el('p','setting-help','The synthetic page assumes a match to the selected profile and its associated restrictions. Enter an address to evaluate actual matching, including other overlapping targets.'));
   const gateWarning = warningText(current, currentRun.end);
   if (gateWarning) gate.append(el('p', 'preview-warning', gateWarning));
-  const gateTimers = timerText(current, currentRun.end);
-  if (gateTimers) gate.append(el('p', 'preview-binding', gateTimers));
+  if (draftTimers) gate.append(el('p', 'preview-binding', draftTimers));
   if (current.response?.action === 'filter') {
     // Generated sample only: never load the page or its HTML/media, and do
     // not apply any custom stylesheet from the saved Classic options.
@@ -649,7 +671,8 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     submit.dataset.previewControl = `timer-${type}`;
     timerForm.append(submit);
   }
-  if (current.overrideUntil > currentRun.end || previous?.overrideUntil > savedRun?.end) {
+  const canCancel = (site, run) => run && (run.visit.overrideUntil > run.end || site?.overrideUntil > run.end);
+  if (canCancel(current,currentRun) || canCancel(previous,savedRun)) {
     timerForm.append(button('Cancel override','timer-cancel',()=>add({type:'cancel-override',site:siteId})));
   }
   timerForm.addEventListener('submit', event => {
@@ -660,7 +683,11 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       add({type: event.submitter.value, site: siteId, minutes});
     });
   });
-  temporary.body.append(el('p', '', gateTimers || 'No active lockdown or override.'), timerForm);
+  const inactiveTimers = 'No active lockdown or override.';
+  if (savedRun && savedTimers !== draftTimers) {
+    temporary.body.append(el('p', '', `Draft: ${draftTimers || inactiveTimers}`), el('p', '', `Saved: ${savedTimers || inactiveTimers}`));
+  } else temporary.body.append(el('p', '', draftTimers || inactiveTimers));
+  temporary.body.append(timerForm);
   const draftNotice = currentRun.timeline.at(-1).notice, savedNotice = savedRun?.timeline.at(-1).notice;
   const timerNotice = savedRun && draftNotice !== savedNotice
     ? [draftNotice && `Draft: ${draftNotice}`,savedNotice && `Saved: ${savedNotice}`].filter(Boolean).join(' ') : draftNotice;
@@ -758,7 +785,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       const gateName = snapshot.gate === 'repeat' ? 'Re-entry interruption · ' : snapshot.gate === 'entry' ? 'Entry delay · ' : '';
       event.append(el('strong', '', eventText(row.label)), el('p', '', `${gateName}${stateText(snapshot)}`),
         el('p', 'muted', `Time counted: ${duration(snapshot.countedMinutes)} · ${limitText(snapshot)}`));
-      const timers = timerText(snapshot, row.time);
+      const timers = timerText(snapshot, row.time, row.visit.overrideUntil);
       if (timers) event.append(el('p', 'muted', timers));
       const warning = warningText(snapshot, row.time);
       if (warning) event.append(el('p', 'preview-warning', warning));
@@ -766,6 +793,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       if (balances.length) event.append(el('p', 'preview-trace-balances', balances.join(' · ')));
       const predicted = nextAccess(snapshot);
       if (predicted) event.append(el('p', '', predicted));
+      if (snapshot.departure) event.append(el('p', '', revisitText(snapshot.departure)));
       item.append(event);
       list.append(item);
     }

@@ -258,6 +258,72 @@ test('another tab can start the Advanced filter minimum while the queried tab wa
   assert.equal(result.state,'allowed');
 });
 
+test('a projected close during Advanced grace does not open the requested URL',()=>{
+  const closeAt=new Date(2026,11,7,14).getTime(), start=closeAt-5000;
+  for (const [times,expected] of [['0000-2400',null],['1359-1401',closeAt+120_000]]) {
+    const cfg=withAdvanced([{times:'1400-1402',closeTab:true,waitSecs:'30'},{times}]);
+    const ids=cfg.sites.map(site=>site.id), site=ids[1], url='https://example.com/article';
+    const result=simulate(cfg,{start,visitSite:site,actions:[
+      {type:'open',site,url},{type:'advance',seconds:5},
+    ]});
+    assert.equal(result.timeline[1].visit.state,'blocked');
+    assert.equal(result.timeline[1].visit.nextTime,expected);
+    assert.equal(result.visit.state,'closed');
+
+    const live=createEngine(cfg,{start,requireGate:true});
+    live.applyAll(ids.map(site=>({type:'open',site,url,tab:1,loadedTime:start,gated:true,waitGate:true})));
+    assert.equal(live.nextAccessTime(ids,{tabId:1}),expected);
+  }
+});
+
+test('a shared filter minimum follows the secondary tab after departure',()=>{
+  const departureAt=new Date(2026,11,7,14).getTime(), start=departureAt-60_000;
+  const primary='https://example.com/primary', secondary='https://example.com/secondary';
+  const landing='https://landing.example/';
+  const schedule=(start,end)=>[{days:[1],start,end}];
+  const nativeGate={...visit('native'),patterns:['example.com/primary']};
+  for (const family of ['Advanced','native']) for (const destination of [null,'https://outside.example/',landing]) {
+    const label=`${family} ${destination ?? 'close'}`, blockedUntil=departureAt+7*60_000;
+    const minStartedAt=departureAt+(destination===landing ? 1 : 4)*60_000;
+    const minUntil=minStartedAt+5*60_000;
+    const sets=[{sites:'example.com/primary',times:'1359-1404'}];
+    const sites=[nativeGate], rules=[block('native-gate',nativeGate.id,{schedule:schedule('13:59','14:07')})];
+    if (family==='Advanced') sets.push({sites:'example.com/secondary',times:'1400-1410',
+      ...(destination ? {blockURL:destination} : {closeTab:true})});
+    else {
+      sites.push({...visit('depart'),patterns:['example.com/secondary'],
+        blockAction:destination ? 'redirect' : 'close',redirectUrl:destination});
+      rules.push(block('depart-rule','depart',{schedule:schedule('14:00','14:10')}));
+    }
+    sets.push({sites:'example.com landing.example',times:'1401-1405',applyFilter:true,minBlock:'5'});
+    const cfg=withAdvanced(sets,sites,rules), filter=cfg.sites.find(site=>site.blockAction==='filter').id;
+    const visitSite=nativeGate.id;
+    const result=simulate(cfg,{start,visitSite,actions:[
+      {type:'open',site:visitSite,url:primary},
+      {type:'open',site:visitSite,tab:'second',url:secondary},
+      {type:'advance',seconds:10*60},
+    ]});
+    assert.equal(result.timeline[2].visit.nextTime,blockedUntil,label);
+    assert.equal(result.timeline[2].visit.unfilteredTime,Math.max(blockedUntil,minUntil),label);
+    assert.equal(result.timeline.findLast(row=>row.time===minStartedAt).sites[filter].minBlockUntil,minUntil,label);
+
+    const live=createEngine(cfg,{start,requireGate:true});
+    const ids=cfg.sites.map(site=>site.id);
+    live.applyAll(ids.flatMap(site=>[
+      {type:'open',site,tab:1,url:primary,gated:true,waitGate:true},
+      {type:'open',site,tab:2,url:secondary},
+    ]));
+    assert.equal(live.nextAccessTime(ids,{tabId:1}),blockedUntil,label);
+    assert.equal(live.nextAccessTime(ids,{tabId:1,includeFilters:true}),Math.max(blockedUntil,minUntil),label);
+    live.advanceTo(departureAt,{sampled:false});
+    live.applyAll(ids.map(site=>destination
+      ? {type:'activity',site,tab:2,url:destination}
+      : {type:'close',site,tab:2}));
+    live.advanceTo(minStartedAt,{sampled:false});
+    assert.equal(live.snapshot()[filter].minBlockUntil,minUntil,label);
+  }
+});
+
 test('an Advanced filter bypassed for its entire band never starts a forecast minimum',()=>{
   const native=visit('native');
   const cfg=withAdvanced([{times:'1430-1431',applyFilter:true,minBlock:'10',allowOverride:true}],[native],

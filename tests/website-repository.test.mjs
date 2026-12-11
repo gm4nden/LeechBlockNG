@@ -617,22 +617,35 @@ test('schema1 retired Advanced Statistics use their owning version’s offset, n
   assert.deepEqual(p.checkpoint().statistics[id],{start:at(8,15),total});
 });
 
-for(const restarted of [true,false]) test(`schema1 retired Statistics keep the start of ${restarted?'Restart All':'an unused Advanced set'}`,async()=>{
-  const clearedAt=at(10),shift=60*60_000,wallStart=restarted?at(10,2,7)+345:at(9,55);
-  const original=migrateLegacy({numSets:'1',clockOffset:'60',sites1:'cleared.example',activeBlock1:true,
-    closeTab1:true,days1:days,times1:'0000-0100'},{now:clearedAt}).config;
-  const cleared=migrateLegacy({numSets:'1',timerId1:original.legacy.options.timerId1,clockOffset:'60'},{now:clearedAt}).config;
-  const id=ruleId(original,1),checkpoint=createEngine(cleared,{start:clearedAt}).checkpoint();
-  const retired={[id]:{config:{sites:[],rules:[{id,legacySet:1,members:[],kind:'block'}]},checkpoint:{
+for(const [description,restarted,removed] of [
+  ['Restart All',true,false],
+  ['an unused Advanced set in a cleared slot',false,false],
+  ['an unused Advanced set whose slot was removed',false,true],
+  ['Restart All before removing a cleared slot',true,true]
+]) test(`schema1 retired Statistics keep the start of ${description}`,async()=>{
+  const createdAt=at(9,55),clearedAt=at(10),shift=60*60_000,wallStart=restarted?at(10,2,7)+345:createdAt;
+  const original=migrateLegacy({numSets:'2',clockOffset:'60',sites2:'cleared.example',activeBlock2:true,
+    closeTab2:true,days2:days,times2:'0000-0100'},{now:createdAt}).config;
+  const {timerId1,timerId2}=original.legacy.options;
+  const cleared=migrateLegacy({numSets:'2',timerId1,timerId2,clockOffset:'60'},{now:clearedAt}).config;
+  const current=removed?migrateLegacy({numSets:'1',timerId1,clockOffset:'60'},{now:clearedAt}).config:cleared;
+  const id=ruleId(original,2),checkpoint=createEngine(current,{start:clearedAt}).checkpoint();
+  const retired={[id]:{config:{sites:[],rules:[{id,legacySet:2,members:[],kind:'block'}]},checkpoint:{
     ...checkpoint,statistics:{[id]:{start:wallStart+(restarted?0:shift),total:0}}
   }}};
-  const physical={...cleared.legacy.options,timedata1:[Math.floor((wallStart+shift)/1000),0,0,0,0,0,0,0,0]};
-  const saved=previousProfile(cleared,checkpoint,retired);
-  saved[STATE].workspace.versions.unshift({
-    revision:6,date:new Date(clearedAt-60_000).toISOString(),summary:['Advanced set'],config:withCurrentAccess(original)
+  // Removing slot 2 leaves these old keys in storage, outside numSets.
+  const physical={...current.legacy.options,timerId2,timedata2:[Math.floor((wallStart+shift)/1000),0,0,0,0,0,0,0,0]};
+  const saved=previousProfile(current,checkpoint,retired),versions=saved[STATE].workspace.versions;
+  const clearedThenRemoved=removed && restarted;
+  versions[0].date=new Date(clearedThenRemoved?at(10,4):clearedAt).toISOString();
+  if(clearedThenRemoved) versions.unshift({
+    revision:6,date:new Date(clearedAt).toISOString(),summary:['Cleared Advanced set'],config:withCurrentAccess(cleared)
   });
-  await profile(cleared,saved,{readLegacyProfile:()=>physical});
-  const p=await profile(cleared,saved,{readLegacyProfile:()=>assert.fail('the upgraded row must not need the Classic slot')});
+  versions.unshift({
+    revision:5,date:new Date(createdAt).toISOString(),summary:['Advanced set'],config:withCurrentAccess(original)
+  });
+  await profile(current,saved,{readLegacyProfile:()=>physical});
+  const p=await profile(current,saved,{readLegacyProfile:()=>assert.fail('the upgraded row must not need the Classic slot')});
   const [archived]=p.repo.retiredStatistics();
   assert.equal(archived.start-archived.clockShift,wallStart);
   assert.equal(archived.total,0);

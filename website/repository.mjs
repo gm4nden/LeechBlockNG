@@ -244,7 +244,15 @@ function historicStatisticsShift(versions,id) {
   return 0;
 }
 
-function schemaOneStatisticsShift(rule,stat,versions,archivedAt,physical,physicalShift) {
+function hasNumberedSlot(options,id) {
+  for(let n=1;n<=Number(options?.numSets);n++) {
+    const timer=options['timerId'+n];
+    if(timer && legacyRuleId(timer)===id) return true;
+  }
+  return false;
+}
+
+function schemaOneStatisticsShift(rule,stat,versions,archivedAt,physical,physicalShift,priorSettings) {
   if(rule.classicClockShift!=null || rule.classicPolicy?.general?.clockOffset!=null) return statisticsShift(rule);
   const shift=historicStatisticsShift(versions,rule.id);
   if(!shift || stat.total!==0) return shift;
@@ -256,18 +264,26 @@ function schemaOneStatisticsShift(rule,stat,versions,archivedAt,physical,physica
     if(physical[0]===second) return shift;
     if(physical[0]===second+physicalShift/1000) return 0;
   }
-  // If the slot is gone, a zero row at or after retirement can be the old
-  // reset. Earlier rows still use the historical owner's clock.
-  return stat.start>=archivedAt?0:shift;
+  // Restart All could only reset the IDs in numbered slots. A positive
+  // shift can put an unused sample after retirement even when its slot was
+  // removed in that same save. Check History as well for a slot that was
+  // cleared and could still be restarted before it was later removed.
+  if(stat.start<archivedAt) return shift;
+  if(hasNumberedSlot(priorSettings,rule.id)) return 0;
+  const version=versions.findLast(({date})=>{
+    const savedAt=Date.parse(date);
+    return savedAt>=archivedAt && savedAt<=stat.start;
+  });
+  return hasNumberedSlot(version?.config.legacy?.options,rule.id)?0:shift;
 }
 
-function upgradeRetired(rows,versions,cp,physical,physicalShift) {
+function upgradeRetired(rows,versions,cp,physical,physicalShift,priorSettings) {
   const retired={},observed=new Map();
   for(const [id,row] of Object.entries(rows ?? {})) {
     const {classicBudget,classicBudgets,...old}=row;
     const rule=old.config.rules.find(rule=>rule.id===id),stat=old.checkpoint.statistics?.[id];
     if(rule?.legacySet && stat) {
-      const shift=schemaOneStatisticsShift(rule,stat,versions,old.checkpoint.time,physical.get(id),physicalShift);
+      const shift=schemaOneStatisticsShift(rule,stat,versions,old.checkpoint.time,physical.get(id),physicalShift,priorSettings);
       // Rebase Statistics alone. Changing the archived rule's clock would
       // reinterpret its fixed allowance boundaries and invalidate aging.
       const rebased=shiftStatistics(stat,shift,statisticsShift(rule));
@@ -422,7 +438,7 @@ function upgradeUsage(saved,usage,effective,raw,at,authored,managedSets) {
   source.overrideUsage=overrideUsage(priorSettings,at);
   mergeCalendarSeeds(seeds,previous,priorSettings,at,highWater);
   const checkpoint=createEngine(previous,{start:at,seeds,checkpoint:source}).checkpoint();
-  const {retired,observed}=upgradeRetired(saved.retired,saved.workspace.versions,checkpoint,physical,shift);
+  const {retired,observed}=upgradeRetired(saved.retired,saved.workspace.versions,checkpoint,physical,shift,priorSettings);
   archiveClearedStatistics(old,effective,raw,checkpoint,managedSets,retired);
   for(const rule of classicRules) if(seeds[rule.id] && checkpoint.budgets[rule.id]) {
     const archive=nativeArchive(retired[rule.id],rule.id);

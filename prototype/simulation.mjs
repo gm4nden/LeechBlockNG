@@ -2,7 +2,7 @@ import {Budget, sameAccounting} from './simulation-budget.mjs';
 import {DAY, MINUTE, compileSchedule, scheduleActive, nextScheduleChange, legacyFixedStart} from './simulation-time.mjs';
 import {matchesPage, classicPageMatch, cleanClassicURL} from './matching.mjs';
 import {compileInstalledRules} from './installed-rules.mjs';
-import {effectivePageResponse, filterUnavailableOnOpen} from './page-response.mjs';
+import {customBlockPage, effectivePageResponse, filterUnavailableOnOpen, redirectCycle} from './page-response.mjs';
 
 const nonnegative = value => Math.max(0, Number(value) || 0);
 // Engine state and duration deadlines use an elapsed ledger. Schedule queries
@@ -606,10 +606,33 @@ function previewResponse(site, response, url, departure) {
   if (effective?.action !== 'redirect' && effective?.action !== 'blank') return effective;
   const canonical = previewURLKey(effective.redirectUrl);
   const target = canonical ?? effective.redirectUrl;
-  if (departure?.sourceKey === target || departure?.redirectedBy.has(site.id)) return {action:'block'};
+  if (redirectCycle(departure,site.id,target)) return {action:'block'};
   if (!canonical && /^[\w-]+:/.test(target)) return {action:'block'};
   if (effective.action === 'redirect' && !site.classicPolicy && !/^https?:\/\//.test(canonical ?? '')) return {action:'block'};
   return effective;
+}
+
+function previewReturn(target, current, at) {
+  return {...target,departure:undefined,loadedTime:at,focused:current.focused,active:current.active,
+    browserActive:current.browserActive,classicFocused:current.classicFocused,private:current.private};
+}
+
+// A forecast can branch from a real visit. Never extend its redirect chain in place.
+function previewNavigation(old, site, response, now, clock) {
+  const chain = old.departure, source = chain?.source ?? old;
+  const departure = {site:site.id,response,source,sourceKey:chain?.sourceKey ?? previewURLKey(source.url) ?? source.url,
+    redirectedBy:new Set(chain?.redirectedBy).add(site.id),visitedKeys:new Set(chain?.visitedKeys)};
+  if (response.action === 'close') return {...old,closed:true,departure};
+  const url = previewURLKey(response.redirectUrl) ?? response.redirectUrl;
+  departure.visitedKeys.add(url);
+  // The custom receiver retries the most recent blocked URL, not the first
+  // page in the chain. Like Return, the retry starts a fresh navigation.
+  if (site.classicPolicy?.reloadSecs > 0 && customBlockPage(url)) {
+    departure.retryAt = now + Math.ceil(site.classicPolicy.reloadSecs)*1000;
+    departure.retryTarget = chain ? {...old,departure:undefined} : old;
+  }
+  return {id:old.id,url,loadedTime:wallTime(clock,now),focused:old.focused,active:old.active,
+    browserActive:old.browserActive,classicFocused:old.classicFocused,private:old.private,audio:false,departure};
 }
 
 const needsPasswordAdmission = (site, rule, time) => !bypassed(site, rule, time) && hardRuleBinds(rule, time);
@@ -756,14 +779,24 @@ function forecastClockBoundary(offsets, from, until) {
   return boundary;
 }
 
-function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, availableAt, includeFilters, filterGates) {
+function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, availableAt, includeFilters, filterGates, previewTabs, revisit) {
   const selected = new Set(subjects.map(([site])=>site));
   const keys = new Set(targets);
   // A minimum belongs to the set, not the queried tab. Follow shared sets
   // to other matching tabs, whose earlier sets may in turn control ownership.
   const shared = orderedSites.filter(site=>site.classicPolicy && site.rules[0].enabled && nonnegative(site.classicPolicy.minBlock));
   const connectedSets = new Set();
-  for (let size = 0; keys.size !== size;) {
+  const mayNavigate = site => {
+    if (site.blockAction === 'redirect' || site.blockAction === 'blank')
+      for (const tab of site.tabs.values()) if (tab.matched && !tab.countOnly) return true;
+    return false;
+  };
+  // Redirects can connect otherwise independent sets by navigating into a
+  // shared minimum. A revisit can also query sets the physical tab has left.
+  if (shared.length && (revisit || orderedSites.some(mayNavigate))) {
+    for (const site of orderedSites) for (const [id,tab] of site.tabs)
+      if (tab.matched && !tab.countOnly) keys.add(keyFor(id,tab));
+  } else for (let size = 0; keys.size !== size;) {
     size = keys.size;
     for (const site of shared) {
       if (!site.tabs.size || connectedSets.has(site)) continue;
@@ -775,63 +808,124 @@ function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, ava
     }
   }
   const singleTab = keys.size === 1 && typeof keys.values().next().value !== 'object';
-  const pages = new Map();
-  for (const key of keys) pages.set(key,{classic:[],native:[],target:targets.has(key)});
-  const visits = new Map(), projected = [], offsets = new Set();
-  const fixed = new Set(), addFixed = time => { if (time > now) fixed.add(time); };
-  for (const source of orderedSites) {
-    const classic = source.classicPolicy;
-    if (classic && !source.rules[0].enabled) continue;
-    let site;
-    for (const id of singleTab ? keys : source.tabs.keys()) {
-      const tab = source.tabs.get(id);
-      if (!tab?.matched || tab.countOnly) continue;
-      const page = pages.get(keyFor(id,tab));
-      if (!page) continue;
-      page.url = tab.url;
-      if (classic) {
-        if (!site) {
-          const original = source.rules[0], available = availableAt(original);
-          const budget = original.budget && {usable: time => available != null && available <= time};
-          site = {...source, tabs:new Map(), rules:[{...original,budget}]};
-          projected.push(site);
-          addFixed(site.lockdownUntil);
-          addFixed(site.overrideUntil);
-          addFixed(available);
-          offsets.add(original.clock.offset);
-        }
-        const previous = tab.legacyVisit;
-        let visit = visits.get(previous);
-        if (!visit) {
-          visit = {...previous, navigationRules:new Map(previous.navigationRules), navigationCandidates:new Map()};
-          visits.set(previous,visit);
-        }
-        const copy = {...tab,legacyVisit:visit,legacyWait:tab.legacyWait && {...tab.legacyWait}};
-        site.tabs.set(id,copy);
-        page.classic.push({site, tab:copy, selected:selected.has(source)});
-        if (tab.loadedTime != null && nonnegative(classic.waitSecs))
-          addFixed(elapsedTime(site.clock,tab.loadedTime) + nonnegative(classic.waitSecs)*1000);
-      } else {
-        site ??= {source, selected:selected.has(source), rules:source.rules.filter(isHardRule),
-          response:blockResponse(source)};
-        page.native.push(site);
-      }
+  const pages = new Map(), documents = new Set();
+  const projections = new Map(), projected = [], probes = [], visits = new Map(), sampledVisits = new Set();
+  const offsets = new Set(), fixed = new Set(), allClassic = [projected,probes];
+  let cursor = now, deadlines, index = 0, clockBoundary, next, calendar;
+  const addFixed = time => {
+    if (time > cursor && !fixed.has(time)) {
+      fixed.add(time);
+      deadlines = null;
     }
-    if (site && !classic) {
-      addFixed(source.lockdownUntil);
-      addFixed(source.overrideUntil);
-      for (const rule of site.rules) {
+  };
+  const isolatedSite = source => ({...source,tabs:new Map(),entryDone:new Set(),passwordRules:new Set()});
+  function projection(source) {
+    let entry = projections.get(source);
+    if (entry) return entry;
+    const choice = selected.has(source);
+    addFixed(source.lockdownUntil);
+    addFixed(source.overrideUntil);
+    if (source.classicPolicy) {
+      const original = source.rules[0], available = availableAt(original);
+      const budget = original.budget && {usable: time => available != null && available <= time};
+      const site = {...isolatedSite(source),rules:[{...original,budget}]};
+      addFixed(available);
+      offsets.add(original.clock.offset);
+      projected.push(site);
+      entry = {site,selected:choice};
+    } else {
+      const rules = source.rules.filter(isHardRule);
+      for (const rule of rules) {
         addFixed(availableAt(rule));
         offsets.add(rule.clock.offset);
       }
+      entry = {source,rules,selected:choice,response:blockResponse(source)};
+    }
+    projections.set(source,entry);
+    return entry;
+  }
+  function addClassic(page, entry, tab) {
+    const {site} = entry;
+    if (page.request) {
+      const probe = isolatedSite(site);
+      probe.tabs.set(page.id,tab);
+      probes.push(probe);
+      page.classic.push({...entry,tab,probe});
+    } else {
+      site.tabs.set(page.id,tab);
+      page.classic.push({...entry,tab});
+      if (tab.loadedTime != null && nonnegative(site.classicPolicy.waitSecs))
+        addFixed(elapsedTime(site.clock,tab.loadedTime) + nonnegative(site.classicPolicy.waitSecs)*1000);
+    }
+  }
+  for (const source of orderedSites) {
+    if (source.classicPolicy && !source.rules[0].enabled) continue;
+    for (const id of singleTab ? keys : source.tabs.keys()) {
+      const tab = source.tabs.get(id);
+      if (!tab?.matched || tab.countOnly) continue;
+      const key = keyFor(id,tab);
+      if (!keys.has(key)) continue;
+      let page = pages.get(key);
+      if (!page) {
+        page = {id,sample:previewTabs?.get(id) ?? tab,url:tab.url,filterUnavailable:filterUnavailableOnOpen(tab.url),classic:[],native:[],
+          target:!revisit && targets.has(key),departure:previewTabs?.get(id)?.departure};
+        pages.set(key,page);
+        documents.add(page);
+      }
+      const entry = projection(source);
+      if (source.classicPolicy) {
+        const previous = tab.legacyVisit;
+        let visit = visits.get(previous);
+        if (!visit) {
+          visit = {...previous,navigationRules:new Map(previous.navigationRules),navigationCandidates:new Map()};
+          visits.set(previous,visit);
+        }
+        addClassic(page,entry,{...tab,legacyVisit:visit,legacyWait:tab.legacyWait && {...tab.legacyWait}});
+      } else page.native.push(entry);
     }
   }
 
-  const deadlines = [...fixed].sort((a,b)=>a-b), cycles = new Map(), edges = new Map();
-  const earlier = new Set(), renewing = [];
-  for (const page of pages.values()) page.filterUnavailable = filterUnavailableOnOpen(page.url);
+  function samplePage(page, sample, previous) {
+    page.sample = sample;
+    page.url = sample.url;
+    page.filterUnavailable = filterUnavailableOnOpen(sample.url);
+    const visit = {navigationRules:new Map(),navigationCandidates:new Map()};
+    const admission = previous?.admission;
+    if (admission && (admission.until == null || admission.until > cursor)) {
+      const {host,path} = admissionTarget(sample.url);
+      if ((admission.host == null || admission.host === host) && (admission.path == null || admission.path === path))
+        visit.admission = admission;
+    }
+    for (const source of orderedSites) {
+      const policy = source.classicPolicy;
+      if (policy && !source.rules[0].enabled || !sample.url && !sample.members?.includes(source.id)) continue;
+      const tab = {url:'',legacyVisit:visit};
+      updateTab(source,tab,sample);
+      if (!tab.matched || tab.countOnly) continue;
+      const entry = projection(source);
+      if (!policy) {
+        page.native.push(entry);
+        continue;
+      }
+      const rule = entry.site.rules[0];
+      if (!page.request && navigationTracked(rule) && classicBinds(entry.site,rule,cursor,true) &&
+          !classicOverrideForTab(entry.site,rule,tab,cursor))
+        visit.navigationRules.set(rule.id,rule.members);
+      addClassic(page,entry,tab);
+    }
+    if (page.classic.length) sampledVisits.add(visit);
+  }
+
+  if (revisit) {
+    const request = {id:revisit.id,classic:[],native:[],target:true,request:true};
+    samplePage(request,{...revisit,loadedTime:null});
+    documents.add(request);
+  }
+  const bySet = (a,b) => a.classicPolicy.set - b.classicPolicy.set;
+  projected.sort(bySet);
+  const cycles = new Map(), edges = new Map();
+  const earlier = new Set(), renewing = [], departures = [];
   const unavailable = (page,site) => page.filterUnavailable || page.target && filterGates?.has(site.id);
-  let cursor = now, index = 0, clockBoundary, next, calendar;
   const watchSchedule = (rule,intervals) => {
     let edge = edges.get(rule);
     if (!edge || edge.intervals !== intervals || edge.time != null && edge.time <= cursor) {
@@ -844,6 +938,10 @@ function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, ava
     }
   };
   while (true) {
+    if (!deadlines) {
+      deadlines = [...fixed].filter(time=>time > cursor).sort((a,b)=>a-b);
+      index = 0;
+    }
     if (cursor >= deadlines[index]) {
       while (cursor >= deadlines[index]) ++index;
       cycles.clear();
@@ -854,9 +952,9 @@ function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, ava
     calendar = false;
 
     let blocked = false;
-    for (const page of pages.values()) {
+    for (const page of documents) {
       page.nativeRank = Infinity;
-      page.nativeGate = false;
+      page.nativeResponse = null;
       for (const {source,rules,response,selected} of page.native) {
         let binds = source.lockdownUntil > cursor;
         if (!binds) for (const rule of rules) {
@@ -869,11 +967,12 @@ function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, ava
         if (!binds) continue;
         const fallback = response.action === 'filter' && unavailable(page,source);
         if (page.target && selected && (response.action !== 'filter' || includeFilters || fallback)) blocked = true;
-        const effective = effectivePageResponse(response,page.url);
         const rank = fallback ? 3 : effectRank(source,response);
         if (rank < page.nativeRank) {
           page.nativeRank = rank;
-          page.nativeGate = fallback || effective.action === 'block' || effective.action === 'password';
+          page.nativeSite = source;
+          page.nativeResponse = previewResponse(source,response,page.url,page.departure);
+          page.nativeGate = fallback || page.nativeResponse.action === 'block' || page.nativeResponse.action === 'password';
         }
       }
     }
@@ -891,21 +990,36 @@ function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, ava
         settleClassic(site,cursor,earlier);
       }
       reconsider = false;
-      for (const page of pages.values()) {
+      for (const page of documents) {
+        // A detached request may inspect a set-wide minimum, but it cannot
+        // start or renew that minimum on behalf of a tab that is no longer there.
+        if (page.request) for (const {site,tab,probe} of page.classic) {
+          const rule = site.rules[0];
+          if (navigationTracked(rule) && classicBinds(site,rule,cursor,true) && !classicAdmission(tab,rule,cursor))
+            tab.legacyVisit.navigationRules.set(rule.id,rule.members);
+          else tab.legacyVisit.navigationRules.delete(rule.id);
+          probe.minBlockUntil = site.minBlockUntil;
+          settleClassic(probe,cursor,earlier);
+        }
         page.owner = page.classic.find(({tab})=>tab.effect || tab.legacyWait);
         const owner = page.owner;
         const response = owner?.tab.effect, wait = owner?.tab.legacyWait;
-        const effective = response && effectivePageResponse(response,page.url,owner.site.classicPolicy);
+        const effective = response && previewResponse(owner.site,response,page.url,page.departure);
         const fallback = response?.action === 'filter' && unavailable(page,owner.site);
-        const gate = page.nativeRank < 4 ? page.nativeGate :
-          Boolean(wait || fallback || effective?.action === 'block' || effective?.action === 'password');
+        const nativeWins = page.nativeRank < 4;
+        const winningResponse = nativeWins ? page.nativeResponse : effective;
+        const action = winningResponse?.action;
+        page.departing = action === 'close' || action === 'redirect' || action === 'blank';
+        if (page.departing) {
+          if (!page.request) departures.push({page,site:nativeWins ? page.nativeSite : owner.site,response:winningResponse});
+          continue;
+        }
+        const gate = nativeWins ? page.nativeGate : Boolean(wait || fallback || action === 'block' || action === 'password');
         for (const {site,tab} of page.classic) {
           // Don't manufacture a later Classic gate to bypass grace on an
-          // earlier response that would immediately replace that same gate.
-          const suppress = page.nativeRank >= 4 && site.classicPolicy.set < owner?.site.classicPolicy.set && (
-            site.blockAction === 'filter' && !unavailable(page,site) ||
-            (site.blockAction === 'redirect' || site.blockAction === 'blank') &&
-              effectivePageResponse(blockResponse(site),page.url,site.classicPolicy).action !== 'block');
+          // earlier filter that would immediately replace that same gate.
+          const suppress = page.nativeRank >= 4 && site.classicPolicy.set < owner?.site.classicPolicy.set &&
+            site.blockAction === 'filter' && !unavailable(page,site);
           const waitGate = gate && !suppress;
           if ((site.physicalPreview ? Boolean(tab.physicalWaitGate) : Boolean(tab.gated)) === waitGate) continue;
           if (site.physicalPreview) tab.physicalWaitGate = waitGate;
@@ -913,10 +1027,45 @@ function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, ava
           reconsider = true;
         }
       }
-    } while (reconsider);
-    for (const page of pages.values()) {
+    } while (reconsider && !departures.length);
+    if (departures.length) {
+      for (const {page,site,response} of departures) {
+        const previous = page.classic[0]?.tab.legacyVisit;
+        for (const {site} of page.classic) site.tabs.delete(page.id);
+        if (page.target) {
+          // Continue querying the original URL, independently of what the
+          // physical tab does next. A new request has no virtual load grace.
+          const request = {...page,classic:[],request:true,departure:undefined};
+          const visit = {navigationRules:new Map(),navigationCandidates:new Map()};
+          for (const entry of page.classic) {
+            const tab = {...entry.tab,legacyVisit:visit,loadedTime:null,gated:false,waitGate:false,
+              physicalWaitGate:false,effect:null,legacyWait:null};
+            addClassic(request,entry,tab);
+          }
+          if (request.classic.length) sampledVisits.add(visit);
+          documents.add(request);
+        }
+        page.target = false;
+        if (response.action === 'close') {
+          documents.delete(page);
+          continue;
+        }
+        const sample = previewNavigation({...page.sample,id:page.id,departure:page.departure},site,response,cursor,site.clock);
+        page.departure = sample.departure;
+        page.classic = [];
+        page.native = [];
+        samplePage(page,sample,previous);
+      }
+      departures.length = 0;
+      projected.sort(bySet);
+      cycles.clear();
+      clockBoundary = null;
+      continue;
+    }
+    for (const page of documents) {
+      if (!page.target) continue;
       const owner = page.owner;
-      if (page.target && owner?.selected && owner.tab.effect &&
+      if (page.departing || owner?.selected && owner.tab.effect &&
           (owner.tab.effect.action !== 'filter' || includeFilters || unavailable(page,owner.site))) blocked = true;
     }
     if (!blocked) return cursor;
@@ -931,11 +1080,11 @@ function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, ava
             (site.lockdownUntil > cursor || scheduleAt(intervals,cursor,rule.clock))) renewing.push(site);
         else next = minimum(next,site.minBlockUntil);
       }
-      for (const tab of site.tabs.values()) {
-        const wait = tab.legacyWait;
-        if (tab.admissionUntil > cursor) next = minimum(next,tab.admissionUntil);
-        if (wait?.stage === 'waiting' && waitReady(site,tab)) next = minimum(next,Math.ceil(wait.end));
-      }
+    }
+    for (const group of allClassic) for (const site of group) for (const tab of site.tabs.values()) {
+      const wait = tab.legacyWait;
+      if (tab.admissionUntil > cursor) next = minimum(next,tab.admissionUntil);
+      if (wait?.stage === 'waiting' && waitReady(site,tab)) next = minimum(next,Math.ceil(wait.end));
     }
     if (next == null) return null;
 
@@ -946,14 +1095,12 @@ function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, ava
       state.push(new Date(cursor).getUTCDay(),cursor % DAY);
       for (const offset of offsets) state.push(new Date(cursor+offset).getTimezoneOffset());
     }
-    for (const site of projected) {
-      state.push(Math.max(0,(site.minBlockUntil ?? cursor)-cursor));
-      for (const tab of site.tabs.values()) {
-        const wait = tab.legacyWait, rule = site.rules[0];
-        state.push(+navigationOwed(rule,tab),+Boolean(tab.effect),+Boolean(tab.gated || tab.physicalWaitGate),
-          classicAdmission(tab,rule,cursor) ? (tab.admissionUntil ?? Infinity)-cursor : 0,
-          wait?.stage ?? '',wait?.stage === 'waiting' ? wait.end-cursor : 0);
-      }
+    for (const site of projected) state.push(Math.max(0,(site.minBlockUntil ?? cursor)-cursor));
+    for (const group of allClassic) for (const site of group) for (const tab of site.tabs.values()) {
+      const wait = tab.legacyWait, rule = site.rules[0];
+      state.push(+navigationOwed(rule,tab),+Boolean(tab.effect),+Boolean(tab.gated || tab.physicalWaitGate),
+        classicAdmission(tab,rule,cursor) ? (tab.admissionUntil ?? Infinity)-cursor : 0,
+        wait?.stage ?? '',wait?.stage === 'waiting' ? wait.end-cursor : 0);
     }
     const key = state.join(','), previous = cycles.get(key);
     cycles.set(key,cursor);
@@ -963,12 +1110,11 @@ function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, ava
       const period = cursor - previous;
       const jump = Math.floor((clockBoundary - cursor - 1) / period) * period;
       if (jump > 0) {
-        for (const site of projected) {
-          if (site.minBlockUntil > cursor) site.minBlockUntil += jump;
-          for (const tab of site.tabs.values()) if (tab.legacyWait?.stage === 'waiting') tab.legacyWait.end += jump;
-        }
-        for (const visit of visits.values()) if (visit.admission?.until > cursor)
-          visit.admission = {...visit.admission, until:visit.admission.until+jump};
+        for (const site of projected) if (site.minBlockUntil > cursor) site.minBlockUntil += jump;
+        for (const group of allClassic) for (const site of group) for (const tab of site.tabs.values())
+          if (tab.legacyWait?.stage === 'waiting') tab.legacyWait.end += jump;
+        for (const group of [visits.values(),sampledVisits]) for (const visit of group)
+          if (visit.admission?.until > cursor) visit.admission = {...visit.admission,until:visit.admission.until+jump};
         cursor += jump;
         cycles.clear();
         continue;
@@ -976,7 +1122,7 @@ function classicAccessForecast(orderedSites, subjects, targets, keyFor, now, ava
     }
     for (const site of renewing)
       site.minBlockUntil = renewMinimum(site.minBlockUntil,nonnegative(site.classicPolicy.minBlock)*MINUTE,next);
-    for (const site of projected) for (const tab of site.tabs.values())
+    for (const group of allClassic) for (const site of group) for (const tab of site.tabs.values())
       if (tab.legacyWait?.stage === 'waiting' && !waitReady(site,tab)) tab.legacyWait.end += next-cursor;
     cursor = next;
   }
@@ -1368,20 +1514,17 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       if (rank < (winners.get(key)?.rank ?? Infinity)) winners.set(key,{site,rank,response});
     }
     let reconsider = false;
-    if (physicalPreview) for (const [id,{site,response}] of winners) {
-      const action = response?.action;
-      if (action !== 'close' && action !== 'redirect' && action !== 'blank') continue;
-      const old = previewTabs.get(id);
-      const source = old.departure?.source ?? old;
-      const departure = {site:site.id,response,source,sourceKey:previewURLKey(source.url) ?? source.url,
-        redirectedBy:old.departure?.redirectedBy ?? new Set()};
-      departure.redirectedBy.add(site.id);
-      const current = action === 'close' ? {...old,closed:true,departure} : {
-        id, url:previewURLKey(response.redirectUrl) ?? response.redirectUrl, loadedTime:wallTime(clock,now),
-        focused:old.focused, active:old.active, browserActive:old.browserActive, classicFocused:old.classicFocused,
-        private:old.private, audio:false, departure,
-      };
-      samplePreviewTab(current,true);
+    if (physicalPreview) for (const [id,{site,response,rank}] of winners) {
+      const action = response?.action, old = previewTabs.get(id);
+      if (action !== 'close' && action !== 'redirect' && action !== 'blank') {
+        // A gate replaces the custom page and its retry timer.
+        if (rank < 6 && old.departure?.retryAt != null) {
+          delete old.departure.retryAt;
+          delete old.departure.retryTarget;
+        }
+        continue;
+      }
+      samplePreviewTab(previewNavigation(old,site,response,now,clock),true);
       winners.delete(id);
       reconsider = true;
     }
@@ -1417,7 +1560,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     return reconsider;
   }
 
-  function nextAccessTime(siteIds, {includeFilters = false, filterGates, tabId} = {}) {
+  function nextAccessTime(siteIds, {includeFilters = false, filterGates, tabId, revisit} = {}) {
     if (!siteIds.length) return null;
     const availability = new Map(), subjects = [];
     const availableAt = rule => {
@@ -1433,7 +1576,8 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       const rules = site.rules.filter(isHardRule);
       if (site.classicPolicy) {
         if (!rules.length) continue;
-        if (tabId != null || site.tabs.size) {
+        if (revisit) projectsClassic = true;
+        else if (tabId != null || site.tabs.size) {
           const visitCanBind = tab => tab?.matched && !tab.countOnly &&
             (!navigationOnly(rules[0]) || navigationOwed(rules[0],tab));
           if (!(tabId != null ? visitCanBind(site.tabs.get(tabId)) : [...site.tabs.values()].some(visitCanBind))) continue;
@@ -1445,7 +1589,8 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     }
     if (projectsClassic) {
       const targets = new Set();
-      for (const [site] of subjects) {
+      if (revisit) targets.add(revisit.id);
+      else for (const [site] of subjects) {
         if (tabId == null) {
           for (const [id,tab] of site.tabs) if (tab.matched && !tab.countOnly) targets.add(keyFor(id,tab));
         } else {
@@ -1453,9 +1598,31 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
           if (tab?.matched && !tab.countOnly) targets.add(keyFor(tabId,tab));
         }
       }
-      return wallTime(clock,classicAccessForecast(orderedSites,subjects,targets,keyFor,now,availableAt,includeFilters,filterGates));
+      return wallTime(clock,classicAccessForecast(orderedSites,subjects,targets,keyFor,now,availableAt,includeFilters,filterGates,previewTabs,revisit));
     }
     return wallTime(clock,earliestClear(subjects,now,availability,false,true));
+  }
+
+  function previewDepartureTimes(document) {
+    const {source,retryAt} = document.departure;
+    const at = wallTime(clock,now), revisit = previewReturn(source,document,at);
+    const ids = [];
+    for (const site of orderedSites) {
+      if (!revisit.url && !revisit.members.includes(site.id)) continue;
+      if (site.classicPolicy) {
+        const match = classicMatch(site,revisit);
+        if (!match.matched || match.countOnly) continue;
+      } else if (exclusion(site,revisit)) continue;
+      ids.push(site.id);
+    }
+    const revisitTime = ids.length ? nextAccessTime(ids,{revisit,includeFilters:filterUnavailableOnOpen(revisit.url)}) : at;
+    return {revisitTime,retryTime:wallTime(clock,retryAt)};
+  }
+
+  function overrideDeadline() {
+    const native = hasNativeRules ? wallTime(clock,nativeOverrideUntil) : null;
+    const civil = !hasNativeRules || hasClassicRules ? overrideUsage.until : null;
+    return native == null ? civil : civil == null ? native : Math.max(native,civil);
   }
 
   // A forecast describes the first common hard-block opening, not the
@@ -1584,6 +1751,10 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
         }
         if (label) boundaries?.push(label);
       };
+      if (physicalPreview) {
+        for (const tab of previewTabs.values()) consider(tab.departure?.retryAt);
+        consider(elapsedTime(clock,overrideDeadline()),'Temporary override expired');
+      }
       for (const rule of rules) if (rule.enabled || rule.countWhenDisabled) {
         consider(scheduleBoundary(rule, rule.compiledSchedule, 'nextSchedule'), onEvent && `${rule.name}: schedule boundary`);
         if (rule.countSchedule !== rule.compiledSchedule) consider(scheduleBoundary(rule, rule.countSchedule, 'nextCountSchedule'), onEvent && `${rule.name}: selected day boundary`);
@@ -1643,6 +1814,14 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       for (const rule of budgetRules) for (const event of rule.budget.replenish(now)) replenishments?.push(`${rule.name}: ${event}`);
       clock.highWater = Math.max(clock.highWater, wallTime(clock, now));
       const changes = settleAll();
+      if (physicalPreview) {
+        let retried = false;
+        for (const tab of previewTabs.values()) if (tab.departure?.retryAt === now) {
+          samplePreviewTab(previewReturn(tab.departure.retryTarget,tab,wallTime(clock,now)),true);
+          retried = true;
+        }
+        if (retried) changes.push('Custom block page retried',...settleAll());
+      }
       if (onEvent && (boundaries.length || replenishments.length || changes.length)) emit([...new Set([...boundaries, ...replenishments, ...changes])].join(' · '));
     }
   }
@@ -2205,10 +2384,10 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
   return {
     get time() { return wallTime(clock, now); },
     advanceTo, apply, applyAll, createTab, snapshot, nextAccessTime, waitMayDelayAccess, navigationObligations,
-    ...(physicalPreview && {applyPreviewTab}),
+    ...(physicalPreview && {applyPreviewTab,previewDepartureTimes,overrideDeadline}),
     checkpoint: checkpointNow,
     allowanceCommand, restartStatistics, setLockdowns, setOverride, protectsSettings, protectionEnd, classicOverrideAtNavigation,
-    overrideActive: () => hasNativeRules && nativeOverrideUntil > now || (!hasNativeRules || hasClassicRules) && overrideUsage.until > wallTime(clock,now),
+    overrideActive: () => overrideDeadline() != null,
     seeds: () => Object.fromEntries(budgetRules.map(rule => [rule.id, rule.budget.seed(now)])),
     reconfigure(nextConfig, convertedCheckpoint = checkpointNow()) {
       if (convertedCheckpoint.time !== wallTime(clock, now) || (convertedCheckpoint.elapsedTime ?? convertedCheckpoint.time) !== now) throw new RangeError('Configuration swap requires current accounting.');
@@ -2271,6 +2450,8 @@ export function simulate(config, {start, seeds = {}, checkpoint, actions = [], v
   function record(row) {
     if (previewTabs) {
       const visit = visitFor(row.sites,'main');
+      visit.overrideUntil = engine.overrideDeadline();
+      if (visit.departure) Object.assign(visit.departure,engine.previewDepartureTimes(previewTabs.get('main')));
       const closed = visit.state === 'closed' && visit.response?.action === 'close';
       const blocked = closed || visit.state === 'blocked';
       visit.filterUnavailable = filterUnavailableOnOpen(visit.url);

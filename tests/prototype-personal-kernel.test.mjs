@@ -157,6 +157,8 @@ test('redirect and blank pages stay away beyond release until Return starts a fr
       assert.equal(visit.state, 'departed');
       assert.equal(visit.url, url);
       assert.equal(visit.departure.from, target);
+      assert.equal(visit.departure.revisitTime, start + 30_000);
+      assert.equal(visit.departure.retryTime, null);
       assert.equal(visit.response.action, blockAction);
       assert.equal(sites.entry.matchedTabCount, 0);
       assert.equal(sites.entry.waitSeconds, null);
@@ -182,12 +184,90 @@ test('Preview matches and accounts for the redirect destination independently of
   assert.equal(onBreak.sites.break.tabs[0].url,outside);
   assert.equal(onBreak.sites.break.countedMinutes,40 / 60);
   assert.equal(onBreak.sites.hard.countedMinutes,0);
+  assert.equal(onBreak.visit.departure.revisitTime,start + 40_000);
   const back = [...steps,{type:'return',site:'hard'}];
   assert.equal(replay(draft,'hard',back).visit.waitSeconds,10);
   const unchanged = replay(saved,'hard',back);
   assert.equal(unchanged.visit.state,'allowed');
   assert.equal(unchanged.sites.hard.tabs[0].loadedTime,start);
   assert.equal(unchanged.sites.hard.countedMinutes,10 / 60);
+});
+
+test('a blank page preserves the difference between saved and draft source openings', () => {
+  const at = new Date(2026,11,7,14,20).getTime();
+  const run = end => simulate({sites:[site('a',{blockAction:'blank'})],
+    rules:[rule('hours','a',{schedule:[{days:[1],start:'14:00',end}]})]},
+    {start:at,visitSite:'a',actions:[open('a'),advance(60)]});
+  const saved = run('14:30'), draft = run('15:00');
+  for (const result of [saved,draft]) {
+    assert.equal(result.visit.url,'about:blank');
+    assert.equal(result.sites.a.countedMinutes,0);
+    assert.equal(result.visit.nextTime,null);
+  }
+  assert.equal(saved.visit.departure.revisitTime,at + 10*60_000);
+  assert.equal(draft.visit.departure.revisitTime,at + 40*60_000);
+});
+
+test('a blocked destination has a different forecast from a navigation-only source', () => {
+  const config = retainedClassic({activeBlock1:false,times1:'1300-1301',blockURL1:outside});
+  config.sites.push(site('destination',{patterns:['outside.test']}));
+  config.rules.push(rule('block','destination',{schedule:[{days:[1],start:'13:00',end:'13:02'}]}));
+  const run = replay(config,classicSite,[open(classicSite),advance(40)]);
+  assert.equal(run.visit.state,'blocked');
+  assert.equal(run.visit.url,outside);
+  assert.equal(run.visit.nextTime,start + 90_000);
+  assert.equal(rowAt(run,0).visit.departure.revisitTime,start + 30_000);
+  assert.equal(run.visit.departure.revisitTime,start + 40_000);
+  assert.equal(run.sites[classicSite].countedMinutes,0);
+});
+
+test('custom block pages retry a fresh visit on schedule and only count time after return', () => {
+  const at = start + 27_000;
+  for (const suffix of ['lb-custom','wait?lb-custom']) {
+    const config = retainedClassic({times1:'1300-1301',blockURL1:outside + suffix,reloadSecs1:'5'});
+    const run = simulate(config,{start:at,visitSite:classicSite,actions:[
+      {...open(classicSite),private:true},advance(4),{type:'activity',focused:false},advance(3),
+    ]});
+    const departed = run.timeline.findLast(row=>row.time === at + 4000).visit;
+    assert.equal(departed.url,outside + suffix);
+    assert.equal(departed.departure.revisitTime,at + 4000);
+    assert.equal(departed.departure.retryTime,at + 5000);
+    assert.equal(run.timeline.find(row=>row.time === at + 5000).visit.url,target);
+    assert.equal(run.visit.state,'allowed');
+    assert.equal(run.sites[classicSite].tabs[0].focused,false);
+    assert.equal(run.sites[classicSite].countedMinutes,2 / 60);
+  }
+});
+
+test('custom page retries recheck a still-active block and stop on replacement or close', () => {
+  const custom = outside + 'lb-custom';
+  const config = retainedClassic({times1:'1300-1301',blockURL1:custom,reloadSecs1:'5'});
+  const steps = [open(classicSite),advance(5)];
+  const run = replay(config,classicSite,[...steps,advance(26)]);
+  assert.equal(rowAt(run,5).visit.url,custom);
+  assert.equal(rowAt(run,5).visit.departure.retryTime,start + 10_000);
+  assert.equal(rowAt(run,5).visit.departure.revisitTime,start + 30_000);
+  assert.equal(run.visit.url,target);
+  assert.equal(run.sites[classicSite].countedMinutes,1 / 60);
+  const replaced = replay(config,classicSite,[...steps,open(classicSite,outside),advance(30)]);
+  assert.equal(replaced.visit.url,outside);
+  assert.equal(replay(config,classicSite,[...steps,{type:'close'},advance(30)]).visit.state,'closed');
+  config.sites.push(site('gate',{patterns:['outside.test']}));
+  config.rules.push(rule('block','gate'));
+  const gated = replay(config,classicSite,[open(classicSite),advance(35)]);
+  assert.equal(gated.visit.state,'blocked');
+  assert.equal(gated.visit.url,custom);
+  assert.equal(gated.visit.departure.retryTime,null);
+});
+
+test('ordinary redirects do not gain a custom page timer from the host or fragment', () => {
+  for (const blockURL1 of [outside,outside+'#lb-custom','https://lb-custom.test/']) {
+    const config = retainedClassic({times1:'1300-1301',blockURL1,reloadSecs1:'5'});
+    const run = replay(config,classicSite,[open(classicSite),advance(40)]);
+    assert.equal(run.visit.url,blockURL1);
+    assert.equal(run.visit.departure.retryTime,null);
+    assert.equal(run.visit.departure.revisitTime,start + 40_000);
+  }
 });
 
 test('refused and self redirects stay on the source gate', () => {
@@ -215,6 +295,37 @@ test('a redirect back to the source falls back to a gate at the destination', ()
   assert.equal(run.visit.url,outside);
   assert.deepEqual(run.visit.profiles,['break']);
   assert.equal(run.sites.source.matchedTabCount,0);
+});
+
+test('a chain cannot revisit an intermediate URL even under a different redirect rule', () => {
+  const next = 'https://another.test/';
+  const config = {sites:[site('source',{blockAction:'redirect',redirectUrl:outside}),
+    site('middle',{patterns:['outside.test'],blockAction:'redirect',redirectUrl:next}),
+    site('end',{patterns:['another.test'],blockAction:'redirect',redirectUrl:outside})],
+    rules:[rule('a','source'),rule('b','middle'),rule('c','end')]};
+  const run = replay(config,'source',[open('source'),advance(1)]);
+  assert.equal(run.visit.url,next);
+  assert.equal(run.visit.departure.from,target);
+  assert.equal(run.visit.response.action,'block');
+});
+
+test('Preview exposes a global override on firm and unmatched pages without granting firm access', () => {
+  const config = {sites:[site('firm'),site('flex',{patterns:['outside.test']})],
+    rules:[rule('a','firm',{allowOverride:false}),rule('b','flex',{allowOverride:true})]};
+  const actions = [open('firm'),{type:'override',site:'firm',minutes:1},advance(1),
+    open('firm','https://unmatched.test/'),advance(1),open('firm',outside),advance(1),
+    {type:'cancel-override',site:'firm'}];
+  const run = replay(config,'firm',actions);
+  assert.equal(rowAt(run,0).visit.state,'blocked');
+  assert.equal(rowAt(run,0).sites.firm.overrideUntil,null);
+  assert.equal(rowAt(run,0).visit.overrideUntil,start + 60_000);
+  assert.deepEqual(rowAt(run,1).visit.profiles,[]);
+  assert.equal(rowAt(run,1).visit.overrideUntil,start + 60_000);
+  assert.equal(rowAt(run,2).visit.state,'allowed');
+  assert.equal(run.visit.state,'blocked');
+  assert.equal(run.visit.overrideUntil,null);
+  const expired = replay(config,'firm',[...actions.slice(0,2),advance(61)]);
+  assert.equal(rowAt(expired,60).visit.overrideUntil,null);
 });
 
 test('a password admits only hard rules still binding under a temporary override', () => {
