@@ -565,14 +565,15 @@ test('a Classic-only tab closed before a backward clock correction keeps its phy
 });
 
 
-for(const [seconds,offset] of [[3600,15],[86400,60]]) for(const exhausted of [false,true]) test(`editing a Classic ${seconds===3600?'hourly':'daily'} clock offset preserves ${exhausted?'exhausted':'partially used'} allowance`,async t=>{
+for(const [seconds,offset] of [[3600,15],[3600,-30],[86400,60]]) for(const classic of [false,true]) for(const exhausted of [false,true]) test(`editing a ${classic?'Classic':'migrated native'} ${seconds===3600?'hourly':'daily'} clock offset by ${offset} preserves ${exhausted?'exhausted':'partially used'} allowance`,async t=>{
   const time=clock(t);
   if(seconds===86400) time.correct((new Date(date).setHours(12,0,0,0)-date)/1000);
   const period=seconds/60,start=legacyFixedStart({period},time.now())/1000;
   const spent=exhausted?600:120;
-  const saved=retirementProfile({closeTab2:true,limitMins2:'10',limitPeriod2:String(seconds),rollover2:true,
+  const saved=retirementProfile({closeTab2:classic,limitMins2:'10',limitPeriod2:String(seconds),rollover2:true,
     timedata2:[start-86400,900,start,spent,0,0,600-spent,start+seconds,0]});
   let p=await launch(t,saved,[]);
+  assert.equal(p.context.gLegacySets.has(2),classic);
   await p.classicSave({clockOffset:String(offset)});
   assert.equal(p.context.gLegacySets.has(2),true);
   const shiftedStart=legacyFixedStart({period,classicClockShift:offset*60_000},time.now())/1000+offset*60;
@@ -582,7 +583,9 @@ for(const [seconds,offset] of [[3600,15],[86400,60]]) for(const exhausted of [fa
   assert.equal(edited[7],shiftedStart+seconds);
   await p.api.live.stop();p=await launch(t,saved,[]);
   await openArticle(p);
-  assert.equal(p.records.has(1),!exhausted,'changing the clock offset cannot grant another allowance');
+  if(exhausted && !classic) assert.match(p.records.get(1).url,/(?:^|\/)blocked\.html\?/);
+  else if(exhausted) assert.equal(p.records.has(1),false);
+  else assert.equal(p.records.get(1).url,target);
   if(!exhausted) {
     time.advance(60);await p.tickClassic();
     await p.browser.tabs.remove(1);await p.api.live.flush();

@@ -75,34 +75,43 @@ async function bootWebsite() {
     }
     const shift=(+data.clockOffset || 0)*60;
     const shiftDelta=gGotOptions?shift-gClockOffset*60:0;
+    // Translate by the distance between the two clocks' current period
+    // starts. Adding the raw offset would turn 14:00 into a non-boundary
+    // like 14:15, which Classic treats as an unused period.
+    function boundaryDelta(period,offset,from,to) {
+      const now=Math.floor(checkpoint.time/1000);
+      return getTimePeriodStart(now+to,period,offset)-getTimePeriodStart(now+from,period,offset);
+    }
     for(let n=1;n<=+data.numSets;n++) {
       const id=ruleId(data,n),stat=checkpoint?.statistics?.[id],b=checkpoint?.budgets[id];
       if(!stat && !b && !shiftDelta) continue;
       const td=data['timedata'+n].slice();
-      // Rebase the row by the change in the source timer's current period
-      // boundary, not by the raw clock shift. Keep a corrected (future) or
-      // expired row in its relative period instead of making it current.
       const oldSet=byId.get(data['timerId'+n].toLowerCase());
-      if(shiftDelta && oldSet) {
-        const period=+gOptions['limitPeriod'+oldSet],offset=+gOptions['limitOffset'+oldSet];
-        if(period>0) {
-          const now=Math.floor(checkpoint.time/1000)+shift;
-          const delta=getTimePeriodStart(now,period,offset)-getTimePeriodStart(now-shiftDelta,period,offset);
-          if(td[2]>0) td[2]+=delta;
-          if(td[7]>0) td[7]+=delta;
-        }
-      }
       if(stat) {td[0]=stat.start/1000;td[1]=stat.total/1000;}
       const period=+data['limitPeriod'+n],amount=+data['limitMins'+n]*60;
       if(b && period>0 && amount>0) {
-        const start=getTimePeriodStart(Math.floor(checkpoint.time/1000)+shift,period,+data['limitOffset'+n]);
+        let physicalShift=shift;
+        if(b.legacyPeriod && shiftDelta && oldSet && !gLegacySets.has(oldSet)) {
+          // The departing native budget, not the shadow Classic row, owns
+          // both boundaries. Use its period even if this save also edits it.
+          const sourceShift=(b.classicClockShift ?? 0)/1000;
+          physicalShift=sourceShift+boundaryDelta(b.period/1000,b.offset/3600000,sourceShift,shift);
+        }
         // Classic only charges a debit when its stored period identity
         // matches the current start. Do not relabel an archived daily (or
         // differently aligned) row as today's hourly consumption.
-        td[2]=b.legacyPeriod?b.legacyStart/1000+shift:start;td[3]=b.spent/1000;
+        td[2]=b.legacyPeriod?b.legacyStart/1000+physicalShift:getTimePeriodStart(Math.floor(checkpoint.time/1000)+shift,period,+data['limitOffset'+n]);
+        td[3]=b.spent/1000;
         td[5]=b.legacyPeriod || data['rollover'+n]?b.carry/1000:0;
         td[6]=b.legacyTrackedCarry!=null?b.legacyTrackedCarry/1000:Math.max(0,amount-td[3]);
-        td[7]=b.legacyRolloverEnd!=null?b.legacyRolloverEnd/1000+shift:td[2]+period;
+        td[7]=b.legacyRolloverEnd!=null?b.legacyRolloverEnd/1000+physicalShift:td[2]+period;
+      } else if(shiftDelta && oldSet) {
+        const sourcePeriod=+gOptions['limitPeriod'+oldSet];
+        if(sourcePeriod>0) {
+          const delta=boundaryDelta(sourcePeriod,+gOptions['limitOffset'+oldSet],shift-shiftDelta,shift);
+          if(td[2]>0) td[2]+=delta;
+          if(td[7]>0) td[7]+=delta;
+        }
       }
       data['timedata'+n]=td;
     }

@@ -476,6 +476,15 @@ def upgrade(w,old,new,port):
     w.op('classic-save',base=scope['base'],options={**scope['options'],'clockOffset':'15'},allowLossy=True)
     expect_blocked()
     print('PASS exhausted Classic hourly allowance blocked a new visit before and after a +15-minute offset edit',flush=True)
+    scope=w.op('classic-read')
+    w.op('classic-save',base=scope['base'],options={**scope['options'],'clockOffset':'0','allowOverride2':False},allowLossy=True)
+    native=w.settings()['workspace']['config']
+    assert any(r.get('legacySet')==2 and r['kind']=='budget' for r in native['rules']) and 2 not in native['legacy']['sets']
+    w.b.navigate(w.root+'options.html')
+    scope=w.op('classic-read')
+    w.op('classic-save',base=scope['base'],options={**scope['options'],'clockOffset':'15'},allowLossy=True)
+    expect_blocked()
+    print('PASS a +15-minute edit handed an exhausted native allowance back to Classic without reopening the site',flush=True)
 
 
 def main():
