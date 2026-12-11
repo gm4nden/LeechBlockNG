@@ -289,14 +289,15 @@ const sameEntry = (old, next) => old?.kind === 'entry' && ['legacyEntry','legacy
 const sameFields = (old, next, fields) => JSON.stringify(fields.map(key => old[key])) === JSON.stringify(fields.map(key => next[key]));
 const selectorFields = ['patterns','exceptions','regexBlock','regexAllow','legacyMatch','legacyAllowLBWebsite','matchSubdomains','ignoreHash',
   'keywords','keywordMode','keywordScope','referrers','referrerMode','remoteURL','remoteSnapshotURL','remotePatterns','remoteExceptions','remoteKeywords','remoteReferrers'];
-const scopedSelectorFields = [...selectorFields,'privacy','tabScope'];
 // All selector lists use unordered membership tests. Their order in the
 // editor (or in a remotely loaded list) is not part of the selector identity.
-export function selectorIdentity(site, {scope = true, ordered = false} = {}) {
-  return JSON.stringify((scope ? scopedSelectorFields : selectorFields).map(key => {
+export function selectorIdentity(site, {scope = true, ordered = false, privacy = site.privacy ?? 'any', tabScope = site.tabScope ?? 'any'} = {}) {
+  const values = selectorFields.map(key => {
     const value = site[key];
     return !ordered && Array.isArray(value) ? [...new Set(value)].sort() : value;
-  }));
+  });
+  if (scope) values.push(privacy,tabScope);
+  return JSON.stringify(values);
 }
 const sameSelector = (old, next) => selectorIdentity(old) === selectorIdentity(next);
 // Classic's ignoreHash excludes ordinary fragments, but hashbang routes

@@ -184,6 +184,27 @@ def editor_cases(w):
     print('PASS blank independent wait stays invalid across draft reload; a real duration saves independently.', flush=True)
 
 
+def classic_after_website_import(w):
+    w.settings()
+    source = json.loads(w.op('export', includePasswords=True))
+    source['config'].pop('legacy', None)
+    source['config']['sites'] = [dict(id='reading', name='Reading', patterns=['reading.example'], exceptions=[], basis='open')]
+    preview(w, json.dumps(source))
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'), 'website-only backup not staged')
+    assert 'legacy' not in save(w, 1)
+
+    w.b.navigate(w.root+'options.html')
+    until(lambda:w.css('#setName1').is_displayed(), 'Classic editor did not open')
+    fill(w, '#setName1', 'After website import')
+    w.click('#saveOptions')  # Classic first previews the edit, then commits it.
+    until(lambda:w.op('classic-read')['base']==2, 'Classic edit did not save after website import')
+    saved = w.settings()['workspace']['config']
+    assert saved['legacy']['options']['setName1']=='After website import'
+    assert next(s for s in saved['sites'] if s['id']=='reading')['patterns']==['reading.example']
+    print('PASS Classic previews and saves a form edit after a website-only import without losing the imported website.', flush=True)
+
+
 def import_draft_cases(w):
     w.settings()
     primary = w.b.current_window_handle
@@ -658,7 +679,7 @@ def recovery_cases(w, xpi):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firefox', required=True)
-    cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files}
+    cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'classic-after-import': classic_after_website_import, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files}
     parser.add_argument('--case', choices=[*cases, 'both', 'all'], default='all')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:

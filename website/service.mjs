@@ -70,6 +70,14 @@ function mergeClassic(before,after,current,losses) {
       config.rules=config.rules.map(r=>next.has(r.id)?ordered.shift():r);
     }
   }
+  // A new Classic rule may reuse a Website-edited site whose actual basis
+  // differs from the projection's default. Keep the existing site's basis
+  // for its other rules, and make the new rule's accounting explicit.
+  config.rules=config.rules.map(rule=>{
+    if(present.has(rule.id) || rule.basis) return rule;
+    const basis=after.sites.find(site=>site.id===rule.members[0]).basis;
+    return rule.members.some(id=>config.sites.find(site=>site.id===id).basis!==basis)?{...rule,basis}:rule;
+  });
   if(removed.size) config.legacy={...config.legacy,order:config.legacy.order.filter(id=>!removed.has(id))};
   // A Website-authored rule may outlive every Classic set that originally
   // referenced its site. Retain that site's original scope so a later

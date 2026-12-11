@@ -69,14 +69,23 @@ async function bootWebsite() {
       const re=getRegExpSites(data['sites'+i],data.matchSubdomains);
       for(const key of ['block','allow','keyword','refer']) data[key+'RE'+i] ??= re[key];
     }
+    const shift=(+data.clockOffset || 0)*60;
+    const shiftDelta=gGotOptions?shift-gClockOffset*60:0;
     for(let n=1;n<=+data.numSets;n++) {
       const id=ruleId(data,n),stat=checkpoint?.statistics?.[id],b=checkpoint?.budgets[id];
-      if(!stat && !b) continue;
+      if(!stat && !b && !shiftDelta) continue;
       const td=data['timedata'+n].slice();
+      // Classic period rows are stored in the configured clock's coordinates,
+      // not the real wall clock's. Re-express a carried row when editing that
+      // offset, so a later physical period cannot be confused with a genuine
+      // backward wall-clock correction.
+      if(shiftDelta) {
+        if(td[2]>0) td[2]+=shiftDelta;
+        if(td[7]>0) td[7]+=shiftDelta;
+      }
       if(stat) {td[0]=stat.start/1000;td[1]=stat.total/1000;}
       const period=+data['limitPeriod'+n],amount=+data['limitMins'+n]*60;
       if(b && period>0 && amount>0) {
-        const shift=(+data.clockOffset || 0)*60;
         const start=getTimePeriodStart(Math.floor(checkpoint.time/1000)+shift,period,+data['limitOffset'+n]);
         // Classic only charges a debit when its stored period identity
         // matches the current start. Do not relabel an archived daily (or
@@ -122,6 +131,10 @@ async function bootWebsite() {
     const shift=gClockOffset*60;
     let start=getTimePeriodStart(Math.floor(time/1000)+shift,seconds,offset);
     const td=gOptions['timedata'+n].slice();
+    // Include the last period actually observed by Classic. A sample aged
+    // into an unobserved hour must not supersede rollover already tracked
+    // there, whereas a real rollover reset in that hour should.
+    const sourceStart=(Math.max(+td[2],+td[7]-seconds)-shift)*1000;
     // If no new spend followed a backward clock correction, Classic still
     // holds the later physical period's debit. Snapshot that actual row.
     if(td[2]>start && getTimePeriodStart(+td[2],seconds,offset)===+td[2]) {
@@ -133,7 +146,7 @@ async function bootWebsite() {
     // equivalent (the longer periods also use the shifted instant's timezone).
     const realShift=seconds<=3600?((shift%seconds)+seconds)%seconds:shift;
     return {rule:{...rule,kind:'budget',amount,period,method:'fixed',legacyPeriod:true,rollover:gOptions['rollover'+n],offset:period>60?((offset*60%period)+period)%period:0,classicClockShift:realShift*1000},
-      time,seed:{spent:td[2]===start?td[3]/60:0,carry:td[5]/60,trackedCarry:td[6]/60,rolloverEnd:(td[7]-shift)*1000}};
+      time,sourceStart,seed:{spent:td[2]===start?td[3]/60:0,carry:td[5]/60,trackedCarry:td[6]/60,rolloverEnd:(td[7]-shift)*1000}};
   }
   function policy(config,instant) {
     const o=gOptions, now=Math.floor(instant/1000)+(+o.clockOffset || 0)*60, date=new Date(now*1000), minute=date.getHours()*60+date.getMinutes();

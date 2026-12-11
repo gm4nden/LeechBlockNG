@@ -46,6 +46,7 @@ function browserFixture(initial) {
     },
     tabs:{onCreated:signal(),onUpdated:signal(),onRemoved:signal(),onActivated:signal(),onDetached:signal(),onAttached:signal(),onReplaced:signal(),
       async query() { return [...tabs.values()].map(t=>structuredClone(t)); },
+      async get(id) { return structuredClone(tabs.get(id)); },
       async update(id,patch) {
         const before = tabs.get(id);
         if (!before) throw Error('tab gone');
@@ -117,14 +118,39 @@ function browserFixture(initial) {
   return api;
 }
 
-async function setup(t,config,api,{start=now(),cutoff=48*60*minute,checkpoint,moveTimer,classicOnlySets}={}) {
+async function prepare(t,config,api,{start=now(),cutoff=48*60*minute,checkpoint,moveTimer,classicOnlySets,tickMs=2**30}={}) {
   let clock=start;
   const errors=[], saved=[];
-  const live=createEnforcement(api,{clock:()=>clock, sleepCutoffMs:cutoff,tickMs:2**30,persist:cp=>saved.push(cp),moveTimer,classicOnlySets,onError:error=>errors.push(error)});
+  const live=createEnforcement(api,{clock:()=>clock, sleepCutoffMs:cutoff,tickMs,persist:cp=>saved.push(cp),moveTimer,classicOnlySets,onError:error=>errors.push(error)});
   t.after(async()=>{await live.stop(); assert.deepEqual(errors,[]);});
   await live.configure(config,{checkpoint});
-  await live.start();
   return {live,saved,advance(seconds){clock+=seconds*1000;},async step(seconds){clock+=seconds*1000; await live.flush();},async flush(){await live.flush();},clock:()=>clock};
+}
+async function setup(t,config,api,options) {
+  const prepared=await prepare(t,config,api,options);
+  await prepared.live.start();
+  return prepared;
+}
+function holdFirstRead(owner,key) {
+  let enter,release,calls=0;
+  const entered=new Promise(resolve=>{enter=resolve;});
+  const held=new Promise(resolve=>{release=resolve;});
+  const read=owner[key];
+  owner[key]=async (...args)=>{
+    if (++calls===1) {
+      enter();
+      await held;
+    }
+    return read(...args);
+  };
+  return {entered,release,calls:()=>calls};
+}
+function navigationDelayFixture() {
+  const config=fixture();
+  config.sites[0].tabScope='active';
+  config.rules=[{...config.rules.find(rule=>rule.kind==='entry'),legacyEntry:true,legacySet:1,seconds:30,autoStart:true}];
+  config.legacy={options:{activeBlock1:false}};
+  return config;
 }
 const balances = live => live.snapshot().youtube.budgets.map(b=>b.balance);
 
@@ -360,6 +386,190 @@ test('a heartbeat queued before a focus wait deadline cannot backdate a later bl
       await flush();
     }
   }
+});
+
+for (const [owner,key] of [['tabs','query'],['windows','getLastFocused']]) test(`slow first ${key} survives multiple heartbeats without duplicate discovery`,async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  const api=browserFixture([tab(1,yt)]);
+  const held=holdFirstRead(api[owner],key);
+  const {live,advance}=await prepare(t,fixture(),api,{tickMs:1000});
+  const starting=live.start();
+  await held.entered;
+  for (let tick=0;tick<5;tick++) {
+    advance(1);
+    t.mock.timers.tick(1000);
+  }
+  held.release();
+  await starting;
+  assert.equal(held.calls(),1,'heartbeat requests must not invalidate or queue behind discovery');
+  assert.equal(gate(api.tabsById.get(1).url).url,yt);
+  assert.equal(live.snapshot().youtube.state,'click');
+});
+
+for (const activationFirst of [false,true]) test(`cold ${activationFirst?'active':'background'} navigation retains its scope despite delayed discovery`,async t=>{
+  const config=navigationDelayFixture();
+  const outside='https://outside.invalid/';
+  const api=browserFixture([tab(1,outside),tab(2,outside)]);
+  const held=holdFirstRead(api.tabs,'query');
+  const {live,advance,flush}=await prepare(t,config,api);
+  const starting=live.start();
+  await held.entered;
+  if (activationFirst) api.activate(2);
+  api.navigate(2,yt);
+  advance(1);
+  if (!activationFirst) api.activate(2);
+  held.release();
+  await starting;
+  if (activationFirst) {
+    assert.equal(gate(api.tabsById.get(2).url).url,yt);
+    assert.equal((await api.gateAction(2,'status')).waitSeconds,30);
+  } else {
+    assert.equal(api.tabsById.get(2).url,yt,'later activation did not owe a navigation delay');
+    api.navigate(2,outside); await flush();
+    api.navigate(2,yt); await flush();
+    assert.equal(gate(api.tabsById.get(2).url).url,yt,'a genuine active navigation still owes the delay');
+  }
+});
+
+for (const [owner,key] of [['tabs','query'],['windows','getLastFocused']]) test(`a cold active navigation remains owed when the tab later loses focus (${key} held)`,async t=>{
+  const config=navigationDelayFixture();
+  const outside='https://outside.invalid/';
+  const api=browserFixture([tab(1,outside),tab(2,outside)]);
+  // If the window request is slow, the independently completed tab query
+  // can prove scope even when a direct tabs.get cannot supply it.
+  if (owner==='windows') delete api.tabs.get;
+  const held=holdFirstRead(api[owner],key);
+  const {live,advance,flush}=await prepare(t,config,api);
+  const starting=live.start();
+  await held.entered;
+  await new Promise(setImmediate);
+  api.navigate(1,yt);
+  // The independent scope observation settles while the full query is held.
+  await new Promise(setImmediate);
+  advance(1);
+  api.activate(2);
+  api.focus(false);
+  held.release();
+  await starting;
+  assert.equal(api.tabsById.get(1).url,yt,'no historical gate while the tab is backgrounded');
+  api.activate(1);
+  api.focus(true);
+  await flush();
+  assert.equal(gate(api.tabsById.get(1).url).url,yt);
+  assert.equal((await api.gateAction(1,'status')).waitSeconds,30);
+});
+
+test('focusing a cold window does not arm an earlier unfocused navigation delay',async t=>{
+  const config=navigationDelayFixture();
+  const api=browserFixture([tab(1,'https://outside.invalid/')]);
+  api.focused=false;
+  const held=holdFirstRead(api.windows,'getLastFocused');
+  const {live,flush}=await prepare(t,config,api);
+  const starting=live.start();
+  await held.entered;
+  api.navigate(1,yt);
+  await new Promise(setImmediate);
+  api.focus(true);
+  held.release();
+  await starting;
+  assert.equal(api.tabsById.get(1).url,yt);
+  api.navigate(1,other); await flush();
+  assert.equal(gate(api.tabsById.get(1).url).url,other);
+});
+
+test('cold history cannot arm a navigation-only delay for a URL reached only by history',async t=>{
+  const config=navigationDelayFixture();
+  config.sites[0].patterns=['www.youtube.com/watch'];
+  const api=browserFixture([tab(1,'https://outside.invalid/')]);
+  const held=holdFirstRead(api.tabs,'query');
+  const {live,flush}=await prepare(t,config,api);
+  const starting=live.start();
+  await held.entered;
+  api.navigate(1,'https://www.youtube.com/public');
+  api.navigate(1,yt,true);
+  held.release();
+  await starting;
+  assert.equal(api.tabsById.get(1).url,yt);
+  api.navigate(1,other); await flush();
+  assert.equal(gate(api.tabsById.get(1).url).url,other);
+});
+
+test('cold event replay never closes a tab for a historical active document',async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{tabScope:'active',blockAction:'close'});
+  config.rules=[{id:'active-close',kind:'block',name:'Active tab block',enabled:true,members:['youtube'],schedule:config.rules[0].schedule}];
+  const outside='https://outside.invalid/';
+  const api=browserFixture([tab(1,outside),tab(2,outside)]);
+  const held=holdFirstRead(api.tabs,'query');
+  const {live,flush}=await prepare(t,config,api);
+  const starting=live.start();
+  await held.entered;
+  api.activate(2);
+  api.navigate(2,yt);
+  api.activate(1);
+  held.release();
+  await starting;
+  assert.equal(api.tabsById.get(2)?.url,yt);
+  api.activate(2);
+  await flush();
+  assert(!api.tabsById.has(2),'the current active restricted tab must still close');
+});
+
+test('cold replay preserves restored document proofs and a shared repeat wait',async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{patterns:[],referrers:['source.invalid'],basis:'open'});
+  config.rules=[{...config.rules.find(rule=>rule.kind==='repeat'),interval:1,waitSeconds:30}];
+  const source='https://source.invalid/article';
+  const api=browserFixture([tab(1,yt,{referrer:source}),tab(2,other,{referrer:source})]);
+  const first=await setup(t,config,api);
+  await first.step(60);
+  const restored=api.tabsById.get(1).url, sibling=api.tabsById.get(2).url;
+  assert.equal(gate(restored).url,yt);
+  assert.equal(gate(sibling).url,other);
+  await first.live.stop();
+  Object.assign(api.tabsById.get(1),{url:'about:blank',status:'loading',referrer:''});
+  Object.assign(api.tabsById.get(2),{referrer:''});
+  const held=holdFirstRead(api.tabs,'query');
+  const next=await prepare(t,config,api,{start:first.clock(),checkpoint:first.live.checkpoint()});
+  const starting=next.live.start();
+  await held.entered;
+  api.navigate(1,'https://startup.invalid/');
+  api.navigate(1,restored);
+  api.change(1,{status:'complete'});
+  api.activate(2);
+  held.release();
+  await starting;
+  assert.equal(api.tabsById.get(1).url,restored);
+  assert.equal(api.tabsById.get(2).url,sibling);
+  assert.equal((await api.gateAction(1,'status')).waitSeconds,30);
+  await api.gateAction(1,'start');
+  await next.step(30);
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.equal(api.tabsById.get(2).url,other);
+});
+
+test('metadata settling after cold discovery preserves the scope of the pending navigation',async t=>{
+  const config=navigationDelayFixture();
+  Object.assign(config.sites[0],{keywords:['Special'],keywordScope:'title'});
+  const outside='https://outside.invalid/';
+  const api=browserFixture([tab(1,outside),tab(2,outside)]);
+  const held=holdFirstRead(api.tabs,'query');
+  const {live,flush}=await prepare(t,config,api);
+  const starting=live.start();
+  await held.entered;
+  api.navigate(1,yt);
+  api.change(1,{status:'loading'});
+  await new Promise(setImmediate);
+  api.activate(2);
+  held.release();
+  await starting;
+  assert.equal(api.tabsById.get(1).url,yt);
+  api.change(1,{status:'complete',title:'Special article'});
+  await flush();
+  assert.equal(api.tabsById.get(1).url,yt);
+  api.activate(1);
+  await flush();
+  assert.equal(gate(api.tabsById.get(1).url).url,yt);
 });
 
 test('audible and navigation observations charge only the preceding interval; sleep never charges phantom playback',async t=>{

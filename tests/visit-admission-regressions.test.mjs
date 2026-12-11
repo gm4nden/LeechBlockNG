@@ -429,7 +429,41 @@ for (const advanced of [false,true]) test(`reordering equivalent ${advanced?'met
   assert.equal(p.url(1),article);
 });
 
-for (const edit of ['selector','member','expiry']) test(`a restored navigation proof cannot survive a changed ${edit}`,async t=>{
+for (const [privacy,tabScope] of [[undefined,undefined],['any',undefined],[undefined,'any'],['any','any']]) {
+  test(`an owed delay survives an equivalent window/tab scope edit (${privacy ?? 'implicit'}, ${tabScope ?? 'implicit'})`,async t=>{
+    const {settings,delay}=navigationDelayConfig();
+    const target=settings.sites.find(site=>delay.members.includes(site.id));
+    delete target.privacy; delete target.tabScope;
+    if (privacy) target.privacy=privacy;
+    if (tabScope) target.tabScope=tabScope;
+    const article='https://navigate.example/article';
+    const p=await liveFixture(t,settings,[tab(1,outside)]);
+    await p.go(1,article);await p.flush();
+    const gate=p.url(1);
+    assertGateTarget(gate,article);
+    // A profile saved before scope normalization encoded each omitted field as null.
+    const fields=['patterns','exceptions','regexBlock','regexAllow','legacyMatch','legacyAllowLBWebsite','matchSubdomains','ignoreHash',
+      'keywords','keywordMode','keywordScope','referrers','referrerMode','remoteURL','remoteSnapshotURL','remotePatterns','remoteExceptions','remoteKeywords','remoteReferrers','privacy','tabScope'];
+    const values=fields.map(k=>Array.isArray(target[k])?[...new Set(target[k])].sort():target[k]);
+    const digest=await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(values)));
+    const proof=p.session.get('1:website-gate-match-v1');
+    proof.navigationObligations[0][2][0][1]=Buffer.from(digest).toString('hex');
+    const edited=structuredClone(settings);
+    const member=edited.sites.find(site=>site.id===target.id);
+    if (privacy) delete member.privacy; else member.privacy='any';
+    if (tabScope) delete member.tabScope; else member.tabScope='any';
+    await p.restart(edited,tab(1,gate));
+    assert.equal((await p.gateAction(1,'status')).waitSeconds,30);
+    await p.step(10);
+    await p.commit(settings);
+    assert.equal((await p.gateAction(1,'status')).waitSeconds,20);
+    await p.step(20);
+    assert.equal(p.url(1),article);
+  });
+}
+
+for (const edit of ['selector','privacy','tabScope','member','expiry']) test(`a restored navigation proof cannot survive a changed ${edit}`,async t=>{
+  // Both narrowed scopes still match the active non-private tab at restore.
   const {settings,delay}=navigationDelayConfig();
   const target=settings.sites.find(site=>delay.members.includes(site.id));
   const article='https://navigate.example/article';
@@ -437,7 +471,10 @@ for (const edit of ['selector','member','expiry']) test(`a restored navigation p
   await p.go(1,article);await p.flush();
   assertGateTarget(p.url(1),article);
   const edited=structuredClone(settings);
-  if(edit==='selector') edited.sites.find(site=>site.id===target.id).patterns=['navigate.example'];
+  const member=edited.sites.find(site=>site.id===target.id);
+  if(edit==='selector') member.patterns=['navigate.example'];
+  if(edit==='privacy') member.privacy='normal';
+  if(edit==='tabScope') member.tabScope='active';
   if(edit==='member'){
     edited.sites.push({...target,id:'replacement',name:'Replacement'});
     edited.rules.find(rule=>rule.id===delay.id).members=['replacement'];

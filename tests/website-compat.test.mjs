@@ -320,6 +320,91 @@ test('History retains the sampled usage of a removed set that was always Classic
   assert.deepEqual(Array.from((await p.stats()).options.timedata2),Array.from(tracked));
 });
 
+for(const resetLifetime of [false,true]) test(`a second Classic-only deletion preserves its reached-hour debit and ${resetLifetime?'reset':'latest'} lifetime statistics`,async t=>{
+  const time=clock(t),saved=retirementProfile({closeTab2:true,rollover2:true,timedata2:usage(900,600,120,1800)});
+  let p=await launch(t,saved,[]);
+  await p.classicSave({numSets:'1'});
+  await restoreVersion(p,0);
+  assert.equal((await p.stats()).options.timedata2[3],600);
+  time.correct(-70*60);await p.api.live.flush(); // 13:00, after the archive reached 14:00.
+  if(resetLifetime) await p.send({type:'restart',set:2},'stats.html');
+  await openArticle(p);time.advance(300);await p.tickClassic();
+  const sampled=(await p.stats()).options.timedata2;
+  assert.equal(sampled[2],periodStart-3600);
+  assert.equal(sampled[3],300);
+  assert.equal(sampled[1],resetLifetime?300:1200);
+  await p.browser.tabs.remove(1);await p.api.live.flush();
+  time.correct(3600);await p.api.live.flush(); // 14:05, without another Classic visit.
+  await p.classicSave({numSets:'1'});
+  await p.api.live.stop();p=await launch(t,saved,[]);
+  await restoreVersion(p,0);
+  const restored=(await p.stats()).options.timedata2;
+  assert.equal(restored[2],periodStart);
+  assert.equal(restored[3],600);
+  assert.equal(restored[5],120,'the reached-period rollover cannot be earned twice');
+  assert.equal(restored[6],1800);
+  assert.equal(restored[0],sampled[0]);
+  assert.equal(restored[1],sampled[1]);
+});
+
+test('a second Classic-only deletion cannot replay rollover after a visit in a preceding hour',async t=>{
+  const time=clock(t),saved=retirementProfile({closeTab2:true,rollover2:true,timedata2:usage(900,0,0,2400)});
+  const p=await launch(t,saved,[]);
+  await p.classicSave({numSets:'1'});
+  await restoreVersion(p,0);
+  time.correct(-70*60);await p.api.live.flush();
+  await openArticle(p);time.advance(300);await p.tickClassic();
+  await p.browser.tabs.remove(1);await p.api.live.flush();
+  time.correct(3600);await p.api.live.flush();
+  await p.classicSave({numSets:'1'});
+  await restoreVersion(p,0);
+  const restored=(await p.stats()).options.timedata2;
+  assert.equal(restored[2],periodStart);
+  assert.equal(restored[3],0);
+  assert.equal(restored[5],0,'the inferred rollover for the empty live period must not replace the archived reset');
+  assert.equal(restored[1],1200);
+});
+
+test('a second Classic-only deletion retains a current explicit rollover reset and use in a newer period',async t=>{
+  const time=clock(t),saved=retirementProfile({closeTab2:true,rollover2:true,timedata2:usage(900,600,120,1800)});
+  const p=await launch(t,saved,[]);
+  await p.classicSave({numSets:'1'});
+  await restoreVersion(p,0);
+  await openArticle(p);
+  await p.send({type:'reset-rollover'});
+  await p.browser.tabs.remove(1);await p.api.live.flush();
+  await p.classicSave({numSets:'1'});
+  await restoreVersion(p,0);
+  const reset=(await p.stats()).options.timedata2;
+  assert.equal(reset[3],600);
+  assert.equal(reset[5],0);
+  time.advance(3600);
+  await openArticle(p);time.advance(300);await p.tickClassic();
+  const sampled=(await p.stats()).options.timedata2;
+  assert.equal(sampled[2],periodStart+3600);
+  assert.equal(sampled[3],300);
+  await p.classicSave({numSets:'1'});
+  await restoreVersion(p,0);
+  assert.deepEqual(Array.from((await p.stats()).options.timedata2),Array.from(sampled));
+});
+
+test('a second Classic-only deletion uses the newly configured accounting period',async t=>{
+  const time=clock(t),saved=retirementProfile({closeTab2:true,timedata2:usage(900,600,120,1800)});
+  const p=await launch(t,saved,[]);
+  await p.classicSave({numSets:'1'});
+  await restoreVersion(p,0);
+  const offset=legacyFixedStart({period:1440},time.now())===periodStart*1000?1:0;
+  await p.classicSave({limitPeriod2:'86400',limitOffset2:String(offset)});
+  const version=p.api.repo.revision();
+  await openArticle(p);time.advance(300);await p.tickClassic();
+  const sampled=(await p.stats()).options.timedata2;
+  assert.equal(sampled[2],legacyFixedStart({period:1440,offset:offset*60},time.now())/1000);
+  assert.equal(sampled[3],300);
+  await p.classicSave({numSets:'1'});
+  await restoreVersion(p,version);
+  assert.deepEqual(Array.from((await p.stats()).options.timedata2),Array.from(sampled));
+});
+
 test('deleting a Classic allowance samples its current budget even after the native timer changed to a block',async t=>{
   const time=clock(t),p=await launch(t,retirementProfile(),[]);
   assert.equal(p.api.repo.config().rules.find(r=>r.id===ruleId(2)).kind,'budget');
@@ -400,6 +485,30 @@ test('a Classic-only tab closed before a backward clock correction keeps its phy
   assert.equal(view.options.timedata2[1],1500);
   time.advance(300);await p.tickClassic();
   assert.equal((await p.stats()).native[2].balance,1800,'crossing 14:00 again cannot reset its debit');
+});
+
+test('clearing an offset with a closed Classic-only tab does not charge its expired shifted hour on conversion',async t=>{
+  const time=clock(t),shift=120*60;
+  const saved=retirementProfile({closeTab2:true,clockOffset:'120',timedata2:[periodStart-86400,900,periodStart+shift,600,0,120,1800,periodStart+shift+3600,0]});
+  let p=await launch(t,saved);
+  assert.equal(p.context.gLegacySets.has(2),true);
+  assert.equal((await p.stats()).options.timedata2[2],periodStart+shift);
+  await p.browser.tabs.remove(1);await p.api.live.flush();
+  await p.classicSave({clockOffset:'0'});
+  assert.equal(p.context.gLegacySets.has(2),true);
+  const carried=(await p.stats()).options.timedata2;
+  assert.equal(carried[2],periodStart,'the same real hour still owns the debit');
+  assert.equal(carried[3],600);
+  assert.equal(carried[7],periodStart+3600);
+  await p.api.live.stop();
+  time.advance(3600); // 15:10 real time; the old 14:00-15:00 hour has expired.
+  p=await launch(t,saved,[]);
+  await p.classicSave({closeTab2:false});
+  const budget=p.api.live.checkpoint().budgets[ruleId(2)];
+  assert.equal(budget.legacyStart,(periodStart+3600)*1000);
+  assert.equal(budget.spent,0);
+  assert.equal(budget.carry,1800_000);
+  assert.equal((await p.stats()).native[2].balance,2400);
 });
 
 test('a Classic visit in the preceding hour cannot recreate rollover already reset in the reached native hour',async t=>{

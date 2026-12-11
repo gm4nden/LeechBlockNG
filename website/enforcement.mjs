@@ -90,7 +90,11 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   let config, engine, schedule, ruleMap, nativeSites = [], legacyEntrySites = new Set(), focusWindow = null;
   let accountedAt, lastSample, running = false, interval, queue = Promise.resolve(), effectsChanged = false;
   let lastSnapshot = {}, owned = new Set(), protectionLabel = '';
-  let observationOrder = 0, browserVersion = 0, latestSample, refreshQueued = false, hasScanned = false;
+  let observationOrder = 0, browserVersion = 0, latestSample, refreshQueued = false, queryingTabs = false, hasScanned = false;
+  // Retain scope evidence during discovery, not historical documents that
+  // cannot safely be restored, read or redirected before the first scan.
+  const coldActivations = new Map();
+  let coldScopeBaseline, coldActivationOrder = 0, coldFocusOrder = 0, coldTopologyOrder = 0;
   let monotonicTicksDuringSleep = false;
   const readClock = () => ({wall:clock(), monotonic:Math.floor(monotonicClock()), browserVersion});
   const sampleClock = () => latestSample = readClock();
@@ -343,6 +347,29 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       return gate ? [[id,site.matchKey,match,refer]] : refer == null ? [] : [[id,site.matchKey,null,refer]];
     });
   }
+  // Older gate proofs hashed omitted scope defaults as null instead of "any".
+  // Upgrade only those spellings of the current selector, not changed scopes.
+  const oldNavigationKeys = new WeakMap();
+  async function upgradeNavigationKeys(obligations) {
+    if (!Array.isArray(obligations)) return;
+    for (const entry of obligations) {
+      if (!Array.isArray(entry) || !Array.isArray(entry[2])) continue;
+      for (const member of entry[2]) {
+        if (!Array.isArray(member) || member.length !== 2) continue;
+        const site = nativeSites.find(site => site.id === member[0]);
+        if (!site?.navigationKey || member[1] === site.navigationKey) continue;
+        if (!oldNavigationKeys.has(site)) {
+          const privacy = site.privacy ?? 'any', tabScope = site.tabScope ?? 'any';
+          const old = [];
+          if (privacy === 'any') old.push(selectorIdentity(site,{privacy:null}));
+          if (tabScope === 'any') old.push(selectorIdentity(site,{tabScope:null}));
+          if (privacy === 'any' && tabScope === 'any') old.push(selectorIdentity(site,{privacy:null,tabScope:null}));
+          oldNavigationKeys.set(site,Promise.all(old.map(fingerprint)));
+        }
+        if ((await oldNavigationKeys.get(site)).includes(member[1])) member[1] = site.navigationKey;
+      }
+    }
+  }
   function validatedNavigationObligations(proof) {
     const saved = proof?.navigationObligations;
     // Missing evidence identifies an earlier gate, not a confirmed empty
@@ -369,10 +396,11 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         // Trust only the extension-owned value for this gate instance or
         // returned document. No raw URL, referrer or page text is persisted.
         if (Array.isArray(proof?.matches) && tab.gate && proof.gateKey === await fingerprint(tab.url)) {
+          await upgradeNavigationKeys(proof.navigationObligations);
           const matches = validatedMatches(proof,tab,true);
           tab.savedGateProof = proof;
-          // Older authenticated gate records predate the explicit origin bit.
-          tab.gate.fileGate = proof.fileGate !== false;
+          // An older record identifies the gate but not who opened it.
+          tab.gate.fileGate = proof.fileGate === true;
           if (matches.length || proof.readerBack || proof.navigationObligations !== undefined ||
               tab.gate.fileGate && /^file:/i.test(tab.gate.url)) {
             tab.gateProof = {...proof,matches,target:matchingURL(tab.gate.url)};
@@ -440,7 +468,28 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       queueScan(true);
       return false;
     }
-    const [tabs,window] = await Promise.all([browser.tabs.query({}),queryFocus()]);
+    const cold = !hasScanned && legacyEntrySites.size, order = observationOrder;
+    const activation = coldActivationOrder, focus = coldFocusOrder, topology = coldTopologyOrder;
+    queryingTabs = true;
+    let tabs, window;
+    try {
+      [tabs,window] = await Promise.all([
+        browser.tabs.query({}).then(tabs => {
+          // The two requests may finish at different times. Stable scope
+          // information can remain useful even if the full scan is stale.
+          if (cold && !coldScopeBaseline && activation === coldActivationOrder && topology === coldTopologyOrder) {
+            coldScopeBaseline = {order,tabs:new Map(tabs.map(({id,active,windowId}) => [id,{active,windowId}]))};
+          }
+          return tabs;
+        }),
+        queryFocus().then(window => {
+          if (cold && window && focus === coldFocusOrder) focusWindow = window.focused ? window.id : -1;
+          return window;
+        })
+      ]);
+    } finally {
+      queryingTabs = false;
+    }
     const current = readClock();
     const elapsed = current.wall !== sample.wall || current.monotonic !== sample.monotonic;
     if (current.browserVersion !== sample.browserVersion || elapsed && latestSample !== sample) {
@@ -585,6 +634,66 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       await saveDocumentProof(tab);
     }));
   }
+  function coldNavigationScope(tab, navigation) {
+    const {order,windowId,active,sample} = navigation;
+    // A later activation establishes the new active tab, never the
+    // previous one. Fill unknown scope only from unchanged observations.
+    const window = sample?.windowId ?? windowId ??
+      (coldTopologyOrder <= order ? tab.windowId : null);
+    const activations = coldActivations.get(window) ?? [];
+    const before = activations.findLast(entry => entry.order < order);
+    let wasActive = sample?.active ?? (before ? before.tabId === tab.id : active);
+    const baseline = coldScopeBaseline?.tabs.get(tab.id);
+    if (wasActive == null && baseline?.windowId === window &&
+        !activations.some(entry => entry.order > Math.min(order,coldScopeBaseline.order) &&
+          entry.order <= Math.max(order,coldScopeBaseline.order)) &&
+        coldTopologyOrder <= Math.min(order,coldScopeBaseline.order)) wasActive = baseline.active;
+    if (wasActive == null && window != null && coldTopologyOrder <= order &&
+        !activations.some(entry => entry.order > order)) wasActive = tab.active;
+    if (wasActive === false) return false;
+    const focus = navigation.focusWindow ?? navigation.focusSample;
+    if (window == null || focus == null && coldFocusOrder > order) return null;
+    const focusedWindow = focus ?? focusWindow;
+    if (focusedWindow != null && window !== focusedWindow) return false;
+    return wasActive === true ? true : null;
+  }
+  function navigationSites(tab, p) {
+    const navigation = tab.coldNavigation;
+    if (navigation && tab.gate) {
+      // A restored gate carries its own proof, not a generation inherited
+      // from an unrelated cold document. A gate opened after our first
+      // observation, however, belongs to the already-observed navigation.
+      if (!navigation.pending) tab.documentGeneration = undefined;
+      tab.coldNavigation = null;
+    }
+    if (!navigation || tab.gate) return {pendingSites:legacyEntrySites.size ? nativeSites.filter(site=>site.matchKey && legacyEntrySites.has(site.id) &&
+      eligible(site,p) && matchDecision(site,tab,p) == null).map(site=>site.id) : []};
+    const matchingSites = [], pendingSites = [];
+    if (tab.url !== navigation.documentURL) {
+      tab.coldNavigation = null;
+      return {matchingSites,pendingSites};
+    }
+    const wasFocused = 'focused' in navigation ? navigation.focused : coldNavigationScope(tab,navigation);
+    const sameRoute = tab.url === navigation.url;
+    // History may have changed the route since commit. Match the original
+    // URL, without letting later mutable title/body evidence arm a delay.
+    const target = sameRoute ? {...p,focused:wasFocused} :
+      {url:matchingURL(navigation.url),title:'',text:'',referrer:'',private:p.private,focused:wasFocused};
+    for (const site of nativeSites) {
+      if (!legacyEntrySites.has(site.id) || navigation.pending && !navigation.pending.has(site.id) ||
+          (wasFocused === null && (site.tabScope === 'active' || site.tabScope === 'background'))) continue;
+      if (!eligible(site,target)) continue;
+      const decision = matchDecision(site,sameRoute ? tab : {},target);
+      if (decision === true) matchingSites.push(site.id);
+      else if (decision === null && sameRoute) pendingSites.push(site.id);
+    }
+    if (pendingSites.length) {
+      // Late metadata must settle the selectors that were eligible at the
+      // commit, even if it arrives after the tab loses focus.
+      tab.coldNavigation = {url:navigation.url,documentURL:navigation.documentURL,focused:wasFocused,pending:new Set(pendingSites)};
+    } else tab.coldNavigation = null;
+    return {matchingSites,pendingSites};
+  }
   function reconcile() {
     const actions = [], desired = new Map(), tracked = new Map();
     for (const site of nativeSites) {
@@ -629,12 +738,14 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     // Atomic observations avoid dropping focus between two matching tabs or
     // ending a visit when its last tab is replaced at the same instant.
     engine.applyAll(actions,[...records.values()].map(tab => {
-      const p = page(tab);
+      const p = page(tab), scope = navigationSites(tab,p);
       return {id:tab.id,url:p.url,navigation:tab.documentGeneration ?? 0,gated:p.gated,
-        navigationObligations:tab.gate ? validatedNavigationObligations(tab.gateProof) : undefined,
-        pendingSites:legacyEntrySites.size ? nativeSites.filter(site=>site.matchKey && legacyEntrySites.has(site.id) &&
-          eligible(site,p) && matchDecision(site,tab,p) == null).map(site=>site.id) : []};
+        navigationObligations:tab.gate ? validatedNavigationObligations(tab.gateProof) : undefined,...scope};
     }));
+    if (hasScanned) {
+      coldActivations.clear();
+      coldScopeBaseline = undefined;
+    }
     lastSnapshot = engine.snapshot();
     observed.clear();
     for (const [site, tabs] of tracked) {
@@ -981,11 +1092,14 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     enqueue(() => evaluate(sample,mutate,scan,metadata)).catch(() => {});
   };
   function queueScan(retry = false) {
-    if (retry && (!running || refreshQueued)) return;
-    if (retry) refreshQueued = true;
+    if (!running || refreshQueued || !retry && queryingTabs) return;
+    // A heartbeat is not a conflicting browser observation. Suppress ticks
+    // during an outstanding query and coalesce queued refreshes. Stale
+    // scans can still request one retry behind the events that invalidated them.
+    refreshQueued = true;
     const sample = sampleClock();
     enqueue(() => {
-      if (retry) refreshQueued = false;
+      refreshQueued = false;
       return evaluate(sample,undefined,true,true);
     }).catch(() => {});
   }
@@ -1001,6 +1115,20 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     // observation has already read metadata from the replacement document.
     const outgoing = before ? records.get(detail.tabId) : null;
     const outgoingDocumentId = outgoing?.documentId ?? outgoing?.pendingGateProof?.documentId ?? null;
+    let coldNavigation;
+    if (!hasScanned && legacyEntrySites.size && newDocument && !before) {
+      coldNavigation = {order,url:detail.url,documentURL:detail.url};
+      const activation = coldActivationOrder, topology = coldTopologyOrder, focus = coldFocusOrder;
+      // Read only the scope at delivery, never a later document. If a
+      // scope-changing event overtakes the request, disregard its answer.
+      browser.tabs.get?.(detail.tabId).then(raw => {
+        if (raw && activation === coldActivationOrder && topology === coldTopologyOrder)
+          coldNavigation.sample = {active:raw.active,windowId:raw.windowId};
+      },() => {});
+      if (focusWindow == null && !focus) queryFocus().then(window => {
+        if (window && focus === coldFocusOrder) coldNavigation.focusSample = window.focused ? window.id : -1;
+      });
+    }
     event(() => {
       const tab = record(detail.tabId);
       if (newDocument && !before && tab.gate?.url === detail.url && tab.interruptedArticleCommit === detail.url) {
@@ -1047,7 +1175,15 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
           }
           tab.replacedDocumentId = replaced;
         }
-        if (!ownHandoff && !decodeGate(gateURL,detail.url)) tab.documentGeneration = order;
+        if (!ownHandoff && !decodeGate(gateURL,detail.url)) {
+          tab.documentGeneration = order;
+          tab.coldNavigation = coldNavigation;
+          if (coldNavigation) {
+            coldNavigation.windowId = tab.windowId;
+            coldNavigation.active = tab.windowId == null ? null : tab.active;
+            coldNavigation.focusWindow = focusWindow;
+          }
+        }
         tab.ownCommit = null;
         tab.nextNavigation = tab.nextNavigationDocumentId = null;
         tab.loadingDocument = null;
@@ -1060,6 +1196,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         if (!tab.gate) tab.audible = false;
       } else {
         observeUrl(tab, detail.url, true);
+        if (tab.coldNavigation) tab.coldNavigation.documentURL = detail.url;
         if (tab.pendingGateProof?.awaitingHistory) {
           const {awaitingHistory,documentId,...proof} = tab.pendingGateProof;
           tab.gateProof = proof;
@@ -1287,6 +1424,9 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       if (running) return queue;
       running = true;
       hasScanned = false;
+      coldActivations.clear();
+      coldScopeBaseline = undefined;
+      coldActivationOrder = coldFocusOrder = coldTopologyOrder = 0;
       listener(browser.tabs.onCreated, raw => {
         const order = ++observationOrder;
         event(() => {
@@ -1302,11 +1442,25 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
           ? {url:raw.url,id:outgoing.documentId ?? outgoing.pendingGateProof?.documentId ?? null} : null;
         event(() => {
           const tab = observeTab(raw,order,change);
+          const navigation = tab?.coldNavigation;
+          if (navigation && !navigation.pending && navigation.active == null && navigation.sample?.active == null &&
+              raw.active !== undefined && raw.windowId != null && coldTopologyOrder <= navigation.order &&
+              !coldActivations.get(raw.windowId)?.some(entry => entry.order > navigation.order && entry.order <= order)) {
+            // A Tab notification immediately after the commit can supply
+            // missing scope without replacing the committed URL.
+            navigation.active = raw.active;
+            navigation.windowId = raw.windowId;
+          }
           if (tab && loadingDocument && tab.url === loadingDocument.url) tab.loadingDocument = loadingDocument;
           if (tab && !tab.gate && change.status === 'loading' && tab.filter) tab.filter.documentUrl = null;
         },{metadata:change.status !== undefined || change.title !== undefined || change.url !== undefined || change.discarded !== undefined});
       });
       listener(browser.tabs.onActivated, ({tabId,windowId}) => {
+        if (!hasScanned) {
+          coldActivationOrder = ++observationOrder;
+          if (!coldActivations.has(windowId)) coldActivations.set(windowId,[]);
+          coldActivations.get(windowId).push({order:coldActivationOrder,tabId});
+        }
         event(() => {
           for (const tab of records.values()) if (tab.windowId === windowId) tab.active = tab.id === tabId;
           const tab = record(tabId); tab.windowId = windowId; tab.active = true;
@@ -1322,10 +1476,17 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         queueScan();
       });
       listener(browser.tabs.onRemoved, id => event(() => records.delete(id)));
-      listener(browser.tabs.onDetached, () => event(undefined,{scan:true}));
-      listener(browser.tabs.onAttached, () => event(undefined,{scan:true}));
-      listener(browser.tabs.onReplaced, () => event(undefined,{scan:true}));
-      listener(browser.windows?.onFocusChanged, id => event(() => { focusWindow = id; }));
+      const topologyChanged = () => {
+        if (!hasScanned) coldTopologyOrder = ++observationOrder;
+        event(undefined,{scan:true});
+      };
+      listener(browser.tabs.onDetached, topologyChanged);
+      listener(browser.tabs.onAttached, topologyChanged);
+      listener(browser.tabs.onReplaced, topologyChanged);
+      listener(browser.windows?.onFocusChanged, id => {
+        if (!hasScanned) coldFocusOrder = ++observationOrder;
+        event(() => { focusWindow = id; });
+      });
       listener(browser.webNavigation?.onBeforeNavigate, detail => onNavigate(detail,true,true));
       listener(browser.webNavigation?.onCommitted, detail => onNavigate(detail,true));
       listener(browser.webNavigation?.onHistoryStateUpdated, detail => onNavigate(detail));

@@ -120,7 +120,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     // A physical sample can be from a period ahead of the corrected clock.
     // Keep that row until the destination clock reaches or passes its period.
     if(time>=carried.budget.legacyStart) budget.refreshClock(time);
-    return {...carried,budget:budget.checkpoint(time),sourceStart:carried.budget.legacyStart};
+    return {...carried,budget:budget.checkpoint(time),sourceStart:carried.sourceStart ?? carried.budget.legacyStart};
   }
   function ageRetired(old,cp) {
     const checkpoint=createEngine(old.config,{start:cp.civilHighWater ?? cp.time,startElapsed:cp.elapsedTime ?? cp.time,checkpoint:old.checkpoint}).checkpoint();
@@ -132,8 +132,8 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
   function classicCheckpoint(rule,cp) {
     const old=classicBudget(rule,cp.time);if(!old) return null;
     const time=old.time ?? cp.time;
-    const budget=new Budget(old.rule,time,old.seed);
-    return {rule:old.rule,budget:budget.checkpoint(time)};
+    const budget=new Budget(old.rule,time,old.seed).checkpoint(time);
+    return {rule:old.rule,budget,sourceStart:old.sourceStart ?? budget.legacyStart};
   }
   function classicRules(cfg) {
     return (cfg.legacy?.sets ?? []).map(n=>({id:'legacy-rule-'+cfg.legacy.options['timerId'+n].toLowerCase(),legacySet:n,members:[],kind:'block'}));
@@ -217,7 +217,14 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       // The physical ledger and archived native ledger may describe different
       // periods while the civil clock is corrected. Keep the original
       // native checkpoint and the current Classic sample independently.
-      if(carried) archived.classicBudget=carried;
+      if(carried) {
+        const previous=old?.classicBudget;
+        // Compare both samples in the latest period either actually reached.
+        // A correction can overwrite the physical row with an earlier hour,
+        // even if this identity was already restored from History.
+        const time=Math.max(cp.time,previous?.budget.legacyStart ?? cp.time,carried.budget.legacyStart);
+        if(!previous || preferClassic(ageClassic(carried,time),ageClassic(previous,time),time)) archived.classicBudget=carried;
+      }
       retired[id]=archived;
     }
   }

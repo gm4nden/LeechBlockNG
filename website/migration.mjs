@@ -484,7 +484,7 @@ function partitionHints(candidates, partition, previous, classicTargets) {
       if (remaining.some(a => patterns.some(b => patternOverlap(a,b,site.matchSubdomains || scope.site.matchSubdomains)))) return [];
       used ||= whole;
     }
-    return used ? [{id:site.id,key,patterns}] : [];
+    return used ? [{site,id:site.id,key,patterns}] : [];
   });
   const old = previousConfig(previous);
   if (!old) return hints;
@@ -498,8 +498,7 @@ function partitionHints(candidates, partition, previous, classicTargets) {
     if (!owners.every(scope => scope.patterns.length > hint.patterns.length &&
         hints.filter(item => includes(scope,item)).length === 1 &&
         JSON.stringify(scope.patterns) === JSON.stringify(owners[0].patterns))) return true;
-    if (Object.values(old.legacy?.members ?? {}).some(ids => ids.includes(hint.id)) ||
-        classicScopes.some(scope => includes(scope,hint))) return true;
+    if (classicScopes.some(scope => includes(scope,hint) && !includes(scope,owners[0]))) return true;
     const rules = old.rules.filter(rule => rule.members.includes(hint.id));
     return !rules.length || rules.some(rule => rule.members.length !== 1 || !owners.some(scope => scope.rule.id === rule.id));
   });
@@ -711,7 +710,7 @@ function projectLegacy(input, {source,now,previous}, savedNativeSets, partition,
       const policy = earlierDelayPolicy(old.legacy.options,rule.legacySet);
       if (policy !== null) grandfathered.set(rule.id,policy);
     }
-    for (const set of old.legacy.sets) classic.set(old.legacy.options[`timerId${set}`].toLowerCase(),set);
+    for (const set of old.legacy.sets ?? []) classic.set(old.legacy.options[`timerId${set}`].toLowerCase(),set);
   }
   const count = Number(options.numSets || 0);
   for (let set = 1; set <= count; set++) {
@@ -736,10 +735,21 @@ function projectLegacy(input, {source,now,previous}, savedNativeSets, partition,
     else candidates.push(candidate);
   }
   const identifySite = siteIdentity(previous);
+  const inferredScopes = savedNativeSets && !partition ? inferredPartition(inferred) : null;
   assignSites(candidates,config,identifySite,reasons,
-    partition ?? (savedNativeSets ? inferredPartition(inferred) : source === 'profile' ? previousPartition(old) : []),
+    partition ?? inferredScopes ?? (source === 'profile' ? previousPartition(old) : []),
     source === 'profile' ? previous : undefined,
     Object.keys(reasons).map(set => legacySite(options,set)).filter(Boolean));
+  // A deleted native group can have left behind an independent website
+  // that no surviving native rule covers. Recover its disjoint archived
+  // scope for pre-partition restores without giving the deleted rule an
+  // opportunity to compete with active owners.
+  if (inferredScopes) for (const {site,patterns} of partitionHints(inferred,inferredScopes)) {
+    if (config.sites.some(existing => targetList(existing.patterns.join(' ')).some(a =>
+      patterns.some(b => patternOverlap(a,b,site.matchSubdomains || existing.matchSubdomains))))) continue;
+    const {id,name} = identifySite(site);
+    config.sites.push({...site,id,name:name ?? siteName({site,name:''})});
+  }
   const converted = config.rules.map(rule => rule.legacySet);
   const legacySets = meaningful.filter(set => !converted.includes(set));
   const members = associateLegacySets(options,config,legacySets,{create:true,identifySite});
@@ -925,7 +935,6 @@ function restoredPartition(projected, imported) {
     !site.referrers?.length && !site.keywords?.length && !site.remoteURL);
   const contains = (site,scope) => exceptionKey(site) === exceptionKey(scope) &&
     targetList(scope.patterns.join(' ')).every(pattern => targetList(site.patterns.join(' ')).includes(pattern));
-  bindUnique(scope => matchers.filter(site => site.id === scope.id && contains(site,scope)).map(site => site.id));
   // The archived membership of a Classic-only set was not editable in
   // Website settings. A unique whole-site association can also identify
   // a site whose matcher was subsequently changed beyond recognition.
@@ -937,6 +946,7 @@ function restoredPartition(projected, imported) {
     const target = legacySite(projected.legacy.options,set);
     return target && matchKey(target) === matchKey(scope) ? saved : [];
   }));
+  bindUnique(scope => matchers.filter(site => site.id === scope.id && contains(site,scope)).map(site => site.id));
   bindUnique(scope => matchers.filter(site => matchKey(site) === matchKey(scope)).map(site => site.id));
   bindUnique(scope => matchers.filter(site => contains(site,scope)).map(site => site.id));
   // Only fall back to a deterministic ID after matching the actual scopes:

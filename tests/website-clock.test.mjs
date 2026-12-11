@@ -744,6 +744,27 @@ for (const earlyTabUpdate of [false,true]) test(`a completed file delay admits o
   assert.equal((await f.gateAction(1,'status')).waitSeconds,30,'the next reload is a new navigation');
 });
 
+test('a file gate saved before origin tracking rechecks the next file navigation',async t=>{
+  const {config:cfg}=migrateLegacy({numSets:'1',sites1:'share.example',times1:'0900-1000',days1:Array(7).fill(true),activeBlock1:true,
+    blockURL1:'delayed.html?$S&$U',delaySecs1:'30',delayFirst1:true,delayFirstMode1:'0',delayCancel1:false,delayAutoLoad1:true},{now:time('09:30')});
+  cfg.legacy.options.activeBlock1=false;
+  const url='file://share.example/archive/article.html', f=clockFixture(time('09:30'),['about:blank']);
+  let live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  f.navigate(1,url);await live.flush();
+  f.step(30_000);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).state,'file-open');
+  const checkpoint=live.checkpoint();await live.stop();
+  const key='website-gate-match-v1';
+  const proof=await f.browser.sessions.getTabValue(1,key);
+  delete proof.fileGate;
+  await f.browser.sessions.setTabValue(1,key,proof);
+  live=createEnforcement(f.browser,f.options);
+  await live.configure(cfg,{checkpoint});await live.start();
+  f.navigate(1,url);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,30);
+});
+
 test('opening a file gate address manually does not grant a return to its target',async t=>{
   const {config:cfg}=migrateLegacy({numSets:'1',sites1:'share.example',times1:'0900-1000',days1:Array(7).fill(true),activeBlock1:true,
     blockURL1:'delayed.html?$S&$U',delaySecs1:'30',delayFirst1:true,delayFirstMode1:'0',delayCancel1:false,delayAutoLoad1:true},{now:time('09:30')});
