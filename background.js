@@ -33,11 +33,13 @@ async function refreshMenus() {
 }
 
 // Hosted lists are keyed by stable set identity, not the editor's slot.
-function hostedSources(options) {
+function hostedSources(options, rules) {
 	const sources = new Map();
 	for (let set = 1; set <= +options.numSets; set++) {
 		const url = options[`sitesURL${set}`];
-		if (url) sources.set(options[`timerId${set}`], { set, url, sites: options[`sites${set}`] });
+		if (!url) continue;
+		const id = rules ? rules.find(rule => rule.legacySet === set && rule.classicPolicy)?.id : options[`timerId${set}`];
+		if (id) sources.set(id, { set, url, sites: options[`sites${set}`] });
 	}
 	return sources;
 }
@@ -48,7 +50,7 @@ function sameHostedSource(a, b) {
 
 function invalidateHostedLists(options) {
 	if (!gSiteListRequests.size) return;
-	const sources = hostedSources(options);
+	const sources = hostedSources(options, installedRules(gWebsite));
 	for (const [id, request] of gSiteListRequests) {
 		const current = sources.get(id);
 		if (!sameHostedSource(request, current) || request.sites !== current.sites) gSiteListRequests.delete(id);
@@ -69,7 +71,7 @@ function prepareHostedLists(options, authorize, refreshIds = []) {
 	if (!changed.length) return null;
 	authorize(changed.map(([, source]) => source.set));
 	const time = Date.now(), patch = {};
-	for (const [id] of changed) gSiteListRequests.delete(id);
+	for (const [id] of changed) gSiteListRequests.delete("legacy-rule-" + id.toLowerCase());
 	return Promise.all(changed.map(async ([, source]) => {
 		try {
 			const { set } = source, sites = await fetchHostedList(source, time);
@@ -88,28 +90,26 @@ function installedRules(api) {
 	return api.repo.effectiveConfig().rules;
 }
 
-function legacyRuleId(options, set) {
-	const id = options[`timerId${set}`];
-	return typeof id === "string" ? "legacy-rule-" + id.toLowerCase() : null;
+function numberedRuleId(api, set) {
+	if (!Number.isInteger(set) || set < 1) return undefined;
+	return installedRules(api).find(rule => rule.legacySet === set)?.id;
 }
 
 // Startup refresh never borrows an editor's authorization or replaces a
 // source or native rule which has since changed.
 function loadSiteLists() {
 	const api = gWebsite, time = Date.now();
-	for (const [id, source] of hostedSources(api.options())) {
-		const ruleId = "legacy-rule-" + id.toLowerCase();
-		if (!installedRules(api).some(rule => rule.id === ruleId && rule.classicPolicy)) continue;
+	for (const [id, source] of hostedSources(api.options(), installedRules(api))) {
 		gSiteListRequests.set(id, source);
 		fetchHostedList(source, time).then(sites => {
 			gSiteListUpdates = gSiteListUpdates.then(async () => {
 				if (gSiteListRequests.get(id) !== source) return;
-				const options = api.options(), current = hostedSources(options).get(id);
+				const options = api.options(), current = hostedSources(options, installedRules(api)).get(id);
 				if (!sameHostedSource(source, current) || source.sites !== current.sites || sites === current.sites) return;
-				const rule = installedRules(api).find(rule => rule.id === ruleId && rule.classicPolicy);
+				const rule = installedRules(api).find(rule => rule.id === id && rule.classicPolicy);
 				if (!rule) return;
 				if (rule.classicPolicy.managed) {
-					await api.refreshManagedHosted(ruleId, current, sites);
+					await api.refreshManagedHosted(id, current, sites);
 					return;
 				}
 				const n = current.set, regexps = getRegExpSites(sites, options.matchSubdomains);
@@ -211,7 +211,7 @@ async function toolOptions(api, page, actor) {
 		const options = api.options();
 		const stored = (await browser.storage.local.get(LOCKDOWN_PREFERENCES))[LOCKDOWN_PREFERENCES];
 		const selected = new Set(stored?.ids ?? Array.from({ length: +options.numSets }, (_, i) => i + 1)
-			.filter(set => options[`lockdown${set}`]).map(set => legacyRuleId(options, set)));
+			.filter(set => options[`lockdown${set}`]).map(set => numberedRuleId(api, set)));
 		return { theme: options.theme, hours: stored?.hours ?? options.lockdownHours, mins: stored?.mins ?? options.lockdownMins,
 			rules: installedRules(api).map(rule => ({ id: rule.id, name: rule.name, selected: selected.has(rule.id) })) };
 	}
@@ -237,7 +237,7 @@ function authorizeLockdownCancellation(api, actor, rules) {
 
 async function lockdown(api, message, page, actor) {
 	const options = api.options();
-	const legacyId = legacyRuleId(options, message.set);
+	const legacyId = numberedRuleId(api, message.set);
 	if (actor == null) throw Error("Open the lockdown tool in a tab.");
 	// The advanced form cancels its current stable set identity. The queued
 	// mutation rechecks its revision and the native protection policy.
@@ -286,12 +286,10 @@ async function override(api, message, page, actor) {
 }
 
 async function restartTimeData(api, message) {
-	const rules = installedRules(api);
-	let ids;
-	if (message.id !== undefined) ids = [message.id];
-	else if (message.set === 0) ids = rules.map(rule => rule.id);
-	else ids = [legacyRuleId(api.options(), message.set)];
-	if (ids.some(id => !rules.some(rule => rule.id === id))) throw Error("The restriction is no longer installed.");
+	const available = new Set(installedRules(api).map(rule => rule.id));
+	for (const row of api.repo.retiredStatistics()) available.add(row.id);
+	const ids = message.id !== undefined ? [message.id] : message.set === 0 ? [...available] : [numberedRuleId(api, message.set)];
+	if (ids.some(id => !available.has(id))) throw Error("No statistics for this restriction.");
 	return api.live.restartStatistics(ids);
 }
 

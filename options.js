@@ -172,9 +172,8 @@ function initBlockSetControls(set) {
 		});
 	}
 	$(`#cancelLockdown${set}`).click(async function () {
-		const id = "legacy-rule-" + getElement(`timerId${set}`).value.toLowerCase();
 		try {
-			await browser.runtime.sendMessage({ type: "lockdown", id, base: gWebsiteBase });
+			await browser.runtime.sendMessage({ type: "lockdown", set: gSetOrdering[set], base: gWebsiteBase });
 			this.disabled = true;
 			$("#alertLockdownCancel").dialog("open");
 		} catch (error) { window.alert(error.message); }

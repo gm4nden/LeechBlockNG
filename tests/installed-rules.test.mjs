@@ -5,6 +5,7 @@ import {createContext,runInContext} from 'node:vm';
 import {migrateLegacy} from '../website/migration.mjs';
 import {compileInstalledRules,installedUsageSeeds,legacyRuleId,legacySiteId} from '../prototype/installed-rules.mjs';
 import {classicPageMatch,matchesPage} from '../prototype/matching.mjs';
+import {createEngine} from '../prototype/simulation.mjs';
 
 const at=new Date(2026,11,7,14,20).getTime();
 const timerId=n=>`11111111-1111-4111-8111-${String(n).padStart(12,'0')}`;
@@ -145,6 +146,61 @@ test('effective rules remain transient, preserve authored identities, and use cu
   assert.deepEqual(config,authored);
 });
 
+test('a colliding managed timer and converted rule keep independent debit and enforcement',()=>{
+  const {config}=migrate(profile([
+    {sites:'authored.test',times:'',limitMins:'10',limitPeriod:'3600'},
+    {sites:'native.test',times:'',limitMins:'10',limitPeriod:'3600'},
+  ]));
+  const authored=structuredClone(config);
+  const native=config.rules.find(rule=>rule.legacySet===2);
+  const options={...config.legacy.options,timerId1:timerId(2).toUpperCase(),sites1:'managed.test',limitMins1:'5'};
+  const effective=compileInstalledRules(config,options,[1]);
+  const managed=effective.rules.find(rule=>rule.legacySet===1);
+  assert.notEqual(managed.id,native.id);
+  assert.notEqual(managed.timer.id.toLowerCase(),native.timer.id.toLowerCase());
+  assert.equal(effective.rules.find(rule=>rule.legacySet===2).id,native.id);
+  // Hiding the other slot must not hand its UUID or debit to this policy.
+  const reduced=compileInstalledRules(effective,{...options,numSets:'1'},[1]);
+  assert.equal(reduced.rules[0].id,managed.id);
+  assert.deepEqual(config,authored);
+
+  const hour=Math.floor(at/3_600_000)*3600;
+  const physical={...options,timedata1:[hour-3600,500,hour,300,0,0,0,hour+3600,0],
+    timedata2:[hour-7200,1200,hour,600,0,0,0,hour+3600,0]};
+  const seeds=installedUsageSeeds(effective,physical,at);
+  const engine=createEngine(effective,{start:at,seeds});
+  for (const [rule,url] of [[native,'https://native.test/'],[managed,'https://managed.test/']]) {
+    engine.apply({type:'open',site:rule.members[0],url,focused:true});
+    assert.equal(engine.snapshot()[rule.members[0]].state,'blocked',url);
+  }
+  const cp=engine.checkpoint();
+  assert.equal(cp.budgets[native.id].spent,600_000);
+  assert.equal(cp.budgets[managed.id].spent,300_000);
+  assert.equal(cp.statistics[native.id].total,1_200_000);
+  assert.equal(cp.statistics[managed.id].total,500_000);
+  assert.equal(installedUsageSeeds(effective,{...physical,timedata2:undefined},at)[native.id],undefined);
+  assert.equal(installedUsageSeeds(effective,{...physical,timedata1:undefined},at)[managed.id],undefined);
+});
+
+test('effective set count hides both types of numbered rules without editing the archive',()=>{
+  const {config}=migrate(profile([
+    {sites:'kept.test'},
+    {sites:'converted.test'},
+    {sites:'advanced.test',countAllowed:true},
+  ]));
+  config.sites.push({id:'native-site',name:'Native website',patterns:['unnumbered.test']});
+  config.rules.push({id:'native',name:'Native rule',kind:'block',enabled:true,
+    schedule:config.rules[0].schedule,members:['native-site']});
+  const authored=structuredClone(config);
+  const effective=compileInstalledRules(config,{...config.legacy.options,numSets:'1'});
+  assert.deepEqual(effective.rules.map(rule=>rule.legacySet ?? rule.id),[1,'native']);
+  const capped=compileInstalledRules(config,{...config.legacy.options,numSets:'1',sites3:'managed.test'},[3],['numSets','sites3']);
+  assert.deepEqual(capped.rules.map(rule=>rule.legacySet ?? rule.id),[1,'native']);
+  const full=compileInstalledRules(effective,config.legacy.options);
+  assert.deepEqual(new Set(full.rules.map(rule=>rule.legacySet ?? rule.id)),new Set([1,2,3,'native']));
+  assert.deepEqual(config,authored);
+});
+
 test('physical usage is matched by UUID, carrying exact shifted period, credit and suspension',()=>{
   const {config}=migrate(profile([
     {sites:'clock.test',times:'',limitMins:'12.75',limitPeriod:'4500',limitOffset:'-0.25',rollover:true,allowOverride:true},
@@ -198,4 +254,27 @@ test('Classic period rollover credits old tracked carry, and an observed future 
   assert.equal(future.observedStart,(period+3600)*1000);
   assert.equal(future.spent,659/60);
   assert.equal(future.balance,0);
+  const cp=createEngine(effective,{start:at,seeds:{[id]:future}}).checkpoint();
+  assert.equal(cp.civilHighWater,(period+3600)*1000);
+  assert.equal(cp.budgets[id].spent,659_000);
+});
+
+test('shortening a Classic period keeps the current debit without advancing other budgets',()=>{
+  const {config}=migrate(profile([
+    {sites:'shortened.test',times:'',limitMins:'10',limitPeriod:'3600',rollover:true,countAllowed:true},
+    {sites:'unrelated.test',times:'',limitMins:'10',limitPeriod:'3600'},
+  ]));
+  const effective=compileInstalledRules(config);
+  const hour=Math.floor(at/3_600_000)*3600;
+  const raw={...config.legacy.options,timedata1:[hour-3600,601,hour,601,0,0,0,hour+604800,0],
+    timedata2:[hour-3600,424,hour,424,0,0,0,hour+3600,0]};
+  const seeds=installedUsageSeeds(effective,raw,at);
+  const id=legacyRuleId(timerId(1));
+  const engine=createEngine(effective,{start:at,seeds});
+  const cp=engine.checkpoint();
+  assert.equal(cp.civilHighWater,at);
+  assert.equal(cp.budgets[id].spent,601_000);
+  assert.equal(cp.budgets[id].balance,0);
+  assert.equal(cp.budgets[id].legacyRolloverEnd,(hour+3600)*1000);
+  assert.equal(cp.budgets[legacyRuleId(timerId(2))].spent,424_000);
 });

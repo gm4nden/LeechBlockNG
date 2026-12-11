@@ -202,6 +202,7 @@ test('Classic delay with manual continuation starts its admission duration when 
   seconds(engine,20);
   engine.apply({type:'continue',site:site(1)});
   assert.equal(view(engine).state,'allowed');
+  assert.equal(view(engine).passwordGranted,false);
   assert.equal(view(engine).tabs[0].admissionUntil,at+63_000);
   seconds(engine,40);
   assert.equal(view(engine).state,'waiting');
@@ -218,4 +219,65 @@ test('Classic warning and URL-only countdown share the same remaining allowance'
     assert.equal(tab.timerSeconds,25);
     assert.equal(tab.warning?.seconds??null,warnImmediate?null:25);
   }
+});
+
+test('Preview can admit a Classic password and an overlapping native password in one submission',()=>{
+  const config=profile([{times:'0000-2400',blockURL:'password.html?$S&$U',passwordRequire:'3',passwordSetSpec:'sample'}]);
+  const verifier='pbkdf2-sha256:600000:'+'0'.repeat(32)+':'+'1'.repeat(64);
+  config.sites.push({id:'native',name:'Native',basis:'open',patterns:['example.test'],blockAction:'password',blockPassword:verifier});
+  config.rules.push({id:'native-block',name:'Native block',kind:'block',enabled:true,members:['native'],schedule:[
+    {days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],allowPassword:true});
+  const result=simulate(config,{start:at,visitSite:site(1),actions:[
+    {type:'open',site:site(1),url:'https://example.test/'},
+    {type:'password',site:site(1),classicVerifiedSites:[site(1)],proofs:[verifier]},
+  ]});
+  assert.equal(result.visit.state,'allowed');
+  assert.equal(result.sites[site(1)].passwordGranted,true);
+});
+
+test('global override duration is elapsed for native rules but civil for Classic across clock corrections and restart',()=>{
+  const config=profile([{times:'0000-2400',allowOverride:true}]);
+  config.sites.push({id:'native',name:'Native',basis:'open',patterns:['example.test']});
+  config.rules.push({id:'native-block',name:'Native block',kind:'block',enabled:true,members:['native'],schedule:[
+    {days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],allowOverride:true});
+  const make=(options)=>{
+    const engine=createEngine(config,options);
+    visit(engine);
+    engine.apply({type:'open',site:'native',url:'https://example.test/'});
+    return engine;
+  };
+  const states=engine=>[engine.snapshot().native.state, view(engine).state];
+  const hour=60*60_000, duration=60_000;
+  const forward=make({start:at});
+  assert.equal(forward.setOverride(at+duration),true);
+  forward.advanceTo(at+hour+20_000,{elapsed:20_000});
+  assert.deepEqual(states(forward),['allowed','blocked']);
+  assert.equal(forward.snapshot().native.overrideUntil,at+hour+duration);
+  const restored=make({start:at-hour+20_000,checkpoint:forward.checkpoint()});
+  assert.deepEqual(states(restored),['allowed','blocked']);
+  seconds(restored,39);
+  assert.deepEqual(states(restored),['allowed','blocked']);
+  seconds(restored,1);
+  assert.deepEqual(states(restored),['blocked','blocked']);
+
+  const backward=make({start:at});
+  backward.setOverride(at+duration);
+  backward.advanceTo(at-hour+duration,{elapsed:duration});
+  assert.deepEqual(states(backward),['blocked','allowed']);
+  const later=make({start:backward.time,checkpoint:backward.checkpoint()});
+  assert.deepEqual(states(later),['blocked','allowed']);
+  later.setOverride(null);
+  assert.deepEqual(states(later),['blocked','blocked']);
+});
+
+test('Classic access forecasts can distinguish a grandfathered tab from a filtered navigation',()=>{
+  const engine=createEngine(profile([{times:'1430-1500',activeBlock:false,applyFilter:true}]),{start:at});
+  const boundary=new Date(2026,11,7,14,30).getTime(), release=new Date(2026,11,7,15).getTime();
+  visit(engine,'https://example.test/old',{tab:1});
+  engine.advanceTo(boundary);
+  visit(engine,'https://example.test/new',{tab:2});
+  assert.equal(engine.nextAccessTime([site(1)],{tabId:1,includeFilters:true}),boundary);
+  assert.equal(engine.nextAccessTime([site(1)],{tabId:2,includeFilters:true}),release);
+  assert.equal(engine.nextAccessTime([site(1)],{tabId:2}),boundary);
+  assert.equal(engine.nextAccessTime([site(1)],{includeFilters:true}),release);
 });

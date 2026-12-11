@@ -195,6 +195,33 @@ test('elapsed rolling releases and first-use expiry keep their timing after cloc
   assert.equal(engine.snapshot().rolling.budgets[0].balance,2);
 });
 
+test('saved scan and persistence intervals do not postpone a known deadline or an explicit command',async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  const cfg=config([rule('usage','budget',{method:'fixed',period:60,amount:3/60})]);
+  cfg.classicGeneral={processTabsSecs:'5',saveSecs:'7'};
+  const f=clockFixture(time('10:00'),['https://usage.example/']);
+  const query=f.browser.tabs.query, writes=[];
+  let scans=0;
+  f.browser.tabs.query=async()=>{scans++;return query();};
+  const live=createEnforcement(f.browser,{...f.options,tickMs:1000,persist:cp=>writes.push(cp)});
+  t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const initialScans=scans,initialWrites=writes.length;
+  async function tick(seconds) {
+    for(let i=0;i<seconds;i++) {f.step(1000);t.mock.timers.tick(1000);await new Promise(setImmediate);}
+  }
+  await tick(4);
+  assert.ok(f.tabs.get(1).url.startsWith(gateURL+'#'),'three-second restriction must not wait for the five-second tab scan');
+  assert.equal(scans,initialScans);assert.equal(writes.length,initialWrites);
+  await tick(1);assert.equal(scans,initialScans+1);
+  await tick(2);assert.equal(writes.length,initialWrites+1);
+  await live.restartStatistics(['usage']);
+  assert.equal(writes.length,initialWrites+2);assert.equal(writes.at(-1).statistics.usage.total,0);
+  await live.configure({...cfg,classicGeneral:{processTabsSecs:'2',saveSecs:'3'}});
+  const before=scans;await tick(3);
+  assert.ok(scans>before);assert.equal(writes.length,initialWrites+3);
+});
+
 for (const pause of [false,true]) test(`a slow tab scan counts audible time${pause?' but not a real sleep':''}`,async t=>{
   t.mock.timers.enable({apis:['setInterval']});
   const cfg=config([rule('usage','budget',{method:'fixed',period:60,amount:10})]);

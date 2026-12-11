@@ -21,7 +21,7 @@ const gWebsiteDocumentId = crypto.getRandomValues(new Uint32Array(4)).join("-");
 // Notify background script that page has loaded
 //
 function notifyLoaded() {
-	browser.runtime.sendMessage({type:"website-loaded",url:document.URL,focus:document.hasFocus()});
+	browser.runtime.sendMessage({type:"website-loaded",url:document.URL,documentId:gWebsiteDocumentId,focus:document.hasFocus()});
 }
 
 
@@ -691,12 +691,12 @@ function handleMessage(message, sender, sendResponse) {
 }
 
 function onFocus(event) {
-	browser.runtime.sendMessage({ type:"website-focus", focus:true });
+	browser.runtime.sendMessage({type:"website-focus",url:document.URL,documentId:gWebsiteDocumentId,focus:true});
 }
 
 function onBlur(event) {
 	if (gTimerDrag && gTimerDrag.keyboard) finishTimerDrag(true);
-	browser.runtime.sendMessage({ type:"website-focus", focus:false });
+	browser.runtime.sendMessage({type:"website-focus",url:document.URL,documentId:gWebsiteDocumentId,focus:false});
 }
 
 function onPageHide(event) {

@@ -115,7 +115,7 @@ function draftImpact(before, after, limiting) {
 
 function nextAccess(site) {
   if (site.state !== 'blocked') return null;
-  if (site.nextTime != null) return `Earliest possible access: ${clock(site.nextTime)} (other restrictions may still apply).`;
+  if (site.nextTime != null) return `${site.response?.action === 'filter' ? 'Earliest unfiltered access' : 'Earliest possible access'}: ${clock(site.nextTime)} (other restrictions may still apply).`;
   if (site.bindings.some(rule => rule.kind === 'block' && rule.nextTime == null)) return 'Blocked all day, every day.';
   return 'No opening predicted with the current settings and tab activity. Time away or a different schedule may be needed.';
 }
@@ -161,31 +161,36 @@ function canonicalActions(site) {
 function visitResult(row, siteId) {
   if (!row) return null;
   const selected = row.sites[siteId];
-  const matches = Object.values(row.sites).filter(site => site.matchedTabCount > 0 || site.response?.action === 'close');
-  if (!matches.length) return selected;
-  const blocked = matches.filter(site => site.state === 'blocked' || site.response?.action === 'close');
-  const waiting = matches.filter(site => ['click','waiting','continue'].includes(site.state));
-  const primary = row.sites[row.visit.id];
+  const {id, state, profiles, nextTime} = row.visit;
+  if (!profiles.length) return selected;
+  const matches = profiles.map(id => row.sites[id]);
+  const primary = row.sites[id], tab = mainTab(primary);
+  const blocked = matches.filter(site => mainTab(site)?.state === 'blocked' || state === 'closed' && site.id === id);
+  const waits = ['click','waiting','continue'].includes(state) ? matches.map(mainTab).filter(tab => tab?.state === state) : [];
+  const passwordSites = state === 'blocked' ? blocked.filter(site => mainTab(site).passwordAvailable ?? site.passwordAvailable).map(site => site.id) : [];
   const budgets = [...new Map(matches.flatMap(site=>site.budgets.map(rule=>[rule.id,rule]))).values()];
   const bindings = [...new Map(blocked.flatMap(site=>site.bindings.map(rule=>[rule.id==='lockdown'?`${site.id}:lockdown`:rule.id,rule]))).values()];
   const balances = matches.map(site=>site.remainingMinutes).filter(value=>value!=null);
   const warnings = matches.map(site=>site.warning).filter(Boolean);
-  return {...primary,
+  return {...primary, state,
+    response: tab && primary.legacySet != null ? tab.response : primary.response,
     tabs:selected?.tabs ?? primary.tabs,
-    tabCount:primary.response?.action==='close'?0:Math.max(...matches.map(site=>site.tabCount)),
+    tabCount:state === 'closed' ? 0 : Math.max(...matches.map(site=>site.tabCount)),
     matchedTabCount:Math.max(...matches.map(site=>site.matchedTabCount)),
-    waitSeconds:waiting.length && ['click','waiting','continue'].includes(primary.state) ? Math.max(...waiting.map(site=>site.waitSeconds ?? 0)) : primary.waitSeconds,
+    focused:tab?.focused ?? primary.focused,
+    gate:waits.some(tab=>tab.gate === 'repeat') ? 'repeat' : tab?.gate ?? primary.gate,
+    waitSeconds:waits.length ? Math.max(...waits.map(tab=>tab.waitSeconds)) : null,
     lockdownUntil:Math.max(...matches.map(site=>site.lockdownUntil ?? 0)),
     overrideUntil:Math.max(...matches.map(site=>site.overrideUntil ?? 0)),
     countedMinutes:Math.max(...matches.map(site=>site.countedMinutes)),
     remainingMinutes:balances.length?Math.min(...balances):null,budgets,bindings,
-    nextTime:row.visit && 'nextTime' in row.visit ? row.visit.nextTime : matches.length===1 ? primary.nextTime : null,
+    nextTime,
     warning:warnings.reduce((first,warning)=>!first || warning.time<first.time?warning:first,null),
-    passwordAvailable:primary.state==='blocked' && matches.some(site=>site.passwordAvailable),
-    passwordSites:matches.filter(site=>site.passwordAvailable).map(site=>site.id),
-    passwordGranted:matches.some(site=>site.passwordGranted),
+    passwordAvailable:passwordSites.length > 0,
+    passwordSites,
+    passwordGranted:matches.some(site=>mainTab(site)?.passwordGranted ?? site.passwordGranted),
     overrideApplied:matches.some(site=>site.overrideApplied),
-    profiles:matches.map(site=>site.id)};
+    profiles};
 }
 
 const profileNames = (site, config) => site?.profiles?.map(id=>config.sites.find(candidate=>candidate.id===id)?.name ?? id) ?? [];

@@ -468,7 +468,13 @@ def upgrade(w,old,new,unmanaged,port,managed):
     assert old_balances=={1:300,2:0,3:1800}
     # Replacing the temporary add-on closes extension-owned tabs. The live
     # article is browser-owned and must retain its address and same tab ID.
-    w.b.navigate('about:blank');w.install(new);restored=w.settings();cfg=restored['workspace']['config']
+    def first_visit_before_editor():
+        # Drive ordinary navigation from Firefox itself: no extension API,
+        # Settings, popup or status request is allowed to start enforcement.
+        w.b.navigate(locked)
+        until(lambda:w.b.get_url().startswith(w.root+'website/gate.html#'),'first ordinary visit escaped its active lockdown')
+        until(lambda:'blocked' in w.text('#title').lower(),'first visit never rendered its gate')
+    w.b.navigate('about:blank');w.install(new);first_visit_before_editor();restored=w.settings();cfg=restored['workspace']['config']
     assert not cfg['protection']['enabled']
     rule=next((r for r in cfg['rules'] if r['name']=='Upgrade allowance'),None)
     assert rule is not None,cfg.get('legacy',{}).get('reasons')
@@ -479,7 +485,7 @@ def upgrade(w,old,new,unmanaged,port,managed):
     assert {n:stats[str(n)]['balance'] for n in (1,2,3)}==old_balances
     assert stats['4']['name']==managed['setName4'] and stats['4']['balance'] is None
     no_admin_export(w.op('export'))
-    w.shot('upgraded-profile');w.b.navigate('about:blank');w.b.restart(in_app=True);w.install(new);after=w.settings()
+    w.shot('upgraded-profile');w.b.navigate('about:blank');w.b.restart(in_app=True);w.install(new);first_visit_before_editor();after=w.settings()
     assert after['workspace']['revision']==0
     stats=w.statistics()['native']
     assert {n:stats[str(n)]['balance'] for n in (1,2,3)}==old_balances
@@ -517,6 +523,20 @@ def upgrade(w,old,new,unmanaged,port,managed):
     assert limit['id']==rule['id'] and limit['timer']['id']==raw['timerId1']
     assert w.statistics()['native']['1']['balance']==300
     print('PASS pre-ID backup imported and saved through the Classic file picker: same timer, 5 of 40 minutes remaining',flush=True)
+
+    before=w.op('load')['workspace']['config']
+    w.commit(lambda c:c.update(rules=[r for r in c['rules'] if r['id']!=rule['id']]))
+    w.tab(w.root+'stats.html')
+    row="//tr[td[normalize-space(.)='Imported allowance (archived)']]"
+    def cell(suffix):return w.b.find_element(By.XPATH,row+suffix)
+    until(lambda:cell('/td[3]').text=='00:35:00','Statistics did not render the retained total')
+    cell('//button').click()
+    until(lambda:cell('/td[3]').text=='00:00:00','Restart did not clear the archived row')
+    w.b.close();w.edit()
+    w.op('commit',base=w.op('load')['workspace']['revision'],draft=before)
+    stats=w.statistics()
+    assert stats['native']['1']['balance']==300 and next(r for r in stats['rows'] if r['id']==rule['id'])['total']==0
+    print('PASS Statistics resets the visible archived row; restoring the restriction keeps 5 of 40 minutes and zero lifetime usage.',flush=True)
 
     # The exhausted advanced timer keeps its debit and uses the single native
     # gate on new visits, including fractional-hour offset edits.

@@ -803,6 +803,133 @@ function projectLegacy(input, {source,now,previous,restored}, savedNativeSets, p
   return {config,seeds,notices,legacySets};
 }
 
+// Schema 1 sometimes projected the merged administrator options as if they
+// were authored. Only scrub fields with evidence of a copy, and remove the
+// copied inputs from both the Classic archive and its Website projection.
+export function sanitizeSchemaOne(config,managed,now) {
+  const legacy=config.legacy,original=legacy?.options;
+  if(!original) return config;
+  const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const copied=new Set(Object.entries(managed).filter(([key,value])=>own(original,key) && equal(original[key],value)).map(([key])=>key));
+  if(!copied.size) return config;
+  const options={...original}, count=Number(original.numSets || 0);
+  const changedSets=new Set(), changedSelectors=new Set();
+  for(const key of copied) {
+    const set=Number(/\d+$/.exec(key)?.[0]);
+    if(set) changedSets.add(set);
+    delete options[key];
+  }
+  for(let set=1;set<=count;set++) {
+    const hosted=copied.has(`sitesURL${set}`) && original[`sitesURL${set}`];
+    if(hosted) delete options[`sites${set}`];
+    const sources=hosted || ['sites','regexpBlock','regexpAllow','regexpKeyword','blockRE','allowRE','referRE','keywordRE'].some(field=>copied.has(field+set));
+    if(sources) changedSelectors.add(set);
+    if(sources || copied.has('matchSubdomains')) {
+      const compiled=getRegExpSites(original[`sites${set}`],original.matchSubdomains);
+      for(const [i,field] of DERIVED.entries()) if(hosted || equal(original[field+set],compiled[['block','allow','refer','keyword'][i]]))
+        delete options[field+set];
+    }
+  }
+  if(copied.has('numSets')) {
+    let authoredCount=Number(GENERAL_OPTIONS.numSets.def);
+    for(const [key,value] of Object.entries(options)) {
+      const match=/^(.*?)(\d+)$/.exec(key), field=match?.[1],def=PER_SET_OPTIONS[field];
+      if(def && field!=='timerId' && !equal(value,def.def)) authoredCount=Math.max(authoredCount,+match[2]);
+    }
+    for(const rule of config.rules) if(rule.legacySet && !changedSets.has(rule.legacySet)) authoredCount=Math.max(authoredCount,rule.legacySet);
+    options.numSets=String(authoredCount);
+  }
+  const active=new Set(config.rules.flatMap(rule=>rule.legacySet?[rule.legacySet]:[]));
+  const converted=new Set(legacy.converted);
+  // History intentionally omitted passwords. Read it as an installed
+  // archive, not as a new import that must present those credentials.
+  const old=projectLegacy(original,{source:'profile',now},active,legacy.partition,converted).config;
+  const next=projectLegacy(options,{source:'profile',now},active,legacy.partition,converted).config;
+  const generalChanges=['clockOffset','matchSubdomains','allowLBWebsite','allFocused','useDocFocus','processActiveTabs','ignoreJumpSecs','warnSecs','warnImmediate']
+    .some(key=>copied.has(key));
+  const oldSites=new Map(old.sites.map(site=>[matchKey(site),site]));
+  const scopes=new Map((legacy.partition ?? old.sites).map(site=>[site.id,site]));
+  const selectors=new Map([...changedSelectors].map(set=>[set,legacySite(original,set)]));
+  const membership=new Map();
+  for(const [set,ids] of [...Object.entries(legacy.members),...config.rules.filter(rule=>rule.legacySet).map(rule=>[rule.legacySet,rule.members])])
+    for(const id of ids) {
+      if(!membership.has(id)) membership.set(id,new Set());
+      membership.get(id).add(Number(set));
+    }
+  const cleanScopes=new Map();
+  for(const set of new Set([...legacy.sets,...legacy.converted])) if(set<=Number(next.legacy.options.numSets))
+    cleanScopes.set(set,legacySite(next.legacy.options,set));
+  function sanitizeSite(site,scope) {
+    if(!scope?.legacyMatch) return site;
+    const baseline=oldSites.get(matchKey(scope));
+    const owners=new Set(membership.get(site.id));
+    // The archived partition also includes converted rules since deleted
+    // from History; a copied scope must not survive as an orphan.
+    for(const [set,selector] of selectors) if(selector && exceptionKey(scope)===exceptionKey(selector) &&
+      scope.patterns.every(pattern=>targetList(selector.patterns.join(' ')).includes(targetList(pattern)[0]))) owners.add(set);
+    if(!owners.size) return site;
+    const cleaned=[...owners].flatMap(set=>cleanScopes.get(set) ?? []);
+    const sources=[...owners].flatMap(set=>selectors.get(set) ?? []);
+    const patternSet=(sites,field)=>new Set(sites.flatMap(s=>targetList(s[field].join(' '))));
+    const fixed={...site};
+    for(const field of ['patterns','exceptions']) {
+      const tainted=patternSet(sources,field),independent=patternSet(cleaned,field);
+      fixed[field]=site[field].filter(pattern=>!tainted.has(targetList(pattern)[0]) || independent.has(targetList(pattern)[0]));
+    }
+    if(!fixed.patterns.length && !site.regexBlock && !site.remoteURL) return null;
+    if(baseline) {
+      for(const [field,option] of [['matchSubdomains','matchSubdomains'],['legacyAllowLBWebsite','allowLBWebsite']])
+        if(copied.has(option) && fixed[field]===baseline[field]) fixed[field]=next.legacy.options[option];
+      const matching=next.sites.find(candidate=>targetList(candidate.patterns.join(' ')).some(pattern=>fixed.patterns.some(p=>targetList(p)[0]===pattern)));
+      if((copied.has('warnSecs') || copied.has('warnImmediate')) && fixed.warningSeconds===baseline.warningSeconds) {
+        if(matching?.warningSeconds) fixed.warningSeconds=matching.warningSeconds;
+        else delete fixed.warningSeconds;
+      }
+      if(matching) {
+        if(fixed.basis===baseline.basis && [...owners].some(set=>copied.has(`countFocus${set}`) || copied.has(`countAudio${set}`)))
+          fixed.basis=matching.basis;
+        if(fixed.ignoreHash===baseline.ignoreHash && [...owners].some(set=>copied.has(`ignoreHash${set}`))) fixed.ignoreHash=matching.ignoreHash;
+      }
+      if(fixed.name===baseline.name && (fixed.patterns[0]!==site.patterns[0] || [...owners].some(set=>copied.has(`setName${set}`))))
+        fixed.name=matching?.name ?? siteName({site:fixed,name:'Website'});
+    }
+    return fixed;
+  }
+  const sites=config.sites.flatMap(site=>sanitizeSite(site,scopes.get(site.id)) ?? []);
+  const siteIDs=new Set(sites.map(site=>site.id));
+  const rules=config.rules.flatMap(rule=>{
+    const members=rule.members.filter(id=>siteIDs.has(id));
+    if(!members.length) return [];
+    const set=rule.legacySet;
+    if(!set || !changedSets.has(set) && !generalChanges && set<=Number(next.legacy.options.numSets))
+      return [members.length===rule.members.length?rule:{...rule,members}];
+    const before=old.rules.find(item=>item.legacySet===set);
+    const after=next.rules.find(item=>item.legacySet===set);
+    if(!after) return [];
+    const fixed={...rule,members};
+    if(before) for(const key of new Set([...Object.keys(before),...Object.keys(after)])) {
+      if(['members','shared','id','timer','legacySet'].includes(key)) continue;
+      if(equal(rule[key],before[key])) {
+        if(own(after,key)) fixed[key]=after[key]; else delete fixed[key];
+      }
+    }
+    fixed.id=after.id;
+    fixed.timer={...rule.timer,id:after.timer.id};
+    for(const [field,value] of Object.entries(after.timer)) if(equal(rule.timer[field],before?.timer[field])) fixed.timer[field]=value;
+    return [fixed];
+  });
+  const partition=partitionSnapshot((legacy.partition ?? old.legacy.partition).flatMap(scope=>sanitizeSite(scope,scope) ?? []));
+  const installed=new Set(rules.flatMap(rule=>rule.legacySet?[rule.legacySet]:[]));
+  const deleted=legacy.converted.filter(set=>!active.has(set) && set<=Number(next.legacy.options.numSets));
+  const finalConverted=[...new Set([...installed,...deleted])].sort((a,b)=>a-b);
+  const sets=[...new Set([...next.legacy.sets,...next.legacy.converted])].filter(set=>!finalConverted.includes(set)).sort((a,b)=>a-b);
+  const reasons=Object.fromEntries(sets.map(set=>[set,!changedSets.has(set) && legacy.reasons[set] ||
+    next.legacy.reasons[set] || 'This restriction is edited through advanced options.']));
+  const members=associateLegacySets(next.legacy.options,{sites:partition.filter(site=>siteIDs.has(site.id))},sets);
+  return {...config,sites,rules,legacy:{options:next.legacy.options,sets,converted:finalConverted,
+    order:rules.filter(rule=>rule.legacySet).map(rule=>rule.id),reasons,members,partition}};
+}
+
 function readTextOptions(text) {
   const options = {};
   for (const line of text.split(/\r?\n|\r/)) {

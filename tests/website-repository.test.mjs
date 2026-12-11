@@ -11,7 +11,7 @@ import {migrateLegacy,parseImport,exportSettings} from '../website/migration.mjs
 
 const at=(h,m=0,s=0)=>new Date(2026,11,7,h,m,s).getTime();
 async function profile(seed=sampleConfig(),saved={},{
-  seeds={'yt-short':{spent:35}},readLegacyProfile,managedSets,managedOptions,effectiveLegacyOptions,start=true,refuse:initialRefuse=false
+  seeds={'yt-short':{spent:35}},readLegacyProfile,managedSets,managedOptions,managedValues,effectiveLegacyOptions,start=true,refuse:initialRefuse=false
 }={}){
   let instant=at(10,5),engine,refuse=initialRefuse,delay=null;
   const storage={get:async()=>structuredClone(saved),set:async patch=>{if(refuse) throw Error('Disk full');Object.assign(saved,structuredClone(patch));}};
@@ -20,13 +20,14 @@ async function profile(seed=sampleConfig(),saved={},{
     snapshot:()=>engine.snapshot(),checkpoint:()=>engine.checkpoint(),seeds:()=>engine.seeds(),
     async transaction(work){engine.advanceTo(Math.max(instant,engine.time));if(delay) await delay();const next=await work(engine.checkpoint());if(next) engine=engine.reconfigure(next.config,next.checkpoint);return next;}
   };
-  const repo=createRepository({storage,live,readLegacyProfile,managedSets,managedOptions,effectiveLegacyOptions,initial:()=>({config:seed,seeds}),clock:()=>instant});
+  const repo=createRepository({storage,live,readLegacyProfile,managedSets,managedOptions,managedValues,effectiveLegacyOptions,initial:()=>({config:seed,seeds}),clock:()=>instant});
   if(start) await repo.start();
   const api={repo,saved,set:t=>instant=t,error:v=>refuse=v,wait:f=>delay=f,draft:()=>structuredClone(repo.config()),save:(draft,extra)=>repo.commit({actor:7,base:repo.revision(),draft,...extra})};
   api.checkpoint=()=>engine.checkpoint();
   api.open=(rule,url)=>engine.apply({type:'open',site:rule.members[0],tab:rule.id,url,focused:true});
   api.advance=t=>{instant=t;engine.advanceTo(t);};
   api.snapshot=()=>engine.snapshot();
+  api.setLockdowns=(ids,until)=>engine.setLockdowns(ids,until);
   api.restartStatistics=async ids=>{
     engine.advanceTo(Math.max(instant,engine.time));
     engine.restartStatistics(ids);repo.restartRetiredStatistics(ids,instant);
@@ -159,6 +160,125 @@ test('rejected storage leaves the schema1 profile intact and the upgrade can be 
   assert.equal(saved[STATE].schema,2);
   assert.equal(p.checkpoint().budgets[id].balance,0);
   assert.equal(saved[STATE].workspace.versions.length,1);
+});
+
+test('schema1 managed copies cannot resurface through History or settings export after withdrawal',async()=>{
+  const policy={sites1:'admin-only.example',setName1:'Administrator budget',limitMins1:'15',limitPeriod1:'3600',
+    sitesURL2:'https://administrator.example/list',passwordSetSpec2:'admin-credential',
+    sites4:'managed-password.example',blockURL4:'password.html?$S&$U',passwordSetSpec4:'other-admin-credential',
+    setName5:'Copied label'};
+  const imported=migrateLegacy({numSets:'5',activeBlock1:true,days1:days,sites2:'hosted-copy.example',
+    sites3:'work.example',activeBlock3:true,days3:days,limitMins3:'40',limitPeriod3:'3600',
+    activeBlock4:true,days4:days,sites5:'deleted.example',activeBlock5:true,days5:days,times5:'0000-0100',...policy},{now:start}).config;
+  assert.ok(imported.legacy.converted.includes(5));
+  const deleted=imported.rules.find(rule=>rule.legacySet===5);
+  imported.rules=imported.rules.filter(rule=>rule!==deleted);
+  imported.legacy.order=imported.legacy.order.filter(id=>id!==deleted.id);
+  imported.sites.find(s=>s.patterns.includes('admin-only.example')).patterns.push('independent-alias.example');
+  const authored=imported.rules.find(rule=>rule.legacySet===3);
+  authored.name='My work allowance'; authored.amount=27;
+  const checkpoint=createEngine({...imported,legacy:undefined,rules:[authored]},{start}).checkpoint();
+  const saved=previousProfile(imported,checkpoint);
+  const prior=migrateLegacy({numSets:'3',sites1:'authored-earlier.example',activeBlock1:true,days1:days,
+    limitMins1:'20',limitPeriod1:'3600'},{now:start}).config;
+  saved[STATE].workspace.versions.unshift({revision:0,date:new Date(start).toISOString(),summary:['Authored before policy'],config:withCurrentAccess(prior)});
+  const options={managedSets:[1,2,4,5],managedOptions:Object.keys(policy),managedValues:policy,
+    effectiveLegacyOptions:c=>({...c.legacy.options,...policy})};
+  const managed=await profile(imported,saved,options);
+  assert.equal(managed.repo.effectiveConfig().rules.find(rule=>rule.legacySet===1).classicPolicy.sites,policy.sites1);
+  const leaks=/admin-only|Administrator budget|administrator\.example|hosted-copy\.example|admin-credential|managed-password\.example|Copied label/i;
+  assert.doesNotMatch(JSON.stringify(saved[STATE].workspace),leaks);
+  const withdrawn=await profile(imported,saved);
+  assert.equal(withdrawn.repo.effectiveConfig().rules.some(rule=>rule.legacySet===1),false);
+  assert.equal(withdrawn.repo.effectiveConfig().rules.some(rule=>rule.legacySet===5),false);
+  assert.equal(withdrawn.repo.config().legacy.options.sites5,'deleted.example');
+  assert.equal(withdrawn.repo.config().rules.find(rule=>rule.id===authored.id).amount,27);
+  assert.ok(withdrawn.repo.config().sites.some(site=>site.patterns.includes('independent-alias.example')));
+  const [authoredHistory,cleanHistory]=withdrawn.repo.status(7,true).workspace.versions;
+  assert.equal(authoredHistory.config.legacy.options.sites1,'authored-earlier.example');
+  const edited=withdrawn.draft();
+  edited.rules.find(rule=>rule.id===authored.id).name='Temporary name';
+  await withdrawn.save(edited);
+  await withdrawn.save(withCurrentAccess(cleanHistory.config,withdrawn.repo.config()));
+  const text=exportSettings(withdrawn.repo.config(),{includePasswords:true});
+  assert.doesNotMatch(text,leaks);
+  const restored=parseImport(text).config;
+  assert.equal(restored.rules.find(rule=>rule.id===authored.id).name,'My work allowance');
+  assert.ok(restored.sites.some(site=>site.patterns.includes('independent-alias.example')));
+});
+
+test('a converted Classic lockdown changes owner without erasing independent website lockdowns',async()=>{
+  const {config}=migrateLegacy({numSets:'2',sites1:'converted.example independent.example',activeBlock1:true,days1:days,times1:'0000-0100',
+    sites2:'independent.example',activeBlock2:true,days2:days,times2:'0000-0100'},{now:start});
+  const [one,two]=config.rules, id=one.id;
+  const projected=one.members.find(site=>!two.members.includes(site)), independent=two.members[0];
+  const timerUntil=at(10,20),siteUntil=at(10,25);
+  const cp=createEngine({...config,legacy:undefined},{start,seeds:{[id]:{statistics:{start,total:0}}}}).checkpoint();
+  cp.sites[projected].lockdownUntil=timerUntil; cp.sites[independent].lockdownUntil=siteUntil;
+  const physical={...config.legacy.options,timedata1:[start/1000,0,0,0,timerUntil/1000,0,0,0,0]};
+  const p=await profile(config,previousProfile(config,cp),{readLegacyProfile:()=>physical});
+  assert.equal(p.checkpoint().lockdowns[id],timerUntil);
+  assert.equal(p.checkpoint().sites[projected].lockdownUntil,null);
+  assert.equal(p.checkpoint().sites[independent].lockdownUntil,siteUntil);
+  p.setLockdowns([id],null);
+  p.open({...one,members:[projected]},'https://converted.example/');
+  p.open(two,'https://independent.example/');
+  assert.equal(p.snapshot()[projected].state,'allowed');
+  assert.equal(p.snapshot()[independent].state,'blocked');
+});
+
+for(const previouslyClassic of [false,true]) test(`schema1 usage follows the previous ${previouslyClassic?'managed Classic':'native'} owner`,async()=>{
+  const config=migrateLegacy({numSets:'1',sites1:'handoff.example',activeBlock1:true,days1:days,
+    limitMins1:'30',limitPeriod1:'3600'},{now:start}).config;
+  const id=ruleId(config,1),nativeStat={start:at(8),total:640_000},classicStat={start:at(7),total:990_000};
+  const cp=createEngine({...config,legacy:undefined,rules:previouslyClassic?[]:config.rules},
+    {start,seeds:{[id]:{spent:24,statistics:nativeStat}}}).checkpoint();
+  const raw={...config.legacy.options,timedata1:[classicStat.start/1000,classicStat.total/1000,
+    legacyFixedStart({period:60},start)/1000,18*60,0,0,0,0,0]};
+  const management=previouslyClassic?{}:{managedSets:[1],effectiveLegacyOptions:c=>({...c.legacy.options,limitMins1:'20'})};
+  const p=await profile(config,previousProfile(config,cp),{...management,readLegacyProfile:()=>raw});
+  assert.equal(p.checkpoint().budgets[id].spent,(previouslyClassic?18:24)*60_000);
+  assert.deepEqual(p.checkpoint().statistics[id],previouslyClassic?classicStat:nativeStat);
+});
+
+test('a removed managed non-budget retains its lockdown and shifted Statistics across restarts',async()=>{
+  const config=migrateLegacy({}).config, timer='12345678-1234-4567-89ab-123456789abc',id='legacy-rule-'+timer;
+  const shift=15*60_000,until=at(10,20),stat={start:at(8)+shift,total:987_000};
+  const policy={numSets:'1',timerId1:timer,setName1:'Administrators only',sites1:'schedule.example',times1:'0000-0100',clockOffset:'15'};
+  const managed={managedSets:[1],managedOptions:Object.keys(policy),effectiveLegacyOptions:()=>policy,
+    seeds:{[id]:{statistics:stat,lockdownUntil:until}}};
+  const first=await profile(config,{},managed);
+  assert.equal(first.repo.effectiveConfig().rules[0].kind,'block');
+  const removed=await profile(config,first.saved);
+  assert.deepEqual([...removed.repo.retiredStatistics()],[{id,...stat,clockShift:shift,legacySet:1,name:undefined}]);
+  assert.equal(removed.checkpoint().lockdowns[id],undefined);
+  assert.doesNotMatch(JSON.stringify(removed.saved[STATE]),/Administrators only|schedule\.example/);
+  const resetAt=at(10,6);
+  removed.set(resetAt);await removed.restartStatistics([id]);
+  const stillRemoved=await profile(config,first.saved);
+  assert.deepEqual([...stillRemoved.repo.retiredStatistics()],[{id,start:resetAt+shift,total:0,clockShift:shift,legacySet:1,name:undefined}]);
+  const reinstalled=await profile(config,first.saved,managed);
+  assert.deepEqual([...reinstalled.repo.retiredStatistics()],[]);
+  assert.equal(reinstalled.checkpoint().lockdowns[id],until);
+  assert.deepEqual(reinstalled.checkpoint().statistics[id],{start:resetAt+shift,total:0});
+});
+
+for(const resetInPhysical of [true,false]) test(`schema1 rollover merges two observed samples, including the ${resetInPhysical?'physical':'archived'} zero reset`,async()=>{
+  const config=migrateLegacy({numSets:'1',sites1:'rollover.example',activeBlock1:true,days1:days,
+    limitMins1:'30',limitPeriod1:'3600',rollover1:true,countAllowed1:true},{now:start}).config;
+  const id=ruleId(config,1),{classicGeneral,classicPolicy,...source}=compileInstalledRules(config).rules[0];
+  const rule={...source,members:[]};
+  const archive=createEngine({sites:[],rules:[rule]},{start,seeds:{[id]:{spent:14,carry:resetInPhysical?9:0,trackedCarry:5}}}).checkpoint();
+  const empty=createEngine({sites:[],rules:[]},{start}).checkpoint();
+  const retired={[id]:{config:{sites:[],rules:[rule]},checkpoint:archive}};
+  const boundary=legacyFixedStart(rule,start)/1000;
+  const physical={...config.legacy.options,timedata1:[start/1000,0,boundary,600,0,resetInPhysical?0:300,720,boundary+3600,0]};
+  const p=await profile(config,previousProfile(config,empty,retired),{readLegacyProfile:()=>physical});
+  const budget=p.checkpoint().budgets[id];
+  assert.equal(budget.spent,14*60_000);
+  assert.equal(budget.carry,0);
+  assert.equal(budget.legacyTrackedCarry,5*60_000);
+  assert.equal(budget.balance,16*60_000);
 });
 
 test('a fresh physical profile keeps advanced usage, whereas an options-only import cannot seed any usage',async()=>{
@@ -297,7 +417,7 @@ test('a managed hosted update atomically swaps effective settings without changi
 test('restarting one retired Statistics row is durable and leaves both allowances untouched',async()=>{
   const start=at(10,5), days=Array(7).fill(true);
   const {config}=migrateLegacy({numSets:'2',
-    sites1:'one.example',activeBlock1:true,days1:days,limitMins1:'40',limitPeriod1:'7200',
+    setName1:'Personal timer',sites1:'one.example',activeBlock1:true,days1:days,limitMins1:'40',limitPeriod1:'7200',
     sites2:'two.example',activeBlock2:true,days2:days,limitMins2:'40',limitPeriod2:'7200'},{now:start});
   const [one,two]=config.rules;
   const seeds={
@@ -307,6 +427,8 @@ test('restarting one retired Statistics row is durable and leaves both allowance
   const p=await profile(config,{}, {seeds});
   const removed=p.draft(); removed.rules=[];
   await p.save(removed);
+  const first=[...p.repo.retiredStatistics()].find(row=>row.id===one.id);
+  assert.deepEqual(first,{id:one.id,...seeds[one.id].statistics,clockShift:0,legacySet:1,name:'Personal timer'});
   assert.equal(p.repo.config().legacy.options.numSets,'2','the numbered Statistics rows still exist');
   const resetAt=at(10,6);
   p.set(resetAt);

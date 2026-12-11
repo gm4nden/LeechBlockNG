@@ -81,3 +81,72 @@ test('extension preview starts at captured usage rather than demo balances and n
   assert.equal(refreshed.seeds.cap.spent,8);
   assert.equal(refreshed.time,'13:16:05');
 });
+
+test('one Preview password submit admits every eligible overlapping profile, but not firm or unverified rules',()=>{
+  const verifier='pbkdf2-sha256:600000:'+'0'.repeat(32)+':'+'1'.repeat(64);
+  const other='pbkdf2-sha256:600000:'+'0'.repeat(32)+':'+'2'.repeat(64);
+  const sites=['firm','first','second','unverified'].map(id=>({...visit(id),blockAction:'password',
+    blockPassword:id==='unverified'?other:verifier}));
+  const config={sites,rules:sites.map(({id})=>block(`${id}-rule`,id,{allowPassword:id!=='firm'}))};
+  const run=simulate(config,{start:new Date(2026,11,7,14,20),visitSite:'firm',actions:[
+    {type:'open',site:'firm',url:'https://example.com/'},
+    {type:'password',site:'firm',proofs:[verifier]},
+  ]});
+  assert.equal(run.visit.state,'blocked');
+  assert.equal(run.sites.firm.state,'blocked');
+  assert.equal(run.sites.first.state,'allowed');
+  assert.equal(run.sites.second.state,'allowed');
+  assert.equal(run.sites.unverified.state,'blocked');
+});
+
+test('Preview asks for overlapping wait actions in click, waiting, continue order',()=>{
+  const sites=['finished','running','manual'].map(visit);
+  const entry=(id,seconds,fields)=>block(`${id}-entry`,id,{kind:'entry',seconds,autoStart:true,autoContinue:false,...fields});
+  const config={sites,rules:[
+    entry('finished',5),
+    entry('running',20),
+    entry('manual',3,{autoStart:false}),
+  ]};
+  const start=new Date(2026,11,7,14,20).getTime();
+  const actions=[{type:'open',site:'finished',url:'https://example.com/'},{type:'advance',seconds:6}];
+  const run=()=>simulate(config,{start,visitSite:'finished',actions});
+  assert.equal(run().visit.state,'click');
+  actions.push({type:'continue',site:'finished'},{type:'click',site:'finished'},{type:'advance',seconds:3});
+  const result=run();
+  assert.equal(result.visit.state,'waiting');
+  assert.equal(result.sites.finished.state,'continue');
+  assert.equal(result.sites.manual.state,'continue');
+  actions.push({type:'advance',seconds:11});
+  assert.equal(run().visit.state,'continue');
+  actions.push({type:'continue',site:'finished'});
+  assert.equal(run().visit.state,'allowed');
+});
+
+test('a tab closed on an explicit Preview URL does not stay closed on a new synthetic page',()=>{
+  const sites=[visit('selected'),{...visit('closer'),patterns:['close.example'],blockAction:'close'}];
+  const config={sites,rules:[block('close-rule','closer')]};
+  const run=simulate(config,{start:new Date(2026,11,7,14,20),visitSite:'selected',actions:[
+    {type:'open',site:'selected',url:'https://close.example/'},
+    {type:'open',site:'selected',url:''},
+  ]});
+  assert.equal(run.timeline[1].visit.id,'closer');
+  assert.equal(run.timeline[1].visit.state,'closed');
+  assert.equal(run.visit.id,'selected');
+  assert.equal(run.visit.state,'allowed');
+  assert.equal(run.sites.closer.response,null);
+});
+
+test('Preview forecasts when overlapping schedules allow unfiltered access',()=>{
+  const sites=[visit('gate'),{...visit('filter'),blockAction:'filter'}];
+  const schedule=end=>[{days:[1],start:'14:00',end}];
+  const config={sites,rules:[block('gate-rule','gate',{schedule:schedule('14:30')}),
+    block('filter-rule','filter',{schedule:schedule('14:50')})]};
+  const actions=[{type:'open',site:'gate',url:'https://example.com/'}];
+  const run=()=>simulate(config,{start:new Date(2026,11,7,14,20),visitSite:'gate',actions}).visit;
+  const release=new Date(2026,11,7,14,50).getTime();
+  assert.equal(run().id,'gate');
+  assert.equal(run().nextTime,release);
+  actions.push({type:'advance',seconds:600});
+  assert.equal(run().id,'filter');
+  assert.equal(run().nextTime,release);
+});

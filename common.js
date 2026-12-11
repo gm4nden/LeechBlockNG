@@ -153,7 +153,7 @@ function listObjectProperties(obj, name) {
 
 // Clean options (check types and set default values where needed)
 //
-function cleanOptions(options) {
+function cleanOptions(options, managedTimerSlots) {
 	// Capture legacy presentation before filling defaults. Explicit per-set values win.
 	let hasLegacyPresentation = options.timerVisible !== undefined
 			|| options.timerSize !== undefined || options.timerLocation !== undefined;
@@ -213,7 +213,9 @@ function cleanOptions(options) {
 		}
 	}
 
-	let timerIds = new Set();
+	// Managed and authored timers have distinct accounting owners even when
+	// policy happens to specify an existing authored UUID.
+	const authoredIds = new Set(), managedIds = managedTimerSlots?.size ? new Set() : authoredIds;
 	for (let set = 1; set <= numSets; set++) {
 		for (let [name, pattern] of [["timerSize", /^[0-3]$/], ["timerAnchor", /^[0-8]$/]]) {
 			if (!pattern.test(options[`${name}${set}`])) {
@@ -227,6 +229,7 @@ function cleanOptions(options) {
 				options[`${name}${set}`] = String(Number(options[`${name}${set}`]));
 			}
 		}
+		const timerIds = managedTimerSlots?.has(set) ? managedIds : authoredIds;
 		let id = options[`timerId${set}`];
 		if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)
 				|| timerIds.has(id.toLowerCase())) {

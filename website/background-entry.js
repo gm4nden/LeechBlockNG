@@ -40,22 +40,25 @@ async function bootWebsite() {
     initial.numSets=String(count);
   }
   cleanOptions(initial);
-  const managedCount=value=>String(Math.min(MAX_SETS,Math.max(1,Number.isFinite(+value)?Math.floor(+value):+initial.numSets,...managedSets)));
+  const managedFloor=Object.hasOwn(managed,'numSets') ? 1 : Math.max(1,...managedSets);
+  const managedCount=value=>String(Math.min(MAX_SETS,Math.max(managedFloor,Number.isFinite(+value)?Math.floor(+value):+initial.numSets)));
   const physical={...initial,...raw,...managed};
   physical.numSets=managedCount(physical.numSets);
   // A pre-ID or malformed slot gets one replacement identity, shared by
   // the imported rule and its existing physical usage sample.
   for(let n=1;n<=+initial.numSets;n++) if(!Object.hasOwn(managed,'timerId'+n)) physical['timerId'+n]=initial['timerId'+n];
-  cleanOptions(physical);
+  cleanOptions(physical,managedSets);
   let installed=initial,installedConfig;
   let hosted=local.websiteManagedHostedV1 ?? {};
   let managedRevision=Object.keys(managed).length?crypto.randomUUID():'';
   const ruleId=(data,n)=>'legacy-rule-'+data['timerId'+n].toLowerCase();
-  const importing=!local.websiteSettingsV1;
+  const importing=!local.websiteSettingsV1 || local.websiteSettingsV1.schema===1;
   if(importing) for(const n of managedSets) {
-    const url=physical['sitesURL'+n],sites=raw['sites'+n];
+    if(n>Number(physical.numSets)) continue;
+    const url=physical['sitesURL'+n],sites=raw['sites'+n],id=ruleId(physical,n),existing=hosted[id];
+    if(existing && existing.url===url && (!url.includes('$S') || existing.set===n) && typeof existing.sites==='string') continue;
     if(copied.has('sitesURL'+n) && url && typeof sites==='string' && !Object.hasOwn(managed,'sites'+n))
-      hosted[ruleId(physical,n)]={set:n,url,base:initial['sites'+n] ?? '',sites};
+      hosted[id]={set:n,url,base:initial['sites'+n] ?? '',sites};
   }
   function compile(data,n) {
     const re=getRegExpSites(data['sites'+n],data.matchSubdomains);
@@ -70,7 +73,7 @@ async function bootWebsite() {
       if(overlay && Object.hasOwn(overlay,key)) data[key]=physical[key];
       else data[key]??=installed[key] ?? physical[key];
     }
-    cleanOptions(data);
+    cleanOptions(data,overlay && managedSets);
     for(let n=1;n<=+data.numSets;n++) {
       const changed=data['sites'+n]!==saved['sites'+n] || data.matchSubdomains!==saved.matchSubdomains;
       let re;
@@ -89,6 +92,7 @@ async function bootWebsite() {
     cache??=hosted;
     const data=normalized(config,managed);
     for(const n of managedSets) {
+      if(n>+data.numSets) continue;
       const item=cache[ruleId(data,n)];
       if(item && item.url===data['sitesURL'+n] && (!item.url.includes('$S') || item.set===n) &&
           item.base===data['sites'+n] && typeof item.sites==='string') {
@@ -100,10 +104,10 @@ async function bootWebsite() {
   }
   function stageHosted(config,id,source,sites) {
     const n=source.set, data=effectiveOptions(config);
-    if(!managedSets.has(n) || ruleId(data,n)!==id || !source.url || data['sitesURL'+n]!==source.url ||
+    if(!managedSets.has(n) || numberedRuleId(gWebsite,n)!==id || !source.url || data['sitesURL'+n]!==source.url ||
         data['sites'+n]!==source.sites || source.sites===sites) return null;
     const base=normalized(config,managed)['sites'+n];
-    const cache={...hosted,[id]:{set:n,url:source.url,base,sites}};
+    const cache={...hosted,[ruleId(data,n)]:{set:n,url:source.url,base,sites}};
     const options=effectiveOptions(config,cache);
     return {options,cache,publish:()=>{hosted=cache;managedRevision=crypto.randomUUID();publish(config,options);}};
   }
@@ -125,13 +129,13 @@ async function bootWebsite() {
   function options(cp=gWebsite?.live.checkpoint()) {
     const data={...installed,sync:false};
     const rules=gWebsite?.repo.effectiveConfig().rules ?? [];
-    const byId=new Map(rules.map(rule=>[rule.id,rule]));
+    const bySet=new Map(rules.filter(rule=>rule.legacySet).map(rule=>[rule.legacySet,rule]));
     const shift=Number(data.clockOffset || 0)*60;
     const clockSec=(wall)=>wall==null?0:wall/1000+shift;
     const quota=cp?.overrideUsage;
     data.oret=clockSec(quota?.until);data.orlc=quota?.count ?? 0;data.orlps=quota?.periodStart ?? 0;
     for(let n=1;n<=+data.numSets;n++) {
-      const id=ruleId(data,n),rule=byId.get(id),b=cp?.budgets[id],stat=cp?.statistics?.[id];
+      const rule=bySet.get(n),id=rule?.id,b=cp?.budgets[id],stat=cp?.statistics?.[id];
       const td=[(stat?.start ?? cp?.time ?? Date.now())/1000,(stat?.total ?? 0)/1000,0,0,0,0,0,0,0];
       if(b) {
         td[2]=clockSec(b.legacyStart);td[3]=b.spent/1000;td[5]=b.carry/1000;
@@ -155,11 +159,19 @@ async function bootWebsite() {
     for(let n=1;n<=+data.numSets;n++) {
       view['setName'+n]=data['setName'+n];view['timedata'+n]=data['timedata'+n];
     }
+    // Statistics rows use wall time; the page applies the user's display
+    // offset once. Numbered timers already store start on the Classic clock.
+    const shift=Number(data.clockOffset || 0)*60000;
+    const startTime=(stat,offset)=>stat?.start == null ? null : stat.start-offset;
     for(const rule of gWebsite.repo.effectiveConfig().rules) {
       const b=cp.budgets[rule.id],stat=cp.statistics?.[rule.id];
       const balance=b?b.balance/1000:null, rollover=b?.rollover?b.carry/1000:null;
-      rows.push({id:rule.id,name:rule.name,start:stat?.start ?? null,total:(stat?.total ?? 0)/1000,balance,rollover,lockdownUntil:epoch(cp.lockdowns?.[rule.id],cp)});
+      rows.push({id:rule.id,name:rule.name,start:startTime(stat,rule.legacySet ? shift : 0),total:(stat?.total ?? 0)/1000,balance,rollover,lockdownUntil:epoch(cp.lockdowns?.[rule.id],cp)});
       if(rule.legacySet) native[rule.legacySet]={name:rule.name,balance,rollover};
+    }
+    for(const stat of gWebsite.repo.retiredStatistics()) {
+      const name=stat.name || (stat.legacySet ? `Block Set ${stat.legacySet}` : stat.id);
+      rows.push({id:stat.id,name:`${name} (archived)`,start:startTime(stat,stat.clockShift),total:stat.total/1000});
     }
     return {options:view,rows,native};
   }
@@ -179,6 +191,7 @@ async function bootWebsite() {
   function previewPolicy() {
     const overlay={...managed};
     for(const n of managedSets) {
+      if(n>+installed.numSets) continue;
       overlay['timerId'+n]=installed['timerId'+n];
       if(hosted[ruleId(installed,n)]) for(const key of ['sites','blockRE','allowRE','referRE','keywordRE']) overlay[key+n]=installed[key+n];
     }
@@ -194,6 +207,22 @@ async function bootWebsite() {
       if(JSON.stringify(old)!==JSON.stringify(draft.rules.filter(r=>r.legacySet===+n)) || current.sites.some(s=>sites.has(s.id) && JSON.stringify(s)!==JSON.stringify(draft.sites.find(d=>d.id===s.id)))) throw Error('This block set is managed by your administrator.');
     }
   }
-  const api=await connectWebsite(browser,{initial:()=>Object.keys(raw).length?initial:{},readLegacyProfile:()=>physical,options,compile,apply,policy,effectiveOptions,authoredOptions:normalized,stageHosted,previewPolicy,managedRevision:()=>managedRevision,check,project,managedSets,managedOptions:managed,prepareHosted:prepareHostedLists,statisticsView});
+  // Until schema 1 is retired the physical ledger still uses the previous
+  // timer IDs and clock. Do not sample it through the new policy overlay.
+  const priorPhysical=local.websiteSettingsV1?.schema===1 ? {...local.websiteSettingsV1.workspace?.config?.legacy?.options,...raw} : physical;
+  const api=await connectWebsite(browser,{initial:()=>Object.keys(raw).length?initial:{},readLegacyProfile:()=>priorPhysical,options,compile,apply,policy,effectiveOptions,authoredOptions:normalized,stageHosted,previewPolicy,managedRevision:()=>managedRevision,check,project,managedSets,managedOptions:managed,prepareHosted:prepareHostedLists,statisticsView});
   gWebsite=api;refreshMenus();loadSiteLists();return api;
 }
+
+// Firefox can load or wake the background without opening any extension
+// page. Start discovery on each load, including an upgrade or session restore.
+function startWebsite() { void websiteService().catch(() => {}); }
+browser.runtime.onStartup?.addListener(startWebsite);
+browser.runtime.onInstalled?.addListener(startWebsite);
+// Register synchronously so an ordinary tab can wake a suspended Firefox
+// event page before its asynchronous live listeners have been installed.
+const wakeForTab = () => { if (!gWebsite) startWebsite(); };
+browser.webNavigation.onCommitted.addListener(wakeForTab);
+browser.tabs.onActivated.addListener(wakeForTab);
+browser.tabs.onUpdated.addListener(wakeForTab);
+startWebsite();

@@ -99,13 +99,26 @@ export function compileInstalledRules(config, options=config.legacy?.options, ma
   const effective = {...archive,...options};
   const managedKeys = new Set(managedOptionKeys);
   const managed = new Set(managedSets);
-  const count = Math.min(MAX_SETS, Math.max(0,Number(effective.numSets)||0,...managed));
-  if (!count) return source;
+  const count = Math.min(MAX_SETS, Math.max(managedKeys.has('numSets') ? 0 : Math.max(0,...managed),Math.floor(Number(effective.numSets)||0)));
+  if (!count && effective.numSets === undefined) return source;
   const general = fields(GENERAL_OPTIONS,effective);
   general.numSets = String(count);
   const archived = new Set(source.legacy?.sets);
   const converted = new Set((source.legacy?.converted ?? []).flatMap(set => archive?.[`timerId${set}`] ? [legacyRuleId(archive[`timerId${set}`])] : []));
-  const rules = source.rules.filter(rule => !rule.classicPolicy && !managed.has(rule.legacySet));
+  const rules = [], owners = new Map();
+  for (const rule of source.rules) {
+    if (rule.classicPolicy) continue;
+    owners.set(rule.id,rule.legacySet);
+    if (!rule.legacySet || rule.legacySet <= count && !managed.has(rule.legacySet)) rules.push(rule);
+  }
+  // Reserve archived UUIDs even when their rule is hidden by the current
+  // count or was deleted. Neither should change a managed slot's identity.
+  for (let set=1;set<=Number(archive?.numSets || 0);set++) {
+    const timer=archive[`timerId${set}`];
+    if (!timer) continue;
+    const id=legacyRuleId(timer);
+    if (!owners.has(id)) owners.set(id,set);
+  }
   const sites = source.sites.filter(site => !site.classicPolicy);
   const ids = new Set(rules.map(rule => rule.id));
   const siteIds = new Set(sites.map(site => site.id));
@@ -117,16 +130,24 @@ export function compileInstalledRules(config, options=config.legacy?.options, ma
     // identity for that numbered policy slot, not a random preview ID.
     if (!p.timerId) p.timerId = `00000000-0000-4000-8000-${String(set).padStart(12,'0')}`;
     const id = legacyRuleId(p.timerId);
-    if (ids.has(id) || converted.has(id) && !managed.has(set)) continue;
+    if (!p.managed && (ids.has(id) || converted.has(id))) continue;
     const meaningful = p.setName || p.sites || p.sitesURL || p.regexpBlock || p.blockRE || p.referRE || p.times ||
       p.limitMins || p.limitPeriod || PAGE_FLAGS.some(key=>p[key]);
     if (!managed.has(set) && !archived.has(set) && !meaningful) continue;
     const {site,rule} = materialize(p);
+    if (p.managed && (ids.has(id) || owners.has(id) && owners.get(id)!==set)) {
+      const base=`${id}-managed-${set}`;
+      rule.id=base;
+      for (let n=1;ids.has(rule.id) || owners.has(rule.id);n++) rule.id=`${base}-${n}`;
+      rule.timer.id=rule.id;
+      site.id=`${site.id}-managed-${set}`;
+    }
     // Native site IDs are independent of timer UUIDs. Even if an imported
     // authored site happens to use this string, do not alias its selector.
-    for (let n=1;siteIds.has(site.id);n++) site.id=`${legacySiteId(p.timerId)}-${n}`;
+    const siteBase=site.id;
+    for (let n=1;siteIds.has(site.id);n++) site.id=`${siteBase}-${n}`;
     rule.members = [site.id];
-    siteIds.add(site.id); ids.add(id);
+    siteIds.add(site.id); ids.add(rule.id);
     sites.push(site); added.push(rule);
   }
   // Keep authored relative order, interleaving advanced slots in the
@@ -163,15 +184,22 @@ export function compileInstalledRules(config, options=config.legacy?.options, ma
   return result;
 }
 
-/** Seed only real in-profile usage, matched by the physical timer UUID rather
- * than the current numbered slot. Counter amounts use minutes; lifetime
- * totals and deadlines use epoch milliseconds as in native checkpoints. */
+/** Seed only real in-profile usage, matched by physical UUID except when
+ * a managed slot shares another timer's UUID. Counter amounts use minutes;
+ * lifetime totals and deadlines use epoch milliseconds. */
 export function installedUsageSeeds(effective, options, at, sets) {
   const selected = sets === undefined ? null : new Set(sets);
-  const physical = new Map();
+  const physical = new Map(), shared = new Map();
+  for (const rule of effective.rules) {
+    const p=rule.classicPolicy;
+    if (p?.managed && rule.id!==legacyRuleId(p.timerId)) shared.set(p.set,rule);
+  }
   for (let set=1;set<=Number(options.numSets || 0);set++) {
     const timer = options[`timerId${set}`], data=options[`timedata${set}`];
-    if (typeof timer==='string' && timer && Array.isArray(data)) physical.set(legacyRuleId(timer),data);
+    if (typeof timer!=='string' || !timer || !Array.isArray(data)) continue;
+    const id=legacyRuleId(timer), managed=shared.get(set);
+    // A duplicate UUID's row in the managed slot belongs only to that slot.
+    physical.set(managed && id===legacyRuleId(managed.classicPolicy.timerId)?managed.id:id,data);
   }
   const shift=(Number(options.clockOffset)||0)*60, now=Math.floor(at/1000)+shift;
   const deadline=value=>value>now?(value-shift)*1000:null;
@@ -189,9 +217,13 @@ export function installedUsageSeeds(effective, options, at, sets) {
       const expected=getTimePeriodStart(now,period,offset), rolled=[...data];
       const validStart=value=>value>0 && (value===expected || getTimePeriodStart(value,period,offset)===value ||
         getTimePeriodStart(value+period-1,period,offset)===value);
-      const observed=Math.max(validStart(data[2])?data[2]:0, validStart(data[7]-period)?data[7]-period:0);
+      // A rollover deadline can outlive the period length that produced it.
+      // Only a recorded usage period, not a projected deadline, establishes
+      // that this installation has actually observed a later calendar period.
+      const observed=validStart(data[2])?data[2]:0;
       const start=Math.max(expected,observed);
       if (observed) seed.observedStart=(observed-shift)*1000;
+      if (rolled[7]-period>Math.max(now,start)) rolled[7]=start+period;
       updateRolloverTime(rolled,rule.amount,period,start);
       seed.spent=data[2]===start?data[3]/60:0;
       seed.carry=rolled[5]/60;

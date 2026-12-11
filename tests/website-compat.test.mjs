@@ -83,7 +83,10 @@ async function launch(t,saved,tabs=[tab()],synced={}, {managed={},sourceRoot=cur
     }
     await context.retrieveOptions(false);
   }
-  const api=classic?null:await context.websiteService();
+  // Await startup already initiated by the manifest, never start the current
+  // build from the test. The historical build exposes its own bootstrap.
+  const api=classic?null:sourceRoot===currentRoot?await runInContext('websiteStartup',context):await context.websiteService();
+  if(!classic) assert.ok(api,'the installed background starts without a tool or editor request');
   if(api)t.after(()=>api.live.stop());
   const send=(message,page='popup.html',id=99)=>{
     const sender={id:browser.runtime.id,url:root+page,frameId:0,tab:{id,url:root+page}};
@@ -277,6 +280,51 @@ async function closeArticle(p) {
   if(p.records.has(1))await p.browser.tabs.remove(1);
   await p.flush();
 }
+
+for(const all of [false,true]) test(`Statistics resets an archived numbered row via ${all?'Restart All':'its own button'} without refunding spending`,async t=>{
+  const time=clock(t),saved=retirementProfile({timedata2:usage(900,600,0,1800)});
+  const p=await launch(t,saved,[],{}, {time});
+  await p.classicSave({numSets:'1'});
+  const row=(await p.stats()).rows.find(row=>row.id===ruleId(2));
+  assert.equal(row.total,900);assert.match(row.name,/archived/i);
+  await p.send({type:'restart',...(all?{set:0}:{id:row.id})},'stats.html');
+  assert.equal((await p.stats()).rows.find(r=>r.id===row.id).total,0);
+  await restoreVersion(p,0);await assertBudget(p,2,1800,0);
+});
+
+test('Statistics applies a numbered timer clock offset once, including after reset',async t=>{
+  const time=clock(t),shift=60*60_000;
+  const saved=profile({clockOffset:'60',timedata2:[(date+shift)/1000,600,0,0,0,0,0,0]});
+  const p=await launch(t,saved,[],{}, {time});
+  const start=async()=>(await p.stats()).rows.find(row=>row.id===ruleId(2)).start;
+  assert.equal(await start(),date);
+  time.advance(120);await p.send({type:'restart',set:2},'stats.html');
+  assert.equal(await start(),time.now());
+  await p.classicSave({numSets:'1'});await p.classicSave({clockOffset:'15'});
+  assert.equal(await start(),time.now(),'archived row retains its own clock reference');
+  time.advance(60);await p.send({type:'restart',id:ruleId(2)},'stats.html');
+  assert.equal(await start(),time.now());
+});
+
+test('a managed slot sharing a converted timer UUID has independent Statistics, lockdown and hosted list ownership',async t=>{
+  const time=clock(t),saved=retirementProfile({setName2:'Personal',sites2:'personal.example',timedata2:usage(900,600,0,1800)});
+  let p=await launch(t,saved,[],{}, {time});
+  await p.persist();await p.api.live.stop();
+  const managed={timerId1:timerIds[1],setName1:'Managed',disable1:false,sites1:'managed.example',
+    sitesURL1:'https://lists.example/managed',times1:'0000-2400',limitMins1:'',limitPeriod1:''};
+  p=await launch(t,saved,[],{}, {time,managed});
+  const installed=p.api.repo.effectiveConfig().rules, admin=installed.find(r=>r.legacySet===1), user=installed.find(r=>r.legacySet===2);
+  assert.notEqual(admin.id,user.id);assert.equal(user.id,ruleId(2));
+  const until=time.now()+60000;
+  await p.send({type:'lockdown',set:1,until},'lockdown.html');
+  const options=await p.readOptions();
+  assert.equal(options.timedata1[4],until/1000);assert.equal(options.timedata2[4],0);
+  await p.send({type:'restart',set:1},'stats.html');
+  assert.equal((await p.stats()).rows.find(row=>row.id===user.id).total,900);
+  p.requests.find(req=>req.url===managed.sitesURL1).reply('updated.example');
+  await p.flushHosted();await p.visit({...tab(),url:'https://updated.example/'});
+  assert.equal(outcome(p),'blocked');assert.equal(p.api.repo.effectiveConfig().rules.find(r=>r.id===admin.id).classicPolicy.sites,'updated.example');
+});
 
 for(const advanced of [false,true]) test(`History restores a removed ${advanced?'advanced':'native'} allowance after restart without replaying counters`,async t=>{
   const time=clock(t),saved=retirementProfile({closeTab2:advanced,rollover2:true,timedata2:usage(900,600,120,1800)});
@@ -610,6 +658,33 @@ for(const retired of [false,true]) test(`schema-1 hybrid upgrade retains native 
   assert.equal(outcome(p),'allowed');
   await assertBudget(p,1,nativeBalance,1210);await assertBudget(p,2,advancedBalance,910);
   await p.elapse(20);assert.equal(outcome(p),'closed');await assertBudget(p,2,0,930);
+});
+
+test('Classic → schema-1 under policy → installed upgrade separates administrator rules from History, export and Sync',async t=>{
+  const time=clock(t),sourceRoot=hybridSource(t),synced={};
+  const managed={setName1:'Administration only',sites1:'policy-only.example',disable1:false,
+    times1:'0000-2400',limitMins1:'',limitPeriod1:''};
+  const saved=retirementProfile({sites1:'',sites2:'personal.example',setName2:'Personal'});
+  const original=await launch(t,saved,[],synced,{classic:true,managed,time});await original.persist();
+  const old=await launch(t,saved,[],synced,{sourceRoot,managed,time});
+  const draft=structuredClone(old.api.repo.config());
+  assert.match(JSON.stringify(draft),/policy-only\.example/,'historical build actually copied policy into its workspace');
+  const personal='personal-website';
+  draft.sites.push({id:personal,name:'My own label',patterns:['mine.example'],exceptions:[],basis:'focused'});
+  await editorOp(old,'commit',{base:0,draft});await old.persist();await old.api.live.stop();
+  let p=await launch(t,saved,[],synced,{time,managed});
+  const safe=text=>assert.doesNotMatch(text,/policy-only\.example|Administration only/);
+  const state=await editorOp(p,'load');
+  safe(JSON.stringify(state.workspace));safe(await editorOp(p,'export'));
+  assert.equal(state.workspace.config.sites.find(site=>site.id===personal).name,'My own label');
+  assert.equal(state.workspace.versions.length,2);
+  await editorOp(p,'sync-write',{base:state.workspace.revision});safe(JSON.stringify(synced));
+  const address='https://policy-only.example/';
+  await p.visit({...tab(),url:address});assert.equal(outcome(p),'blocked');
+  await p.persist();await p.api.live.stop();p=await launch(t,saved,[],synced,{time});
+  await restoreVersion(p,0);
+  safe(await editorOp(p,'export'));assert.equal(p.api.repo.config().legacy.options.sites2,'personal.example');
+  await p.visit({...tab(),url:address});assert.equal(outcome(p),address);
 });
 
 test('lockdown uses the longest enabled overlapping expiry, ignoring a disabled converted set',async t=>{

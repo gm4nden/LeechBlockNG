@@ -300,7 +300,7 @@ export async function connectWebsite(browser,classic) {
     const draft={...current,rules:current.rules.map(r=>r===target?{...r,timer:{...r.timer,...placement}}:r)};
     try{await repo.commit({actor,draft,base:repo.revision()});return {saved:true};}catch{return {saved:false};}
   }});
-  repo=createRepository({storage:browser.storage.local,live,initial:async()=>migrateLegacy(await classic.initial(),{source:'profile'}),project:classic.project,applyClassic:classic.apply,legacyPolicy:classic.policy,effectiveLegacyOptions:classic.effectiveOptions,readLegacyProfile:classic.readLegacyProfile ?? classic.initial,managedSets:classic.managedSets,managedOptions:Object.keys(classic.managedOptions ?? {}),checkDraft:classic.check});
+  repo=createRepository({storage:browser.storage.local,live,initial:async()=>migrateLegacy(await classic.initial(),{source:'profile'}),project:classic.project,applyClassic:classic.apply,legacyPolicy:classic.policy,effectiveLegacyOptions:classic.effectiveOptions,readLegacyProfile:classic.readLegacyProfile ?? classic.initial,managedSets:classic.managedSets,managedOptions:Object.keys(classic.managedOptions ?? {}),managedValues:classic.managedOptions,checkDraft:classic.check});
   await repo.start();await live.start();
   const sync=createSyncTransfer(browser.storage.sync), imported=new Map(), previews=new Map();
   const root=browser.runtime.getURL(''), settings=root+'website/settings.html', advanced=root+'options.html';
