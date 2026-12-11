@@ -37,6 +37,65 @@ test('Preview does not regenerate inactive allowance on its own physical gate', 
   assert.equal(budget(away.sites.a).balance, 0.5);
 });
 
+test('an unacknowledged live block page cannot refill the allowance mid-heartbeat', () => {
+  const config = {sites: [site('a')], rules: [rule('refill', 'a', {
+    kind: 'budget', method: 'regen', amount: 1, earn: 1, away: 1, awayBasis: 'inactive',
+  })]};
+  const live = createEngine(config, {start, requireGate: true, seeds: {refill: {balance: 0.5 / 60}}});
+  live.apply(open('a'));
+  live.advanceTo(start + 1000);
+  assert.equal(live.snapshot().a.state, 'blocked');
+  assert.equal(budget(live.snapshot().a).balance, 0);
+
+  live.apply({...open('a', outside), type: 'activity'});
+  live.advanceTo(start + 1500);
+  assert.equal(budget(live.snapshot().a).balance, 0.5 / 60);
+});
+
+test('only redirects that actually leave the document allow inactive earning', () => {
+  for (const [redirectUrl, expected] of [[outside, 1], [target, 0.5]]) {
+    const config = {
+      sites: [site('redirect', {blockAction: 'redirect', redirectUrl}), site('a')],
+      rules: [rule('redirect', 'redirect'), rule('refill', 'a', {
+        kind: 'budget', method: 'regen', amount: 1, earn: 1, away: 1, awayBasis: 'inactive',
+      })],
+    };
+    const live = createEngine(config, {start, requireGate: true, seeds: {refill: {balance: 0.5}}});
+    live.applyAll(config.sites.map(({id}) => ({...open(id), tab: 1})));
+    live.advanceTo(start + 30_000);
+    assert.equal(budget(live.snapshot().a).balance, expected);
+  }
+});
+
+test('a real or virtual gate ends overlapping Classic post-load grace; a redirect does not', () => {
+  const start = new Date(2026, 11, 7, 13, 0, 55).getTime();
+  for (const blockAction of ['block', 'redirect']) {
+    const config = retainedClassic({times1: '0000-2400', waitSecs1: '30'});
+    config.sites.push(site('hard', {blockAction, redirectUrl: outside}));
+    config.rules.push(rule('hours', 'hard', {schedule: [{days: [1], start: '13:00', end: '13:01'}]}));
+    const expected = blockAction === 'block' ? 'blocked' : 'allowed';
+
+    const live = createEngine(config, {start, requireGate: true});
+    const observations = [classicSite, 'hard'].map(id => ({...open(id), tab: 1, loadedTime: start}));
+    live.applyAll(observations);
+    assert.equal(live.snapshot()[classicSite].state, 'allowed');
+    if (blockAction === 'block') live.applyAll(observations.map(action => ({
+      ...action, type: 'activity', gated: true, waitGate: true,
+    })));
+    else live.applyAll(observations.map(action => ({...action, type: 'activity', url: outside})));
+    live.advanceTo(start + 5000);
+    assert.equal(live.snapshot().hard.state, 'allowed');
+    assert.equal(live.snapshot()[classicSite].state, expected);
+
+    const preview = simulate(config, {start, visitSite: 'hard',
+      actions: [open('hard'), advance(5), advance(1), open('hard'), advance(1)]});
+    const nativeRelease = preview.timeline.findLast(row => row.time === start + 5000);
+    assert.equal(nativeRelease.visit.state, expected);
+    assert.equal(nativeRelease.sites[classicSite].state, expected);
+    assert.equal(preview.visit.state, 'allowed');
+  }
+});
+
 const overlappingWait = details => ({
   sites: [site('hard', details), site('entry')],
   rules: [rule('hours', 'hard', {schedule: [{days: [1], start: '13:00', end: '13:01'}]}),

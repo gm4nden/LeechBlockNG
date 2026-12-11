@@ -158,8 +158,17 @@ function render() {
 	else if (view==='History') renderHistory(root);
 	else if (view==='Preview') {
 		const problems=validateRules(draft); if (problems.length) {root.append(el('h2','Fix the draft before previewing'),list(problems)); return;}
-		renderPreview(root,{draft:effective,saved:savedEffective,siteId:id,snapshot:live ? liveSnapshot : undefined,live,refreshSnapshot:live ? reloadPreviewSnapshot : undefined,
-			draftSyntheticSites:associatedSites(draft,effective,id).map(s=>s.id),savedSyntheticSites:associatedSites(saved(),savedEffective,id).map(s=>s.id)});
+		const show=(pane,snapshot)=>renderPreview(pane,{draft:effective,saved:savedEffective,siteId:id,snapshot,live,refreshSnapshot:live ? reloadPreviewSnapshot : undefined,
+			draftSyntheticSites:associatedSites(activeDraft,effective,id).map(s=>s.id),savedSyntheticSites:associatedSites(saved(),savedEffective,id).map(s=>s.id)});
+		if(live && changes(saved(),draft).length) {
+			const snapshot=liveSnapshot, pane=el('div','Preparing usage comparison…');
+			root.append(pane);
+			// Compare both versions at the captured time, including usage restored
+			// from History. Never publish a late reply into a different view.
+			request('inspect-conversion',{draft,checkpoint:snapshot.checkpoint}).then(projection=>{
+				if(pane.isConnected && isCurrent()) show(pane,{...snapshot,projection});
+			}).catch(error=>{if(pane.isConnected) pane.replaceChildren(el('p',`Could not prepare the usage comparison: ${error.message}`),button('Retry comparison',render));});
+		} else show(root,liveSnapshot);
 	} else if (type==='protection') updateViewClock=renderProtection(root,{draft,clock,savedWindow,savedProtection:saved().protection,locked:locked('protection'),changed,live,isCurrent,pendingCredential,recoveryReason:liveProtectionRecovery,
 		loadClosedPeriods:live?options=>request('protection-closed-periods',{options}):undefined});
 	else {

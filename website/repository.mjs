@@ -219,17 +219,42 @@ function mergeHistoricalDebit(rule,current,older,time,currentObserved,olderObser
 }
 
 const legacySamples=row=>row.classicBudgets ?? (row.classicBudget?[row.classicBudget]:[]);
-const observedAt=sample=>sample.sourceStart ?? sample.budget.legacyStart;
+function observedAt({sourceStart,budget:{legacyStart,spent}}) {
+  const reported=sourceStart ?? legacyStart;
+  // Schema 1 used the later of the debit period and the rollover deadline
+  // minus the period length. After shortening a limit the latter could be
+  // in the future. A real newer debit would have dated the sample itself.
+  return reported<=legacyStart?reported:spent>0?legacyStart:-Infinity;
+}
 function archiveWatermark(rows,time) {
   for(const row of Object.values(rows ?? {})) for(const sample of legacySamples(row)) time=Math.max(time,observedAt(sample));
   return time;
 }
 
-function upgradeRetired(rows,cp) {
+function historicStatisticsShift(versions,id) {
+  for(let i=versions.length-1;i>=0;i--) {
+    const {rules,legacy}=versions[i].config;
+    const rule=rules.find(rule=>rule.id===id);
+    if(rule || legacy?.sets.some(set=>{
+      const timer=legacy.options['timerId'+set];
+      return timer && legacyRuleId(timer)===id;
+    }))
+      return rule?.classicClockShift ?? (Number(legacy?.options.clockOffset)||0)*60_000;
+  }
+  return 0;
+}
+
+function upgradeRetired(rows,versions,cp) {
   const retired={},observed=new Map();
   for(const [id,row] of Object.entries(rows ?? {})) {
     const {classicBudget,classicBudgets,...old}=row;
-    old.config={sites:accountingSites(old.config.sites),rules:old.config.rules.map(accountingRule)};
+    old.config={sites:accountingSites(old.config.sites),rules:old.config.rules.map(rule=>{
+      const accounting=accountingRule(rule);
+      if(rule.legacySet && old.checkpoint.statistics?.[rule.id] && rule.classicClockShift==null &&
+          rule.classicPolicy?.general?.clockOffset==null)
+        accounting.classicClockShift=historicStatisticsShift(versions,rule.id);
+      return accounting;
+    })};
     const samples=legacySamples(row);
     // Prefer a truly observed reached period to an age-inferred future
     // sample. Consolidate any other reached debit before discarding it.
@@ -291,16 +316,29 @@ function* numberedUsage(raw,identities=raw) {
 
 const physicalStatistics=data=>({start:data[0]*1000,total:data[1]*1000});
 
-function archiveClearedStatistics(config,effective,raw,cp,managedSets) {
-  const retired={},archive=config.legacy;
+function archiveClearedStatistics(config,effective,raw,cp,managedSets,retired={}) {
+  const archive=config.legacy;
   if(!archive) return retired;
   const installed=new Set(effective.rules.map(rule=>rule.id));
   const occupied=new Set([...archive.sets,...archive.converted,...managedSets]);
+  const cleared=new Map();
+  for(let n=1;n<=Number(archive.options.numSets);n++) {
+    const timer=archive.options['timerId'+n];
+    if(timer && !occupied.has(n)) cleared.set(legacyRuleId(timer),n);
+  }
+  const managed=managedSets instanceof Set?managedSets:new Set(managedSets);
+  if(!cleared.size) return retired;
   const classicClockShift=(Number(raw.clockOffset ?? archive.options.clockOffset)||0)*60_000;
-  for(const [id,legacySet,data] of numberedUsage(raw,archive.options)) {
-    if(!(data[1]>0) || installed.has(id) || occupied.has(legacySet)) continue;
-    retired[id]={config:{sites:[],rules:[{id,legacySet,classicClockShift}]},checkpoint:{
-      ...clockFields(cp),sites:{},budgets:{},statistics:{[id]:physicalStatistics(data)}}};
+  for(const [id,slot,data] of numberedUsage(raw,{...archive.options,...raw})) {
+    const legacySet=cleared.get(id);
+    if(!legacySet || !(data[1]>0) || installed.has(id) || managed.has(slot)) continue;
+    const row=retired[id];
+    if(row?.checkpoint.statistics?.[id]) continue;
+    const source=row?.config.rules.find(rule=>rule.id===id);
+    const stat=shiftStatistics(physicalStatistics(data),classicClockShift,source?statisticsShift(source):classicClockShift);
+    retired[id]={...row,config:source?row.config:{
+      sites:row?.config.sites ?? [],rules:[...row?.config.rules ?? [],{id,legacySet,classicClockShift}]},checkpoint:{
+      ...(row?.checkpoint ?? {...clockFields(cp),sites:{},budgets:{}}),statistics:{...row?.checkpoint.statistics,[id]:stat}}};
   }
   return retired;
 }
@@ -319,7 +357,7 @@ function transferLegacyLockdowns(cp,native,classic,physical,shift,original) {
     cp.sites[site].lockdownUntil=null;
 }
 
-function upgradeUsage(saved,usage,effective,raw,at,authored) {
+function upgradeUsage(saved,usage,effective,raw,at,authored,managedSets) {
   const original=usage.checkpoint, old=saved.workspace.config;
   // A schema-1 native owner has a native accounting row. An archived
   // Classic owner (including a managed converted timer) instead has a
@@ -365,7 +403,8 @@ function upgradeUsage(saved,usage,effective,raw,at,authored) {
   source.overrideUsage=overrideUsage(priorSettings,at);
   mergeCalendarSeeds(seeds,previous,priorSettings,at,highWater);
   const checkpoint=createEngine(previous,{start:at,seeds,checkpoint:source}).checkpoint();
-  const {retired,observed}=upgradeRetired(saved.retired,checkpoint);
+  const {retired,observed}=upgradeRetired(saved.retired,saved.workspace.versions,checkpoint);
+  archiveClearedStatistics(old,effective,raw,checkpoint,managedSets,retired);
   for(const rule of classicRules) if(seeds[rule.id] && checkpoint.budgets[rule.id]) {
     const archive=nativeArchive(retired[rule.id],rule.id);
     if(archive) checkpoint.budgets[rule.id]=mergeHistoricalDebit(
@@ -470,7 +509,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
         });
         if(config!==saved.workspace.config) validate(config,{allowUnreachable:true});
         nextEffective=compile(config);
-        const {retired,checkpoint}=upgradeUsage(saved,usage,nextEffective,raw,now,config);
+        const {retired,checkpoint}=upgradeUsage(saved,usage,nextEffective,raw,now,config,managedSets);
         const workspace={...saved.workspace,config,versions};
         const notices=saved.notices.filter(notice=>{
           const set=/^Block set (\d+) \(/.exec(notice)?.[1],key='setName'+set;
@@ -525,6 +564,11 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     const converted=restoreRetired(record.retired,next,previous,cp);
     shiftActiveStatistics(converted.checkpoint,cp.statistics,previous,next.rules);
     return {...converted,config:next};
+  }
+  // Conversion keeps historical rows while comparing accounting. Project to
+  // just the candidate's installed rules for both Save and snapshot preview.
+  function installedCheckpoint({config,checkpoint}) {
+    return createEngine(config,{start:checkpoint.time,checkpoint}).checkpoint();
   }
   function* retiredStatistics() {
     const installed=new Set(effective.rules.map(rule=>rule.id));
@@ -582,9 +626,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       const retired=retireRules(record.retired,effective,converted.config,cp);
       // Recheck saved policy after async reconciliation, never the draft's schedule.
       authorize(actor,authDiff,{protectionRepair});
-      // Conversion retains historical rows for accounting comparison; the
-      // durable checkpoint must describe only the installed rule set.
-      const checkpoint=createEngine(converted.config,{start:cp.time,checkpoint:converted.checkpoint}).checkpoint();
+      const checkpoint=installedCheckpoint(converted);
       const version={revision:base+1,date:new Date(clock()).toISOString(),summary:diff.map(d=>d.text),config:withCurrentAccess(draft)};
       const workspace={format:2,revision:version.revision,config:draft,versions:[...record.workspace.versions,version]};
       const next={...record,workspace,retired,installed:installedAccounting(converted.config),notices:notices ?? record.notices};
@@ -617,7 +659,11 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
   }
   return {start,status,unlock,forget,authorize,denyAccess,commit,config,effectiveConfig,revision,retiredStatistics,restartRetiredStatistics,refreshManagedHosted,
     label:()=>windowState(config().protection,localSecond(clock())).label,
-    inspect(actor,draft){denyAccess(actor);validateCandidate(draft);return {notices:conversion(draft,live.checkpoint()).notices};},
+    inspect(actor,draft,checkpoint){
+      denyAccess(actor);validateCandidate(draft);
+      const converted=conversion(draft,checkpoint ?? live.checkpoint());
+      return checkpoint==null?{notices:converted.notices}:{notices:converted.notices,checkpoint:installedCheckpoint(converted)};
+    },
     persist(checkpoint){
       if(!record) return Promise.resolve();
       const expected=epoch, snapshot=record;

@@ -40,7 +40,7 @@ const activeRemote = site => Boolean(site.remoteURL && site.remoteURL === site.r
 const hasKeywords = site => site.classicPolicy ? Boolean(site.classicPolicy.regexpKeyword || site.classicPolicy.keywordRE) : site.keywords?.length || activeRemote(site) && site.remoteKeywords?.length;
 const hasReferrers = site => site.classicPolicy ? Boolean(site.classicPolicy.referRE) : site.referrers?.length || activeRemote(site) && site.remoteReferrers?.length;
 const scopedTabs = site => site.tabScope === 'active' || site.tabScope === 'background';
-const inPrivacyScope = (site,p) => !(site.privacy === 'private' && !p.private || site.privacy === 'normal' && p.private);
+const inPrivacyScope = (site, isPrivate) => !(site.privacy === 'private' && !isPrivate || site.privacy === 'normal' && isPrivate);
 const matchedKeyword = (site,match,keyword) =>
   match === true && hasKeywords(site) && typeof keyword === 'string' && keyword ? keyword : null;
 const optedInKeyword = (site,match,keyword) =>
@@ -122,7 +122,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   // new-tab labels when available, with the default English label for a
   // cold start before any new tab has been observed.
   const emptyTabTitles = new Set(['New Tab']);
-  let config, engine, schedule, ruleMap, nativeSites = [], enabledSiteIds, legacyEntrySites = new Set(), focusWindow = null, lastFocusedWindow = null;
+  let config, engine, schedule, ruleMap, nativeSites = [], metadataSites = [], enabledSiteIds, legacyEntrySites = new Set(), focusWindow = null, lastFocusedWindow = null;
   let accountedAt, lastSample, running = false, interval, queue = Promise.resolve(), effectsChanged = false;
   let scanEvery = 1000, saveEvery = 10000, lastScanAt = -Infinity, lastSaveAt = -Infinity;
   let overrideIcon = false;
@@ -137,7 +137,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     coldTopology.get(id)?.some(order => between(order,a,b));
   const switchedBetween = (window,a,b = observationOrder) =>
     coldActivations.get(window)?.some(entry => between(entry.order,a,b));
-  let monotonicTicksDuringSleep = false, android = false, tracksGrace = false;
+  let monotonicTicksDuringSleep = false, android = false, requiresDocumentFocus = false, tracksGrace = false;
   const readClock = () => ({wall:clock(),monotonic:Math.floor(monotonicClock()),browserVersion});
   const sampleClock = () => latestSample = readClock();
 
@@ -197,6 +197,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       // A toggle enters a different browser document for the same article.
       // Its proof must never be saved under the intermediate HTTP token.
       tab.documentId = tab.replacedDocumentId = tab.readerDocumentId = tab.readerKey = null;
+      tab.documentFocused = undefined;
       tab.readerPreviousTitle = previousTitle;
       if (tab.readerSwitch && matchingURL(tab.readerSwitch) === matchingURL(url)) {
         tab.ownCommit = url;
@@ -209,6 +210,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     }
     if (sameTarget && previousGate && !nextGate) {
       tab.documentId = tab.replacedDocumentId = tab.readerDocumentId = tab.readerKey = null;
+      tab.documentFocused = undefined;
       tab.titleKnown = tab.textKnown = false;
       tab.handoff = true;
       tab.returnedFromGate = true;
@@ -332,19 +334,20 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     return {url:matchingURL(tab.gate?.url ?? tab.url),title:tab.title,text:tab.text,referrer:tab.referrer,private:tab.incognito,
       scopeUnknown:Boolean(tab.scopeUnknown || tab.windowId == null),
       active:Boolean(tab.active && (lastFocusedWindow == null || tab.windowId === lastFocusedWindow)), browserActive:Boolean(tab.active), focused:focusedTab,
-      classicFocused:Boolean((general?.allFocused ? tab.active : focusedTab) && (!android || !general?.useDocFocus || tab.documentFocused !== false)),
+      classicFocused:Boolean((general?.allFocused ? tab.active : focusedTab) && (!requiresDocumentFocus || tab.documentFocused === true)),
       loadedTime:tab.loadedTime ?? null,audio:!gated && tab.audible,gated,
       waitGate:gated && (tab.gateEffectiveMonotonic ?? -Infinity) <= lastSample.monotonic};
   }
-  function proofEntry(site, tab) {
-    return site.matchKey && tab.gateProof?.matches.find(([id,key]) => id === site.id && key === site.matchKey);
+  function proofEntry(site, tab, p) {
+    return site.matchKey && inPrivacyScope(site,p.private) &&
+      tab.gateProof?.matches.find(([id,key]) => id === site.id && key === site.matchKey);
   }
   function savedDecision(site, tab, p) {
-    return tab.gateProof?.target === p.url ? proofEntry(site,tab) : undefined;
+    return tab.gateProof?.target === p.url ? proofEntry(site,tab,p) : undefined;
   }
   function referrerDecision(site, tab, p) {
     if (!hasReferrers(site)) return null;
-    const saved = proofEntry(site,tab)?.[3];
+    const saved = proofEntry(site,tab,p)?.[3];
     if (saved != null) return saved;
     if (site.classicPolicy && tab.referrerKnown) {
       if (!classicReferrers.has(site)) {
@@ -416,7 +419,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       keyword,unknown:!proved && unknown};
   }
   function eligible(site, p) {
-    if (!inPrivacyScope(site,p)) return false;
+    if (!inPrivacyScope(site,p.private)) return false;
     if (!scopedTabs(site)) return true;
     if (p.scopeUnknown) return false;
     const active = site.classicPolicy ? p.active ?? p.focused : p.focused;
@@ -442,7 +445,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       if (!Array.isArray(entry)) return [];
       const [id,key,match,refer,keyword] = entry;
       const site = key && nativeSites.find(site => site.id === id && (site.matchKey === key || site.orderedMatchKey === key));
-      if (!site) return [];
+      if (!site || !inPrivacyScope(site,p.private)) return [];
       if (gate && entry.length === 2) {
         // The original format stored only positives. Infer a referrer
         // decision only when that positive was impossible without it.
@@ -553,7 +556,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         const proof = await readSession(tab,customBlockSessionKey);
         tab.customBlockSessionSaved = Boolean(proof);
         const site = proof && nativeSites.find(site => site.id === proof.siteId && site.redirectKey === proof.redirectKey);
-        if (site?.redirectKey && webPage(proof.destination) && canonicalURL(tab.url) === proof.destination &&
+        if (site?.redirectKey && inPrivacyScope(site,tab.incognito) && webPage(proof.destination) && canonicalURL(tab.url) === proof.destination &&
             typeof proof.target === 'string' && canonicalURL(proof.target) !== proof.destination &&
             (proof.keyword == null || typeof proof.keyword === 'string') &&
             (proof.displayKeyword == null || typeof proof.displayKeyword === 'string') &&
@@ -694,7 +697,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   async function saveDocumentProof(tab, readerKey) {
     if (!tab.gateProof || !readerKey && !tab.documentId && !tab.readerSwitch) return;
     const matches = tab.gateProof.matches.filter(([id,key,,refer]) =>
-      refer != null && nativeSites.some(site => site.id === id && site.matchKey === key))
+      refer != null && nativeSites.some(site => site.id === id && site.matchKey === key && inPrivacyScope(site,tab.incognito)))
       .map(([id,key,,refer]) => [id,key,null,refer]);
     const previous = tab.savedGateProof;
     if (!matches.length) {
@@ -754,11 +757,6 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     await saveDocumentProof(tab,key);
   }
   async function metadata() {
-    const advanced = nativeSites.filter(site => site.matchKey && enabledSiteIds.has(site.id));
-    // Even a disabled Classic set tracks allowance use and lifetime
-    // Statistics. It needs referrers, but not keyword evidence for effects.
-    const readsReferrers = nativeSites.some(site => hasReferrers(site) && (site.classicPolicy || enabledSiteIds.has(site.id)));
-    const readsFocus = android && config.classicGeneral?.useDocFocus;
     await Promise.all([...records.values()].map(async tab => {
       const focus = tab.focusObservation;
       tab.focusObservation = null;
@@ -771,12 +769,12 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       // A tokenless handoff whose URL changed cannot borrow a referrer
       // from the new receiver until history or a new commit settles it.
       if (tab.pendingGateProof?.awaitingHistory) return;
-      const candidate = site => targetDecision(site,tab,p) !== false;
-      const referrerNeeded = !tab.referrerKnown && readsReferrers;
-      const textNeeded = advanced.some(site => hasKeywords(site) && !(site.classicPolicy ? site.classicPolicy.titleOnly : site.keywordScope === 'title') && candidate(site));
-      const titleNeeded = !tab.titleKnown && advanced.some(site => hasKeywords(site) && candidate(site));
+      const candidate = site => inPrivacyScope(site,p.private) && targetDecision(site,tab,p) !== false;
+      const referrerNeeded = !tab.referrerKnown && metadataSites.some(site => hasReferrers(site) && inPrivacyScope(site,p.private));
+      const textNeeded = metadataSites.some(site => hasKeywords(site) && !(site.classicPolicy ? site.classicPolicy.titleOnly : site.keywordScope === 'title') && candidate(site));
+      const titleNeeded = !tab.titleKnown && metadataSites.some(site => hasKeywords(site) && candidate(site));
       const prior = tab.urlChangeObserved;
-      const focusNeeded = readsFocus && tab.documentFocused === undefined;
+      const focusNeeded = requiresDocumentFocus && tab.documentFocused === undefined;
       const graceNeeded = tracksGrace && !tab.documentId;
       if (!referrerNeeded && !textNeeded && !titleNeeded && !focus && !focusNeeded && !graceNeeded &&
           !tab.pendingGateProof && !(tab.gateProof && !tab.documentId)) {
@@ -804,7 +802,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       if (focus && focus.documentId === info.documentId) {
         if (focus.loaded) tab.loadedTime ??= accountedAt;
         tab.documentFocused = focus.focus;
-      } else if (readsFocus && tab.documentFocused === undefined) {
+      } else if (requiresDocumentFocus && tab.documentFocused === undefined) {
         if (typeof info.focus === 'boolean') tab.documentFocused = info.focus;
         else if (sameDocument) tab.documentFocused = prior.focused;
       }
@@ -920,15 +918,21 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         (rule.kind === 'repeat' || rule.kind === 'entry' && !isLegacyEntry(rule,config)));
       for (const tab of records.values()) {
         const p = page(tab);
+        if (!inPrivacyScope(site,p.private)) continue;
         const before = prior.get(tab.id);
         const evidence = site.classicPolicy ? classicObservation(site,tab,p) : null;
         const decision = evidence ? (evidence.unknown ? null : evidence.matched) : matchDecision(site,tab,p);
-        const unresolvedClassicScope = evidence && p.scopeUnknown && scopedTabs(site);
-        const parkedGate = unresolvedClassicScope && p.gated && before?.gated && decision !== false;
-        if (unresolvedClassicScope) {
+        const unresolvedScope = p.scopeUnknown && scopedTabs(site);
+        const parkedGate = unresolvedScope && p.gated && before?.gated && before.url === p.url &&
+          (evidence ? decision !== false : decision === true && !before.metadataUnknown);
+        if (parkedGate || unresolvedScope && evidence) {
+          // Moving gates keep their visit, but cannot start or advance a wait
+          // until Firefox confirms that the destination is still in scope.
+          p.waitGate = false;
+        }
+        if (unresolvedScope && evidence) {
           // Classic still accounts for open/audio use outside its effect scope.
           evidence.matched = evidence.timerMatch = false;
-          p.waitGate = false;
         }
         p.matchKey = decision === true ? site.matchKey : null;
         if (evidence) p.classicMatch = evidence;
@@ -1016,7 +1020,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       // A move leaves active/background scope undecided. Keep this gate
       // rather than returning to its target or replacing it with an effect.
       if (nativeSites.some(site => scopedTabs(site) && enabledSiteIds.has(site.id) &&
-          inPrivacyScope(site,p) && matchDecision(site,tab,p) !== false)) return {state:'scope-pending',target,sites:[]};
+          inPrivacyScope(site,p.private) && matchDecision(site,tab,p) !== false)) return {state:'scope-pending',target,sites:[]};
     }
     const sites = siteStates(tab, desired);
     const blocked = sites.filter(site => site.state === 'blocked' || site.response?.action === 'close');
@@ -1080,7 +1084,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   }
   async function rememberGateMatches(tab,state,url,readerBack,owed) {
     const p = page(tab);
-    const matches = nativeSites.filter(site => site.matchKey)
+    const matches = nativeSites.filter(site => site.matchKey && inPrivacyScope(site,p.private))
       .map(site => {
         const classic = site.classicPolicy && classicObservation(site,tab,p);
         const match = classic ? classic.unknown ? null : classic.matched : matchDecision(site,tab,p);
@@ -1121,7 +1125,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     // long enough to observe overlapping selectors, including exemptions.
     const p = page(tab);
     if (scriptablePage(tab.url) && tab.status === 'loading' && nativeSites.some(site =>
-      enabledSiteIds.has(site.id) && site.matchKey && targetDecision(site,tab,p) !== false &&
+      enabledSiteIds.has(site.id) && site.matchKey && inPrivacyScope(site,p.private) && targetDecision(site,tab,p) !== false &&
       (matchDecision(site,tab,p) == null || hasReferrers(site) && referrerDecision(site,tab,p) == null))) return;
     if (!historyAdded) await addHistory(tab,state);
     const captured = tab.gate?.media ?? (scriptablePage(tab.url) ? cleanMedia(await send(tab.id, {type:'website-pause-media', url:tab.url})) : []);
@@ -1642,7 +1646,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     if (message?.type === 'website-loaded' || message?.type === 'website-focus') {
       if ((sender.frameId ?? 0) !== 0 || !sender.tab || !scriptablePage(sender.url)) return undefined;
       const loaded = message.type === 'website-loaded', {url,documentId,focus} = message;
-      if (!loaded && (!android || !config?.classicGeneral?.useDocFocus)) return undefined;
+      if (!loaded && !requiresDocumentFocus) return undefined;
       if (!scriptablePage(url) || typeof documentId !== 'string' || typeof focus !== 'boolean') return undefined;
       event(() => {
         const tab = records.get(sender.tab.id);
@@ -1758,7 +1762,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         (isLegacyEntry(rule,installed) || rule.classicPolicy && !rule.classicPolicy.activeBlock)) ? await fingerprint(selectorIdentity(site)) : null,
       filterKey:site.blockAction === 'filter' ? await fingerprint(JSON.stringify([site.filter,site.classicPolicy?.filterCustom])) : null,
       redirectKey:site.classicPolicy && site.blockAction === 'redirect' && !site.classicPolicy.disable
-        ? await fingerprint(JSON.stringify(site.classicPolicy)) : null,
+        ? await fingerprint(JSON.stringify([site.redirectUrl,site.classicPolicy.set,selectorIdentity(site)])) : null,
     })))};
     if (engine) engine = engine.reconfigure(effective,checkpoint);
     else {
@@ -1770,12 +1774,18 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       engine = createEngine(effective,{start:accountedAt,checkpoint,seeds,requireGate:true,extensionURL:browser.runtime.getURL('')});
     }
     config = effective;
+    requiresDocumentFocus = android && (config.classicGeneral ?? config.legacy?.options)?.useDocFocus === true;
     scanEvery = Math.max(1, Number(config.classicGeneral?.processTabsSecs) || 1)*1000;
     saveEvery = Math.max(1, Number(config.classicGeneral?.saveSecs) || 10)*1000;
     schedule = compileSchedule(config.protection?.windows ?? []);
     ruleMap = new Map(effective.rules.map((rule,order) => [rule.id,{...rule,order,compiled:compileSchedule(rule.schedule)}]));
     enabledSiteIds = new Set(effective.rules.filter(rule=>rule.enabled).flatMap(rule=>rule.members));
     nativeSites = effective.sites.filter(site => effective.rules.some(rule => rule.members.includes(site.id)));
+    // Disabled converted fixed limits and Advanced sets still count usage.
+    // Only metadata collection includes them, not effect eligibility.
+    const accountingSiteIds = new Set(effective.rules.filter(rule => rule.classicPolicy ||
+      rule.kind === 'budget' && rule.legacySet && rule.legacyPeriod && rule.method === 'fixed').flatMap(rule => rule.members));
+    metadataSites = nativeSites.filter(site => site.matchKey && (enabledSiteIds.has(site.id) || accountingSiteIds.has(site.id)));
     legacyEntrySites = new Set(effective.rules.filter(rule=>rule.enabled && tracksNavigation(rule,effective)).flatMap(rule=>rule.members));
     tracksGrace = effective.rules.some(rule => rule.enabled && Number(rule.classicPolicy?.waitSecs) > 0);
     const snapshot = engine.snapshot();

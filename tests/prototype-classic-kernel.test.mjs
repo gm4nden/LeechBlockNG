@@ -87,6 +87,35 @@ test('activeBlock false does not interrupt existing visits at a budget threshold
   assert.equal(view(engine).state,'blocked');
 });
 
+test('post-load grace preserves a navigation-only obligation, including late metadata', () => {
+  const config = profile([{times:'1420-1421',waitSecs:'5',activeBlock:false}]);
+  for (const metadataPending of [false,true]) {
+    const engine = createEngine(config,{start:at,requireGate:true});
+    const url='https://example.test/';
+    const observed={site:site(1),tab:1,url,focused:true,loadedTime:at};
+    engine.applyAll([{...observed,type:'open',metadataUnknown:metadataPending}], [{
+      id:1,url,navigation:1,matchingSites:metadataPending ? [] : [site(1)],pendingSites:metadataPending ? [site(1)] : [],
+    }]);
+    engine.advanceTo(at+4000);
+    if (metadataPending) engine.applyAll([{...observed,type:'activity',metadataUnknown:false}], [{
+      id:1,url,navigation:1,matchingSites:[site(1)],
+    }]);
+    assert.equal(view(engine).state,'allowed');
+    engine.advanceTo(at+5000);
+    assert.equal(view(engine).state,'blocked');
+  }
+});
+
+test('deferred navigation-only checks neither survive nor arm in a later binding band', () => {
+  const engine=createEngine(profile([{times:'1420-1421,1422-1423',waitSecs:'140',activeBlock:false}]),{start:at-20_000});
+  visit(engine,'https://example.test/grandfathered',{tab:1});
+  engine.advanceTo(at);
+  visit(engine,'https://example.test/expired',{tab:2});
+  engine.advanceTo(at+140_000);
+  assert.equal(view(engine).tabs.find(tab=>tab.id===1).state,'allowed');
+  assert.equal(view(engine).tabs.find(tab=>tab.id===2).state,'allowed');
+});
+
 test('shifted schedule, delayed checking and minimum block survive the schedule ending', () => {
   const engine = createEngine(profile([{times:'1450-1500',waitSecs:'5',minBlock:'15'}],{clockOffset:'30'}),{start:at});
   visit(engine);

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {savedBlockingRuleIds} from '../prototype/editor-locks.mjs';
 import {scenarioFor,detachSnapshot} from '../prototype/preview-scenario.mjs';
-import {simulate} from '../prototype/simulation.mjs';
+import {createEngine, simulate} from '../prototype/simulation.mjs';
 import {compileInstalledRules, legacySiteId} from '../prototype/installed-rules.mjs';
 
 const monday = 86400;
@@ -181,6 +181,63 @@ test('a higher-priority Advanced filter can open a page while a later set still 
     assert.equal(run.visit.response.action,expected ? 'filter' : 'block');
     assert.equal(run.visit.unfilteredTime,null);
   }
+});
+
+test('a future Advanced filter minimum changes Preview and live access forecasts',()=>{
+  const native=visit('native');
+  const nativeGate=block('native-gate',native.id,{schedule:[{days:[1],start:'14:00',end:'14:35'}]});
+  const start=new Date(2026,11,7,14,20).getTime(), opening=start+15*60_000;
+  const filter={times:'1430-1431',applyFilter:true,minBlock:'10'};
+  const open={type:'open',site:native.id,url:'https://example.com/'};
+  for (const [label,sets,delay] of [
+    ['native gate does not suppress the minimum',[filter],5],
+    ['the minimum keeps the earlier filter ahead of a later hard block',[filter,{times:'1432-1438'}],5],
+    ['earlier Advanced set suppresses the whole filter band',[{times:'1430-1432'},filter],0],
+    ['an earlier Advanced wait suppresses the filter band',[{times:'1430-1432',blockURL:'delayed.html?$S&$U',delaySecs:'600'},filter],0],
+    ['minimum starts only when the earlier Advanced set releases',[{times:'1430-1431'},{...filter,times:'1430-1432'}],6],
+    ['navigation-only filter cannot start on an uninterrupted visit',[{...filter,activeBlock:false}],0],
+    ['filter minimum renews while the set still owns the effect',[{...filter,times:'1430-1441'}],15],
+  ]) {
+    const cfg=withAdvanced(sets,[native],[nativeGate]);
+    const unfiltered=opening+delay*60_000;
+    const result=simulate(cfg,{start,visitSite:native.id,actions:[open,{type:'advance',seconds:15*60}]});
+    assert.equal(result.timeline[1].visit.nextTime,opening,label);
+    assert.equal(result.timeline[1].visit.unfilteredTime,unfiltered,label);
+    assert.equal(result.visit.response?.action,delay ? 'filter' : undefined,label);
+
+    const engine=createEngine(cfg,{start,requireGate:true});
+    const ids=cfg.sites.map(site=>site.id);
+    engine.applyAll(ids.map(site=>({...open,site,tab:1,gated:true})));
+    const filterId=cfg.sites.find(site=>site.blockAction==='filter').id;
+    assert.equal(engine.nextAccessTime(ids,{tabId:1}),opening,label);
+    assert.equal(engine.nextAccessTime(ids,{includeFilters:true,tabId:1}),unfiltered,label);
+    assert.equal(engine.nextAccessTime(ids,{filterGates:new Set([filterId]),tabId:1}),unfiltered,label);
+  }
+});
+
+test('an Advanced filter bypassed for its entire band never starts a forecast minimum',()=>{
+  const native=visit('native');
+  const cfg=withAdvanced([{times:'1430-1431',applyFilter:true,minBlock:'10',allowOverride:true}],[native],
+    [block('native-gate',native.id,{schedule:[{days:[1],start:'14:00',end:'14:35'}]})]);
+  const start=new Date(2026,11,7,14,20).getTime(), opening=start+15*60_000;
+  const engine=createEngine(cfg,{start,requireGate:true});
+  const ids=cfg.sites.map(site=>site.id);
+  engine.applyAll(ids.map(site=>({type:'open',site,tab:1,url:'https://example.com/',gated:true})));
+  engine.setOverride(start+12*60_000);
+  assert.equal(engine.nextAccessTime(ids,{includeFilters:true,tabId:1}),opening);
+});
+
+test('the filter forecast carries the weekly minimum through a distant lockdown release',()=>{
+  const native=visit('native');
+  const cfg=withAdvanced([{times:'1430-1431',applyFilter:true,minBlock:'10'}],[native],
+    [block('native-gate',native.id,{schedule:[]})]);
+  const start=new Date(2026,11,7,14,20).getTime(), opening=new Date(2027,0,11,14,35).getTime();
+  const engine=createEngine(cfg,{start,requireGate:true});
+  const ids=cfg.sites.map(site=>site.id);
+  engine.applyAll(ids.map(site=>({type:'open',site,tab:1,url:'https://example.com/',gated:true})));
+  engine.apply({type:'lockdown',site:native.id,minutes:(opening-start)/60_000});
+  assert.equal(engine.nextAccessTime(ids,{tabId:1}),opening);
+  assert.equal(engine.nextAccessTime(ids,{tabId:1,includeFilters:true}),opening+5*60_000);
 });
 
 test('an uninterrupted visit does not owe a second navigation-only band in its opening forecast',()=>{

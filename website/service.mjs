@@ -503,7 +503,7 @@ export async function connectWebsite(browser,classic) {
         const options=classic.effectiveOptions ? classic.effectiveOptions({legacy:{options:msg.options}}) : msg.options;
         return options ? classicClosedPeriods(options) : [];
       }
-      case 'inspect-conversion':return repo.inspect(actor,msg.draft);
+      case 'inspect-conversion':return repo.inspect(actor,msg.draft,msg.checkpoint);
       case 'export':repo.denyAccess(actor);return exportSettings(repo.config(),{includePasswords:msg.includePasswords===true});
       case 'sync-read':return sync.read(actor,(text,source,markPresented)=>{
         const preview=inspectImport(actor,text,source);

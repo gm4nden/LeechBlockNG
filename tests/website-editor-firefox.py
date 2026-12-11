@@ -5,8 +5,11 @@ import argparse
 import hashlib
 import json
 import runpy
+from datetime import timedelta
+from http.server import ThreadingHTTPServer
 import tempfile
 from pathlib import Path
+from threading import Thread
 
 from marionette_driver import By
 from marionette_driver.keys import Keys
@@ -113,6 +116,52 @@ def advanced_preview(w):
     assert after['workspace']['revision']==loaded['workspace']['revision']
     assert after['checkpoint']['budgets']==before_usage, 'preview spent real usage'
     print('PASS associated and overlapping advanced restrictions appear in Preview without editing settings, spending real usage or opening a page.', flush=True)
+
+
+def history_preview(w):
+    w.settings()
+    def sites_with_break(config):
+        config['sites']=[dict(id=id, name=id.title(), patterns=[host], exceptions=[], basis='open')
+                         for id,host in [('reader','127.0.0.1'),('other','other.example'),('third','third.example')]]
+        config['rules']=[dict(id='shared-break', name='Shared break', kind='repeat', shared=True,
+                              members=['reader','other','third'], enabled=True, schedule=ALL, interval=1,
+                              waitSeconds=5, autoStart=False, requireFocus=False, autoContinue=False)]
+    w.commit(sites_with_break)
+    with ThreadingHTTPServer(('127.0.0.1',0),helpers['Media']) as server:
+        Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            article=w.tab(f'http://127.0.0.1:{server.server_port}/review-reader')
+            w.edit()
+            for seconds in range(4,61,4):
+                w.reach(CLOCK+timedelta(seconds=seconds))
+            until(lambda:any(tab['url'].startswith(w.root+'website/gate.html#') for tab in w.physical()),'shared break was not due')
+            def remove_reader(config):
+                config['sites']=[s for s in config['sites'] if s['id']!='reader']
+                config['rules'][0]['members'].remove('reader')
+            w.commit(remove_reader)
+            w.b.switch_to_window(article)
+            w.b.close()
+            w.edit()
+        finally:
+            server.shutdown()
+    w.settings()
+    nav(w,'Other')
+    w.button('History')
+    w.b.find_element(By.XPATH,"//article[.//h3[text()='Version 1']]//button[text()='Restore as draft']").click()
+    w.click('#dialog-accept')
+    nav(w,'Reader')
+    w.button('Preview')
+    expected='5-second interruption wait'
+    until(lambda:expected in w.text('.preview-gate-title'),'History draft did not restore the pending break in Preview')
+    w.click('[data-preview-control="snapshot-refresh"]')
+    until(lambda:expected in w.text('.preview-gate-title'),'refresh lost the archived break')
+    assert w.op('status')['revision']==2
+    save(w,3)
+    w.settings()
+    nav(w,'Reader')
+    w.button('Preview')
+    until(lambda:expected in w.text('.preview-gate-title'),'saved usage disagreed with the restored draft')
+    print('PASS History Preview, snapshot refresh and Save agree on an archived shared break without changing the saved baseline.',flush=True)
 
 
 def editor_cases(w):
@@ -749,7 +798,7 @@ def recovery_cases(w, xpi):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firefox', required=True)
-    cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'classic-after-import': classic_after_website_import, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files, 'advanced-preview': advanced_preview}
+    cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'classic-after-import': classic_after_website_import, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files, 'advanced-preview': advanced_preview, 'history-preview': history_preview}
     parser.add_argument('--case', choices=[*cases, 'both', 'all'], default='all')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:

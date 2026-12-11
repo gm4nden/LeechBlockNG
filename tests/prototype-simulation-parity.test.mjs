@@ -123,6 +123,30 @@ test('global override honors opt-in, expires independently of lockdown and never
   assert.equal(run.sites.b.countedMinutes, 5);
 });
 
+test('a shorter override replaces the current expiry, but a denied request cannot reopen a blocked visit', () => {
+  const config={sites:[website()],rules:[rule('flex','block',{allowOverride:true})],classicGeneral:{orln:2,orlp:3600}};
+  const run=simulate(config,{start:baseStart,actions:[open(),action('override',{minutes:15}),action('override',{minutes:3}),
+    action('cancel-override'),action('override',{minutes:20})]});
+  assert.equal(run.timeline[3].sites.a.overrideUntil,clock('13:03:00'));
+  assert.match(run.timeline[3].notice,/replaced/);
+  assert.match(run.timeline.at(-1).notice,/denied/);
+  assert.equal(run.sites.a.overrideUntil,null);
+  assert.equal(run.sites.a.state,'blocked');
+});
+
+test('a refused file redirect falls back to the block page and keeps overlapping password admission available', () => {
+  const options={numSets:'1',timerId1:'99999999-9999-4999-8999-000000000001',sites1:'a.example',
+    days1:Array(7).fill(true),times1:'0000-2400',activeBlock1:true,blockURL1:'file:///break.html'};
+  const sites=[website()], actions=[open({url:'https://a.example/'})];
+  const preview=(sites,rules,options)=>simulate({sites,rules,legacy:{sets:[1],options}},{start:baseStart,visitSite:'a',actions}).visit;
+  assert.equal(preview(sites,[],options).response.action,'block');
+  const overlapping=preview([website('a',{blockAction:'redirect',redirectUrl:'file:///break.html'})],[rule('native','block')],
+    {...options,blockURL1:'password.html?$S&$U',passwordRequire1:'3',passwordSetSpec1:'sample'});
+  assert.equal(overlapping.response.action,'block');
+  assert.equal(overlapping.passwordSites[0],overlapping.profiles.find(id=>id!=='a'));
+  assert.equal(overlapping.passwordSites.length,1);
+});
+
 test('a deferred opted-in entry gate resumes without repeating the firm entry wait', () => {
   const rules = [rule('firm', 'entry', {seconds: 10, autoStart: true, autoContinue: true}), rule('flex', 'entry', {seconds: 15, autoStart: true, autoContinue: true, allowOverride: true})];
   const run = replay([website()], rules, [action('override', {minutes: 1}), open(), advance(2)]);

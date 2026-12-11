@@ -222,6 +222,23 @@ test('saved scan and persistence intervals do not postpone a known deadline or a
   assert.ok(scans>before);assert.equal(writes.length,initialWrites+3);
 });
 
+test('a one-second heartbeat delivers the pending gate when an inactive-earned allowance exhausts halfway through',async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  const cfg=config([rule('usage','budget',{method:'regen',amount:1,earn:1,away:1,awayBasis:'inactive'})]);
+  const original='https://usage.example/';
+  const f=clockFixture(time('10:00'),[original]);
+  const live=createEnforcement(f.browser,{...f.options,tickMs:1000});
+  t.after(()=>live.stop());
+  await live.configure(cfg,{seeds:{usage:{balance:0.5/60}}});
+  await live.start();
+  assert.equal(f.tabs.get(1).url,original);
+  f.step(1000);
+  t.mock.timers.tick(1000);
+  await new Promise(setImmediate);
+  assert.equal((await f.gateAction(1,'status'))?.state,'blocked');
+  assert.equal(live.snapshot().usage.budgets[0].balance,0);
+});
+
 for (const pause of [false,true]) test(`a slow tab scan counts audible time${pause?' but not a real sleep':''}`,async t=>{
   t.mock.timers.enable({apis:['setInterval']});
   const cfg=config([rule('usage','budget',{method:'fixed',period:60,amount:10})]);

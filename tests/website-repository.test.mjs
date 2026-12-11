@@ -79,6 +79,22 @@ test('changing a spent fixed budget to rolling needs informed consent; restoring
   assert.equal(p.repo.status(7,true).seeds[rule.id].spent,35);
 });
 
+test('draft projection uses its captured native usage instead of a later live reset',async()=>{
+  const p=await profile(),draft=change(p,38);
+  const frozen=p.repo.status(7,true).checkpoint,before=structuredClone(frozen);
+  p.advance(at(12));
+  const preview=p.repo.inspect(7,draft,frozen).checkpoint;
+  assert.equal(preview.time,at(10,5));
+  assert.equal(preview.budgets['yt-short'].balance,3*60_000);
+  assert.deepEqual(frozen,before,'preview must not change the comparison baseline');
+
+  const live=p.checkpoint(),current=p.repo.inspect(7,draft,live).checkpoint;
+  assert.equal(current.budgets['yt-short'].balance,38*60_000);
+  assert.deepEqual(p.checkpoint(),live,'preview must not install the draft');
+  await p.save(draft);
+  assert.deepEqual(p.saved[USAGE].checkpoint,current);
+});
+
 test('History restores omitted repeat members independently across a restart',async()=>{
   const makeSite=id=>({id,name:id,patterns:[`${id}.example`],exceptions:[],basis:'open'});
   const rule={id:'shared-repeat',name:'Shared repeat',kind:'repeat',shared:true,enabled:true,members:['owed','partial','remaining'],
@@ -108,7 +124,14 @@ test('History restores omitted repeat members independently across a restart',as
   restarted.set(time(80));
   await restarted.repo.start();
   const prior=restarted.repo.status(7,true).workspace.versions[1].config;
-  await restarted.save(withCurrentAccess(prior,restarted.repo.config()));
+  const draft=withCurrentAccess(prior,restarted.repo.config()),frozen=restarted.checkpoint();
+  const {checkpoint}=restarted.repo.inspect(7,draft,frozen);
+  const preview=createEngine(draft,{checkpoint});
+  preview.apply({type:'open',site:'owed',tab:'owed',url:'https://owed.example/',focused:true});
+  assert.equal(preview.snapshot().owed.state,'click','Current usage must include the retired wait');
+  assert.deepEqual(restarted.checkpoint(),frozen,'preview leaves the active repeat membership untouched');
+  await restarted.save(draft);
+  assert.deepEqual(restarted.saved[USAGE].checkpoint,checkpoint);
   for(const site of rule.members) open(restarted,site);
   assert.equal(restarted.snapshot().owed.state,'click','the member still owes its full wait');
   assert.equal(restarted.snapshot().partial.state,'allowed');
@@ -467,6 +490,33 @@ test('first Classic import archives lifetime Statistics from a cleared slot with
   assertArchived(restarted);
 });
 
+test('schema1 recovers cleared-slot Statistics without installing rules or undoing an archived restart',async()=>{
+  const config=migrateLegacy({numSets:'2',clockOffset:'15'},{now:start}).config;
+  const [first,second]=[1,2].map(n=>ruleId(config,n));
+  const offset=15*60_000,reset={start:at(10,15),total:0};
+  const physical={...config.legacy.options,
+    timerId1:config.legacy.options.timerId2,timerId2:config.legacy.options.timerId1,
+    timedata1:[at(7,15)/1000,800,at(10)/1000,600,0,0,0,0,0],
+    timedata2:[at(8,15)/1000,540,at(10)/1000,600,0,0,0,0,0]};
+  const checkpoint=createEngine(config,{start}).checkpoint();
+  const saved=previousProfile(config,checkpoint,{[second]:{
+    config:{sites:[],rules:[{id:second,legacySet:2,classicClockShift:offset}]},
+    checkpoint:{...checkpoint,statistics:{[second]:reset}}
+  }});
+  const expectArchived=p=>{
+    assert.deepEqual(p.repo.effectiveConfig().rules,[]);
+    assert.deepEqual(p.checkpoint().budgets,{});
+    assert.deepEqual(p.checkpoint().statistics,{});
+    const rows=new Map([...p.repo.retiredStatistics()].map(row=>[row.id,row]));
+    assert.deepEqual(rows,new Map([
+      [first,{id:first,start:at(8,15),total:540_000,clockShift:offset,legacySet:1,name:undefined}],
+      [second,{id:second,...reset,clockShift:offset,legacySet:2,name:undefined}]
+    ]));
+  };
+  expectArchived(await profile(config,saved,{managedSets:new Set(),readLegacyProfile:()=>physical}));
+  expectArchived(await profile(config,saved,{readLegacyProfile:()=>assert.fail('cleared Statistics should survive without the physical row')}));
+});
+
 test('a removed advanced allowance is archived by native identity and restored without a physical sample',async()=>{
   const config=migrateLegacy({numSets:'1',sites1:'budget.example',activeBlock1:true,days1:days,limitMins1:'40',limitPeriod1:'7200',rollover1:true,countAllowed1:true},{now:start}).config;
   const id=ruleId(config,1),initialStat={start:start-86_400_000,total:600_000};
@@ -477,7 +527,11 @@ test('a removed advanced allowance is archived by native identity and restored w
   assert.equal(p.checkpoint().budgets[id],undefined);
   await p.save(migrateLegacy({}).config);
   const restarted=await profile(config,p.saved,{readLegacyProfile:()=>assert.fail('removed timer must not trigger a physical read')});
-  await restarted.save(withCurrentAccess(restarted.repo.status(7,true).workspace.versions[0].config,restarted.repo.config()));
+  const draft=withCurrentAccess(restarted.repo.status(7,true).workspace.versions[0].config,restarted.repo.config());
+  const preview=restarted.repo.inspect(7,draft,restarted.checkpoint()).checkpoint;
+  assert.equal(preview.budgets[id].balance,25*60_000);
+  await restarted.save(draft);
+  assert.deepEqual(restarted.saved[USAGE].checkpoint,preview);
   const restored=restarted.checkpoint();
   assert.deepEqual(restored.statistics[id],initialStat);
   assert.equal(restored.budgets[id].spent,17*60_000);
@@ -507,6 +561,30 @@ test('a schema1 Classic-only archive restores its saved allowance and Statistics
   assert.deepEqual(p.checkpoint().statistics[id],statistics);
 });
 
+test('schema1 retired Advanced Statistics use their owning version’s offset, not the cleared slot’s current offset',async()=>{
+  const original=migrateLegacy({numSets:'1',clockOffset:'60',sites1:'advanced.example',activeBlock1:true,
+    closeTab1:true,days1:days,times1:'0000-0100'},{now:start}).config;
+  const id=ruleId(original,1),actualStart=at(8),total=720_000;
+  const cleared=migrateLegacy({numSets:'1',timerId1:original.legacy.options.timerId1,clockOffset:'15'},{now:start}).config;
+  const checkpoint=createEngine(cleared,{start}).checkpoint();
+  const row={config:{sites:[],rules:[{id,kind:'block',legacySet:1,members:[]}]},
+    checkpoint:{...checkpoint,statistics:{[id]:{start:at(9),total}}}};
+  const saved=previousProfile(cleared,checkpoint,{[id]:row});
+  saved[STATE].workspace.versions.unshift({
+    revision:6,date:new Date(start-60_000).toISOString(),summary:['Advanced set'],config:withCurrentAccess(original)
+  });
+  await profile(cleared,saved);
+  const p=await profile(cleared,saved,{readLegacyProfile:()=>assert.fail('archived offset must not depend on Classic storage')});
+  const [archived]=p.repo.retiredStatistics();
+  assert.equal(archived.start-archived.clockShift,actualStart);
+  assert.equal(archived.total,total);
+
+  const draft=withCurrentAccess(p.repo.status(7,true).workspace.versions[0].config,p.repo.config());
+  draft.legacy.options.clockOffset='15';
+  await p.save(draft);
+  assert.deepEqual(p.checkpoint().statistics[id],{start:at(8,15),total});
+});
+
 test('a schema1 sample in an already reached period survives a correction into the preceding period',async()=>{
   const config=migrateLegacy({numSets:'1',sites1:'clock.example',activeBlock1:true,days1:days,limitMins1:'10',limitPeriod1:'3600',countAllowed1:true},{now:start}).config;
   const id=ruleId(config,1),effectiveRule=compileInstalledRules(config).rules.find(r=>r.id===id),
@@ -529,6 +607,30 @@ test('a schema1 sample in an already reached period survives a correction into t
   assert.equal(p.snapshot()[installed.members[0]].state,'blocked');
   p.advance(at(12,5));
   assert.equal(p.snapshot()[installed.members[0]].state,'allowed');
+});
+
+test('schema1 cannot refill another hourly budget from a retired timer’s projected rollover end',async()=>{
+  const config=migrateLegacy({numSets:'1',sites1:'exhausted.example',activeBlock1:true,days1:days,
+    limitMins1:'10',limitPeriod1:'3600'},{now:start}).config;
+  const [active]=config.rules;
+  const cp=createEngine(config,{start,seeds:{[active.id]:{spent:10}}}).checkpoint();
+  const former=migrateLegacy({numSets:'1',timerId1:'01010101-0101-4101-8101-010101010101',
+    sites1:'former.example',activeBlock1:true,closeTab1:true,days1:days,limitMins1:'10',limitPeriod1:'3600',
+    rollover1:true},{now:start}).config;
+  const {classicPolicy,classicGeneral,...rule}=compileInstalledRules(former).rules[0];
+  rule.members=[];
+  const midnight=at(24),budget=createEngine({sites:[],rules:[rule]},{start,
+    seeds:{[rule.id]:{spent:10,rolloverEnd:midnight}}}).checkpoint().budgets[rule.id];
+  // Older builds captured an hourly debit but also reported midnight minus
+  // one hour as observed, even though the rollover was still from a daily cap.
+  const retired={[rule.id]:{config:{sites:[],rules:[{id:rule.id,kind:'block',legacySet:1,members:[]}]},
+    checkpoint:createEngine({sites:[],rules:[]},{start}).checkpoint(),
+    classicBudget:{rule,budget,sourceStart:midnight-60*60_000}}};
+  const p=await profile(config,previousProfile(config,cp,retired));
+  p.open(active,'https://exhausted.example/');
+  assert.equal(p.snapshot()[active.members[0]].state,'blocked');
+  p.advance(cp.budgets[active.id].reset);
+  assert.equal(p.snapshot()[active.members[0]].state,'allowed');
 });
 
 test('removing and reapplying a managed allowance during downtime retains its debit but not its policy',async()=>{
@@ -652,6 +754,7 @@ test('one tab completing a challenge does not authorize a second tab, a context 
   const locked=p.repo.status(7,true);assert.equal(locked.workspace,null);await assert.rejects(p.repo.unlock(7,'bad'),/did not match/);
   const open=await p.repo.unlock(7,locked.challenge.code);assert.equal(open.workspace.config.protection.enabled,true);
   assert.equal(p.repo.status(8,true).workspace,null);assert.throws(()=>p.repo.authorize(null,[{surfaces:['general']}]),/Unlock/);
+  assert.throws(()=>p.repo.inspect(8,change(p,55),open.checkpoint),/Unlock/);
   p.set(at(11));await assert.rejects(p.save(change(p,55)),/Locked/);p.repo.forget(7);assert.equal(p.repo.status(7,true).workspace,null);
 });
 

@@ -1,4 +1,4 @@
-import { simulate, convertCheckpoint } from './simulation.mjs';
+import { simulate } from './simulation.mjs';
 import { allowanceText, durationText, refillText } from './refill.mjs';
 import { scheduleLabel } from './schedule-labels.mjs';
 import { exampleDate, exampleTime, scenarioFor, useSnapshot, detachSnapshot } from './preview-scenario.mjs';
@@ -97,6 +97,14 @@ function draftImpact(before, after, limiting) {
   if (!before) return ['This website is new in your draft.'];
   const lines = [];
   if (stateText(before) !== stateText(after)) lines.push(`Access: ${stateText(before)} → ${stateText(after)}.`);
+  if (before.state === 'blocked' && after.state === 'blocked') {
+    const opening = time => time == null ? 'no predicted opening' : clock(time);
+    if (before.nextTime !== after.nextTime) lines.push(`Page access: ${opening(before.nextTime)} → ${opening(after.nextTime)}.`);
+    if (before.unfilteredTime !== after.unfilteredTime &&
+        (before.unfilteredTime !== before.nextTime || after.unfilteredTime !== after.nextTime)) {
+      lines.push(`Unfiltered access: ${opening(before.unfilteredTime)} → ${opening(after.unfilteredTime)}.`);
+    }
+  }
   const active = new Map(before.budgets.filter(rule => rule.active).map(rule => [rule.id, rule]));
   const accessChanges = lines.length;
   for (const rule of after.budgets) if (rule.active) {
@@ -221,9 +229,10 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   const name = draftSite.name;
   const snapshotMode=live && scenario.preset==='snapshot';
   const args = {start: snapshotMode ? snapshot.capturedAt : `${scenario.date}T${scenario.time}`, seeds: scenario.seeds, visitSite:siteId};
-  const converted=snapshotMode && snapshot.checkpoint ? convertCheckpoint(snapshot.checkpoint,draft) : null;
+  const projection = snapshotMode && snapshot.projection;
+  const draftCheckpoint = snapshotMode && (projection?.checkpoint ?? snapshot.checkpoint);
   const tab = tabActivity(scenario.actions);
-  const currentRun = simulate(draft, {...args,actions:visitActions(scenario.actions,draft),syntheticSites:draftSyntheticSites,...(converted && {checkpoint:converted.checkpoint})});
+  const currentRun = simulate(draft, {...args,actions:visitActions(scenario.actions,draft),syntheticSites:draftSyntheticSites,...(draftCheckpoint && {checkpoint:draftCheckpoint})});
   const savedRun = savedSite || tab.url ? simulate(saved, {...args,actions:visitActions(scenario.actions,saved),syntheticSites:savedSyntheticSites,...(snapshotMode && snapshot.checkpoint && {checkpoint:snapshot.checkpoint})}) : null;
   const current = visitResult(currentRun.timeline.at(-1),siteId);
   const previous = visitResult(savedRun?.timeline.at(-1),siteId);
@@ -392,7 +401,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   assumptions.append(el('summary','','How to read the comparison'),el('p','','Both versions replay the same visit. The time left reflects time limits, not entry waits or scheduled blocks. Predictions assume no further counted use and unchanged tab activity. The usage clock moves only when you advance it, independently of editing windows.'));
   if(live && snapshotMode) assumptions.append(el('p','','Starting balances and pending interruption accounting are copied from the saved engine snapshot. The simulation never changes real usage, tabs, settings or editing windows.'));
   else if(!live) assumptions.append(el('p','','Rule editing locks replay saved rules at the editing clock within the visit’s starting week (using a default matching page before the start, or holding the last tab activity after the visit).'));
-  if(converted?.notices.length) for(const notice of converted.notices) assumptions.append(el('p','preview-warning',notice));
+  if (projection?.notices) for (const notice of projection.notices) assumptions.append(el('p','preview-warning',notice));
   const breakdown = disclosure('Compare saved and draft rule details', 'rule-details');
   breakdown.body.append(comparison, assumptions);
 
@@ -511,7 +520,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
         submit.disabled = false;
       }
     });
-    gate.append(form, el('p', 'setting-help', live?'This checks a copied verifier in the simulation. It cannot admit a live tab, unlock editing or override lockdown.':'Use a sample password only. Admission is limited to rules allowing password access for this visit; it cannot unlock editing or override lockdown.'));
+    gate.append(form, el('p', 'setting-help', live?'This checks the password in the simulation only. It cannot admit a real tab or unlock editing.':'Use a sample password only. Admission is limited to rules allowing password access for this visit.'));
   }
   if ([click, waiting, toContinue].some(site => site && site !== current)) {
     gate.append(el('p', 'muted', 'Actions marked (saved) still replay in both versions; they cannot bypass a restriction in the draft.'));
@@ -570,7 +579,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   const pageTest = disclosure('Page address, content and tab scope', 'page-test', 'Optional · test an address, title, text or referrer against all matching website and advanced profiles. Leave the address blank for a synthetic page matching the selected profile and its associated restrictions (only tab scope is checked). Nothing is fetched, visited or rendered.');
   const contextForm = el('form', 'stack');
   const contextFields = el('div', 'preview-inputs');
-  const url = field('Page URL (HTTP or HTTPS)', 'page-url', 'url', tab.url, {required: false, autocomplete: 'off', placeholder: 'https://example.com/path'});
+  const url = field('Page URL (HTTP, HTTPS or local file)', 'page-url', 'url', tab.url, {required: false, autocomplete: 'off', placeholder: 'https://example.com/path'});
   const title = field('Sample page title', 'page-title', 'text', tab.title, {required: false, autocomplete: 'off', spellcheck: false});
   const referrer = field('Referrer URL', 'page-referrer', 'url', tab.referrer, {required: false, autocomplete: 'off', placeholder: 'https://example.org/'});
   const privateLabel = el('label', 'preview-context-check');
@@ -600,9 +609,11 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     for (const address of [url.input, referrer.input]) {
       if (address.value.trim()) {
         try {
-          if (!['http:', 'https:'].includes(new URL(address.value).protocol)) throw Error();
+          const {protocol,href} = new URL(address.value);
+          if (protocol !== 'https:' && protocol !== 'http:' && !(address === url.input && protocol === 'file:')) throw Error();
+          address.value = href;
         } catch {
-          address.setCustomValidity('Enter an absolute HTTP or HTTPS address.');
+          address.setCustomValidity(address === url.input ? 'Enter an absolute HTTP, HTTPS or file URL.' : 'Enter an absolute HTTP or HTTPS referrer.');
           address.reportValidity();
           return;
         }
@@ -613,7 +624,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   pageTest.body.append(contextForm);
   interaction.append(pageTest.node);
 
-  const temporary = disclosure('Lockdown and temporary override', 'timed-access', 'Lockdown blocks matching tabs of the selected website for the chosen duration. A temporary override bypasses only individually opted-in rules, never lockdown or editing protection. Starting another timer can extend but not shorten the active duration.');
+  const temporary = disclosure('Lockdown and temporary override', 'timed-access', 'Starting another lockdown can extend it, not shorten it. An override applies only to rules that allow it and never unlocks editing. An accepted request replaces the previous override, even if the new duration is shorter.');
   const timerForm = el('form', 'preview-controls preview-custom-step');
   const minutesField = field('Duration (minutes, up to 7 days)', 'timer-minutes', 'number', scenario.timerMinutes ?? 15, {min: .01, max: 10080, step: 'any'});
   timerForm.append(minutesField.label);
@@ -624,6 +635,9 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     submit.dataset.previewControl = `timer-${type}`;
     timerForm.append(submit);
   }
+  if (current.overrideUntil > currentRun.end || previous?.overrideUntil > savedRun?.end) {
+    timerForm.append(button('Cancel override','timer-cancel',()=>add({type:'cancel-override',site:siteId})));
+  }
   timerForm.addEventListener('submit', event => {
     event.preventDefault();
     if (minutesField.input.reportValidity() && event.submitter) refresh(() => {
@@ -633,6 +647,10 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     });
   });
   temporary.body.append(el('p', '', gateTimers || 'No active lockdown or override.'), timerForm);
+  const draftNotice = currentRun.timeline.at(-1).notice, savedNotice = savedRun?.timeline.at(-1).notice;
+  const timerNotice = savedRun && draftNotice !== savedNotice
+    ? [draftNotice && `Draft: ${draftNotice}`,savedNotice && `Saved: ${savedNotice}`].filter(Boolean).join(' ') : draftNotice;
+  if (timerNotice) temporary.body.append(el('p', 'preview-binding', timerNotice));
   interaction.append(temporary.node);
   interaction.append(el('h4', '', 'Advance the usage clock'), el('p', 'setting-help', 'Tab activity continues. A click-to-start wait won’t run until you start it.'));
   const steps = el('div', 'preview-controls');
@@ -758,5 +776,5 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     announcement.setAttribute('role', 'status');
     root.replaceChildren(page, announcement);
   }
-  announcement.textContent = `${clock(currentRun.end)}. Draft: ${stateText(current)}. Time left: ${duration(current.remainingMinutes)}. ${limitText(current)}.`;
+  announcement.textContent = `${timerNotice ? timerNotice+' ' : ''}${clock(currentRun.end)}. Draft: ${stateText(current)}. Time left: ${duration(current.remainingMinutes)}. ${limitText(current)}.`;
 }

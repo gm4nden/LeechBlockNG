@@ -664,6 +664,11 @@ def preview_parity(browser, url):
           const sites=[site('hard','block'),site('filter','filter')], hard=rule('hard',until('14:30'));
           mount('predictions','hard',{sites,rules:[hard,rule('filter',always)]},
             {sites,rules:[hard,rule('filter',until('14:50'))]});
+          mount('later-opening','hard',{sites:[sites[0]],rules:[rule('hard',until('14:50'))]},
+            {sites:[sites[0]],rules:[hard]});
+          const quota={...site('limited'),blockAction:'block'};
+          mount('quota','limited',{sites:[quota],rules:[rule('limited',always,{allowOverride:true})],classicGeneral:{orln:1,orlp:3600}});
+          mount('local-file','local',{sites:[{...site('local','filter'),patterns:[],legacyMatch:true,regexBlock:'.*'}],rules:[rule('local',always)]});
           mount('waits','manual',{sites:[site('manual'),site('auto')],
             rules:[rule('manual',always,{kind:'entry',seconds:3,autoStart:false,autoContinue:true}),
               rule('auto',always,{kind:'entry',seconds:20,autoStart:true,autoContinue:false})]});
@@ -689,6 +694,10 @@ def preview_parity(browser, url):
     page_return, filter_end = local_time(30), local_time(50)
     assert page_return in text('#predictions .preview-gate')
     assert 'No unfiltered access predicted' in text('#predictions .preview-gate')
+    impact=text('#predictions .preview-impact')
+    assert 'Unfiltered access:' in impact and filter_end in impact and 'no predicted opening' in impact, impact
+    impact=text('#later-opening .preview-impact')
+    assert 'Page access:' in impact and page_return in impact and filter_end in impact and 'Unfiltered access:' not in impact, impact
     css('#predictions [data-preview-detail=rule-details] > summary').click()
     saved=text('#predictions .preview-comparison > section:first-child')
     assert 'Earliest possible access:' in saved and page_return in saved
@@ -713,11 +722,24 @@ def preview_parity(browser, url):
     for card in cards:
         assert 'Reading limit — Next possible opening' in card.text and 'Reading limit — Earliest filter end' in card.text
     css('#excluded-filter [data-preview-detail=page-test] > summary').click()
-    css('#excluded-filter [data-preview-control=page-url]').send_keys('https://example.test/lb-custom')
+    css('#excluded-filter [data-preview-control=page-url]').send_keys('https://example.test?mode=lb-custom')
     css('#excluded-filter [data-preview-control=page-test-submit]').click()
     assert 'Firefox cannot filter this address' in text('#excluded-filter .preview-gate')
     assert not browser.find_elements(By.CSS_SELECTOR,'#excluded-filter .preview-surface')
-    print('PASS Preview separates page return from filter release, suppresses a losing password, and shows the longest pending wait.')
+    css('#local-file [data-preview-detail=page-test] > summary').click()
+    target=css('#local-file [data-preview-control=page-url]')
+    target.send_keys('file:///lb-custom.html')
+    css('#local-file [data-preview-control=page-test-submit]').click()
+    assert css('#local-file .preview-surface').is_displayed()
+    assert 'file:///lb-custom.html' in text('#local-file .preview-page')
+    css('#quota [data-preview-detail=timed-access] > summary').click()
+    css('#quota [data-preview-control=timer-override]').click()
+    assert 'Temporary override active until' in text('#quota [data-preview-detail=timed-access]')
+    css('#quota [data-preview-control=timer-cancel]').click()
+    css('#quota [data-preview-control=timer-override]').click()
+    message=text('#quota [data-preview-detail=timed-access]')
+    assert 'Override denied' in message and 'No active lockdown or override' in message, message
+    print('PASS Preview compares opening times, tests web and file addresses, and reports denied overrides without changing access.')
 
 
 def main():

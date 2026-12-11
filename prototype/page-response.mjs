@@ -13,14 +13,21 @@ export function redirectDestination(response, url, policy, resolveLocal = localP
     if (/^(?:(?:[\w-]+\/)?(?:blocked|delayed|password)\.html\?|javascript:)/i.test(target)) return null;
     if (!/^[\w-]+:/.test(target)) target = resolveLocal(target);
   }
-  return canonical(target) === canonical(url) ? null : target;
+  const destination = canonical(target);
+  return /^file:/i.test(destination) || destination === canonical(url) ? null : target;
 }
 
 // Preview opens a fresh document. Firefox's manifest excludes lb-custom web
 // paths (including the query, not the fragment) from the filter receiver.
 // Other web/file documents still depend on the browser permitting injection.
-export const filterUnavailableOnOpen = url => Boolean(url) &&
-  (!/^(?:https?|file):\/\//i.test(url) || /^https?:/i.test(url) && /^[^:]+:\/\/[^/?#]+\/[^#]*lb-custom/.test(url));
+export function filterUnavailableOnOpen(url) {
+  if (!url) return false; // Synthetic page.
+  try {
+    const {protocol,pathname,search} = new URL(url);
+    if (protocol === 'file:') return false;
+    return !['http:', 'https:'].includes(protocol) || pathname.includes('lb-custom') || search.includes('lb-custom');
+  } catch { return true; }
+}
 
 export function effectivePageResponse(response, url, policy) {
   if (response?.action === 'filter' && filterUnavailableOnOpen(url)) return {action:'block',filterUnavailable:true};
