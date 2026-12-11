@@ -303,12 +303,27 @@ def gates(w,port):
     def file_repeat(c):
         c['sites']=[dict(id='local-file',name='Local file',legacyMatch=True,patterns=[],regexBlock='^file:///',exceptions=[],basis='open')]
         c['rules']=[dict(id='file-break',name='File break',kind='repeat',members=['local-file'],interval=1,waitSeconds=5,
-                         enabled=True,schedule=ALL,autoStart=True,requireFocus=False,autoContinue=True)]
+                         enabled=True,schedule=ALL,autoStart=True,requireFocus=False,autoContinue=True,
+                         timer=dict(id='file-countdown',visible=True,label=True,size='1',anchor='0',offsetX='2',offsetY='2',badge=True))]
     w.commit(file_repeat)
     with tempfile.TemporaryDirectory() as folder:
         page=Path(folder)/'article.html'
         page.write_text('<title>Local reading fixture</title>')
+        # Grant only this add-on the file access a user can enable in about:addons.
+        # Without it Firefox can match a file tab but cannot inject its timer.
+        with w.b.using_context('chrome'):
+            grant=w.b.execute_async_script('''
+              const [id, done] = arguments, policy = WebExtensionPolicy.getByID(id);
+              if (!Services.prefs.getBoolPref("extensions.webextensions.fileSchemeAccess.requireOptIn", false)) {
+                done(true); return;
+              }
+              const {ExtensionPermissions} = ChromeUtils.importESModule("resource://gre/modules/ExtensionPermissions.sys.mjs");
+              ExtensionPermissions.add(id, {permissions:["internal:fileSchemeAllowed"], origins:[]}, policy.extension)
+                .then(() => done(true), error => done(String(error)));
+            ''',script_args=[GECKO_ID])
+            assert grant is True, grant
         article=w.tab(page.as_uri())
+        until(lambda:'1:00' in w.text('.leechblock-timer-row'), 'local article did not display its running countdown')
         w.edit()
         until(lambda:w.op('load')['liveSites']['local-file']['matchedTabCount']==1,'local article was not counted')
         start=CLOCK.replace(minute=14,second=5)
@@ -318,7 +333,9 @@ def gates(w,port):
         assert 'reopen the file yourself' in w.text('#hint')
         w.edit();w.reach(start+timedelta(seconds=65));w.b.switch_to_window(article)
         until(lambda:w.text('#title')=='You can reopen this file','finished file interruption did not offer manual return')
-    print('PASS Firefox distinguishes automatic web return from manual file return during and after the wait.',flush=True)
+        w.b.navigate(page.as_uri())
+        until(lambda:'1:00' in w.text('.leechblock-timer-row'),'manually reopened file did not resume its countdown')
+    print('PASS file-access opt-in shows the countdown on a local page; its completed interruption allows manual return and the countdown resumes.',flush=True)
 
 
 def shared_wait(w,port,new):

@@ -37,32 +37,15 @@ function mergeClassic(before,after,current,losses) {
   if(deleted.size) for(let n=1;n<=+after.legacy.options.numSets;n++) {
     if(deleted.has('legacy-rule-'+after.legacy.options['timerId'+n].toLowerCase())) suppressed.add(n);
   }
-  const setValues=(options,n)=>Object.fromEntries(Object.entries(options).flatMap(([key,value])=>{
-    const match=/^(.*?)(\d+)$/.exec(key);
-    return match && Number(match[2])===n?[[match[1],value]]:[];
-  }));
-  const unchanged=(a,b)=>Object.keys(a).length===Object.keys(b).length && Object.keys(a).every(key=>same(a[key],b[key]));
-  const retained=after.rules.filter(rule=>{
-    if(!classic.has(rule.id)) return false;
-    const old=before.rules.find(r=>r.id===rule.id);
-    return old && unchanged(setValues(before.legacy.options,old.legacySet),setValues(after.legacy.options,rule.legacySet));
-  });
-  if(retained.length || suppressed.size) {
+  if(suppressed.size) {
     const legacy={...after.legacy,sets:after.legacy.sets.filter(n=>!suppressed.has(n)),reasons:{...after.legacy.reasons},members:{...after.legacy.members}};
-    const ids=new Set(retained.map(rule=>rule.id)), sets=new Set(retained.map(rule=>rule.legacySet));
-    for(const rule of retained) {
-      legacy.sets.push(rule.legacySet);
-      legacy.reasons[rule.legacySet]='Existing Classic set retained in the original evaluator; edit its settings to review migration.';
-      legacy.members[rule.legacySet]=rule.members;
-    }
     for(const n of suppressed) {
       delete legacy.reasons[n];
       delete legacy.members[n];
     }
-    legacy.sets.sort((a,b)=>a-b);
-    legacy.converted=[...new Set([...legacy.converted.filter(n=>!sets.has(n)),...suppressed])].sort((a,b)=>a-b);
-    legacy.order=legacy.order.filter(id=>!ids.has(id) && !deleted.has(id));
-    after={...after,legacy,rules:after.rules.filter(rule=>!ids.has(rule.id) && !deleted.has(rule.id))};
+    legacy.converted=[...new Set([...legacy.converted,...suppressed])].sort((a,b)=>a-b);
+    legacy.order=legacy.order.filter(id=>!deleted.has(id));
+    after={...after,legacy,rules:after.rules.filter(rule=>!deleted.has(rule.id))};
   }
   const config={...current,legacy:after.legacy};
   const removed=new Set();
@@ -71,7 +54,7 @@ function mergeClassic(before,after,current,losses) {
     const referenced=id=>config.rules.some(r=>r.members.includes(id));
     const remaining=current[k].filter(item=>next.has(item.id) || (k==='rules'?!item.legacySet:!old.has(item.id) || referenced(item.id))).map(item=>{
       if(!next.has(item.id)) return item;
-      if(k==='sites' && !after.rules.some(r=>r.members.includes(item.id)) && referenced(item.id)) return item;
+      if(k==='sites' && (!old.has(item.id) || !after.rules.some(r=>r.members.includes(item.id)) && referenced(item.id))) return item;
       return merge(old.get(item.id),next.get(item.id),item);
     }).filter(item=>{
       if(k!=='rules' || item.members.length) return true;
@@ -88,6 +71,13 @@ function mergeClassic(before,after,current,losses) {
     }
   }
   if(removed.size) config.legacy={...config.legacy,order:config.legacy.order.filter(id=>!removed.has(id))};
+  // A Website-authored rule may outlive every Classic set that originally
+  // referenced its site. Retain that site's original scope so a later
+  // matching Classic set reuses the same website instead of duplicating it.
+  const projected=new Set(config.legacy.partition.map(site=>site.id));
+  const retained=current.legacy?.partition?.filter(site=>!projected.has(site.id) &&
+    config.sites.some(s=>s.id===site.id) && config.rules.some(rule=>rule.members.includes(site.id)));
+  if(retained?.length) config.legacy={...config.legacy,partition:[...config.legacy.partition,...retained]};
   return config;
 }
 

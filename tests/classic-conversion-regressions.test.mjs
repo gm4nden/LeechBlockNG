@@ -273,3 +273,36 @@ test('review discloses that the last active tab can close when Firefox loses win
   assert.match(losses.join('\n'),/firefox-window focus for tab-scope blocking/i);
   assert.doesNotMatch(losses.join('\n'),/tab-scope usage accounting/i);
 });
+
+test('reordering a whole-domain owner and an overlapping Classic-only path retains the Website repeat and its progress',()=>{
+  const config=profile({numSets:'2',timerId2:'22222222-2222-4222-8222-222222222222',setName2:'Private path',
+    sites2:'study.example/private',times2:'0000-2400',days2:Array(7).fill(true),activeBlock2:true});
+  assert.deepEqual(config.legacy.sets,[2]);
+  assert.deepEqual(config.legacy.converted,[1]);
+  const [site]=config.sites;
+  const {amount,period,method,offset,rollover,legacyPeriod,combine,...original}=config.rules[0];
+  const repeat={...original,kind:'repeat',interval:15,waitSeconds:10,autoStart:false,requireFocus:false,autoContinue:true,
+    schedule:[interval([0,1,2,3,4,5,6],'00:00','24:00')]};
+  config.rules=[repeat];
+  const engine=createEngine(config,{start:now});
+  engine.apply({type:'open',site:site.id,url:target,focused:true});
+  engine.apply({type:'advance',seconds:60});
+  const swap=options=>Object.fromEntries(Object.entries(options).map(([key,value])=>
+    [key.replace(/([12])$/,(slot)=>slot==='1'?'2':'1'),value]));
+  const reordered=classicDraft(config,config.legacy.options,swap(config.legacy.options),compile,now+60_000);
+  assert.deepEqual(reordered.losses,[],'renumbering must not report a repeat-to-Classic conversion');
+  assert.deepEqual(reordered.draft.legacy.sets,[1]);
+  assert.deepEqual(reordered.draft.legacy.converted,[2]);
+  assert.equal(reordered.draft.legacy.options.timerId1,'22222222-2222-4222-8222-222222222222');
+  assert.equal(reordered.draft.legacy.options.sites1,'study.example/private');
+  assert.deepEqual(reordered.draft.rules,[{...repeat,legacySet:2}]);
+  assert.deepEqual(reordered.draft.sites,[site]);
+  const next=engine.reconfigure(reordered.draft);
+  assert.equal(next.snapshot()[site.id].repeats[0].countedMinutes,1);
+  next.apply({type:'advance',seconds:60});
+  const back=classicDraft(reordered.draft,reordered.draft.legacy.options,swap(reordered.draft.legacy.options),compile,now+120_000);
+  assert.deepEqual(back.losses,[]);
+  assert.deepEqual(back.draft.legacy.sets,[2]);
+  assert.deepEqual(back.draft.rules,[repeat]);
+  assert.equal(next.reconfigure(back.draft).snapshot()[site.id].repeats[0].countedMinutes,2);
+});

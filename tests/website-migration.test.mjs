@@ -116,15 +116,21 @@ test('retry is deterministic and options-only text/JSON supply no invented usage
   assert.deepEqual(parseImport(JSON.stringify(claimedUsage),{now:NOW}).seeds,{});
 });
 
-test('Classic text and JSON decode newlines without corrupting literal percent escapes', () => {
+test('Classic text and JSON decode multiline controls but preserve literal escapes in credentials and URLs', () => {
   const blockURL = 'https://redirect.example/?note=a%26b&link=%252F';
   const customMsg = 'First line with %0A.\nSecond line with 100%.';
-  const input = optionsFor(1,[{sites:'media.example',times:'0000-2400',blockURL,customMsg}]);
+  const password=String.raw`settings\npass`, perSite=String.raw`website\npass`, override=String.raw`override\npass`;
+  const input = optionsFor(1,[{sites:'media.example',times:'0000-2400',blockURL,customMsg,passwordSetSpec:perSite}],
+    {oa:'1',password,orp:override,customStyle:'p {\n  color: red;\n}'});
   for (const backup of [asLegacyText(input), JSON.stringify(asLegacyExport(input))]) {
     const result = parseImport(backup,{now:NOW,classicOnly:true});
     assert.deepEqual(result.legacySets,[1]);
     assert.equal(result.config.legacy.options.blockURL1,blockURL);
     assert.equal(result.config.legacy.options.customMsg1,customMsg);
+    assert.equal(result.config.legacy.options.customStyle,input.customStyle);
+    assert.equal(result.config.legacy.options.password,password);
+    assert.equal(result.config.legacy.options.orp,override);
+    assert.equal(result.config.legacy.options.passwordSetSpec1,perSite);
   }
 });
 

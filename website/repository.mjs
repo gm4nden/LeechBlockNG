@@ -117,28 +117,36 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
   }
   function ageClassic(carried,time) {
     const budget=new Budget(carried.rule,time,undefined,carried.budget);
-    budget.refreshClock(time);
-    return {...carried,budget:budget.checkpoint(time)};
+    // A physical sample can be from a period ahead of the corrected clock.
+    // Keep that row until the destination clock reaches or passes its period.
+    if(time>=carried.budget.legacyStart) budget.refreshClock(time);
+    return {...carried,budget:budget.checkpoint(time),sourceStart:carried.budget.legacyStart};
   }
   function ageRetired(old,cp) {
     const checkpoint=createEngine(old.config,{start:cp.civilHighWater ?? cp.time,startElapsed:cp.elapsedTime ?? cp.time,checkpoint:old.checkpoint}).checkpoint();
     return {...old,checkpoint};
   }
-  function classicCheckpoint(rule,cp,time=cp.time) {
+  function nativeArchive(old,id) {
+    return old?.checkpoint.budgets[id]?old:old?.nativeBudget;
+  }
+  function classicCheckpoint(rule,cp) {
     const old=classicBudget(rule,cp.time);if(!old) return null;
-    const budget=new Budget(old.rule,cp.time,old.seed);
-    if(time!==cp.time) budget.refreshClock(time);
+    const time=old.time ?? cp.time;
+    const budget=new Budget(old.rule,time,old.seed);
     return {rule:old.rule,budget:budget.checkpoint(time)};
   }
   function classicRules(cfg) {
     return (cfg.legacy?.sets ?? []).map(n=>({id:'legacy-rule-'+cfg.legacy.options['timerId'+n].toLowerCase(),legacySet:n,members:[],kind:'block'}));
   }
   function preferClassic(carried,previous,time) {
-    // Two debits can be compared only when they describe the same current
-    // period. On an accounting change the actual Classic period is authoritative.
-    return !previous || !sameAccounting(carried.rule,previous,time) ||
-      previous.legacyStart!==carried.budget.legacyStart || previous.reset!==carried.budget.reset ||
-      previous.spent<=carried.budget.spent;
+    // Compare equivalent destination periods, not the wall clock of an
+    // earlier sample. Actual Classic accounting takes precedence on a method
+    // or alignment change, but a replayed boundary cannot mint fresh rollover
+    // over a native ledger which had already reached that period.
+    return !previous || !sameAccounting(carried.rule,previous.budget,time) ||
+      previous.budget.legacyStart!==carried.budget.legacyStart || previous.budget.reset!==carried.budget.reset ||
+      previous.budget.spent<carried.budget.spent ||
+      (previous.budget.spent===carried.budget.spent && previous.sourceStart<=carried.sourceStart);
   }
   function conversion(draft,cp) {
     let restored=cp;
@@ -149,47 +157,49 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     // A restored Classic timer has no native rule. Recover its archived data
     // for the compatibility projection, without replacing an extant owner's row.
     for(const rule of [...draft.rules,...classicRules(draft).filter(r=>!ownedClassic.has(r.id) && !nativeIds.has(r.id))]) {
-      const old=Object.hasOwn(record.retired,rule.id) && record.retired[rule.id]; if(!old) continue;
-      const native=nativeIds.has(rule.id), current=currentNative.has(rule.id);
-      // A still-active owner already has the current native counters. Only
-      // a change to an allowance can consume its separate Classic archive.
-      if(native && current && (rule.kind!=='budget' || cp.budgets[rule.id] || !old.classicBudget)) continue;
-      const archived=ageRetired(old,cp).checkpoint;
-      if(restored===cp) restored=structuredClone(cp);
-      // Age the sampled ledger directly to its destination clock. Aging
-      // first at a corrected wall instant can erase the native period's debit.
-      const budget=old.classicBudget
-        ? ageClassic(old.classicBudget,rule.kind==='budget'?nativeTime:cp.time).budget
-        : archived.budgets[rule.id];
-      if(budget && !cp.budgets[rule.id]) restored.budgets[rule.id]=budget;
-      if(!cp.statistics?.[rule.id] && archived.statistics?.[rule.id]) {
-        restored.statistics ??= {};
-        restored.statistics[rule.id]=archived.statistics[rule.id];
+      const id=rule.id, native=nativeIds.has(id), current=currentNative.has(id);
+      const old=Object.hasOwn(record.retired,id) && record.retired[id];
+      const restoring=old && (!native || !current || rule.kind==='budget' && !cp.budgets[id]);
+      const archived=restoring && ageRetired(old,cp).checkpoint;
+      if(!cp.budgets[id]) {
+        const time=rule.kind==='budget'?nativeTime:cp.time;
+        const archive=restoring && nativeArchive(old,id);
+        let candidate=archive && {
+          budget:(archive===old?archived:ageRetired(archive,cp).checkpoint).budgets[id],
+          sourceStart:archive.checkpoint.budgets[id].legacyStart
+        };
+        // Retain both source ledgers when leaving Classic. Age each directly
+        // to its destination before comparing its debit and rollover.
+        if(restoring && old.classicBudget) {
+          const carried=ageClassic(old.classicBudget,time);
+          if(preferClassic(carried,candidate,time)) candidate=carried;
+        }
+        if(native && rule.kind==='budget') {
+          const sample=classicCheckpoint(rule,cp);
+          if(sample) {
+            const carried=ageClassic(sample,time);
+            if(preferClassic(carried,candidate,time)) candidate=carried;
+          }
+        }
+        if(candidate) {
+          if(restored===cp) restored=structuredClone(cp);
+          restored.budgets[id]=candidate.budget;
+        }
       }
-      for(const [id,s] of Object.entries(archived.sites)) if(native && !current && s.repeats?.[rule.id]) {
-        restored.sites[id] ??= {repeats:{}}; restored.sites[id].repeats[rule.id]=s.repeats[rule.id];
-      }
-    }
-    // A formerly Classic set can become representable through an edit,
-    // import or restore. Current profile counters take precedence over its
-    // retired lifetime statistics (including an explicit tracking reset).
-    // Never take usage from the imported settings.
-    for(const rule of draft.rules) {
-      if(!cp.statistics?.[rule.id]) {
-        const stat=classicStatistics(rule);
+      // Current profile counters supersede retired lifetime statistics,
+      // including an explicit tracking reset. Never take imported usage.
+      if(!cp.statistics?.[id]) {
+        const stat=(native && classicStatistics(rule)) || archived?.statistics?.[id];
         if(stat) {
           if(restored===cp) restored=structuredClone(cp);
           restored.statistics ??= {};
-          restored.statistics[rule.id]=stat;
+          restored.statistics[id]=stat;
         }
       }
-      if(rule.kind!=='budget' || cp.budgets[rule.id]) continue;
-      // The live sample uses Classic's actual clock, but comparison with a
-      // native debit only makes sense after both reach the native watermark.
-      const carried=classicCheckpoint(rule,cp,nativeTime);if(!carried) continue;
-      if(!preferClassic(carried,restored.budgets[rule.id],nativeTime)) continue;
-      if(restored===cp) restored=structuredClone(cp);
-      restored.budgets[rule.id]=carried.budget;
+      if(native && !current && archived) for(const [site,s] of Object.entries(archived.sites)) if(s.repeats?.[id]) {
+        if(restored===cp) restored=structuredClone(cp);
+        restored.sites[site] ??= {repeats:{}}; restored.sites[site].repeats[id]=s.repeats[id];
+      }
     }
     return convertCheckpoint(restored,draft);
   }
@@ -202,15 +212,12 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       const source=old?.config.rules[0] ?? rule;
       const stat=classicStatistics(source), carried=classicCheckpoint(source,cp);
       if(!stat && !carried) continue;
-      const archived=old?ageRetired(old,cp):{config:{sites:[],rules:[rule]},checkpoint:{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:{},statistics:{},sites:{}}};
-      if(stat) archived.checkpoint.statistics[id]=stat;
-      // A native repeat and the subsequent Classic allowance share a timer
-      // identity but not accounting. Keep both without replacing the archived
-      // native rule that makes its repeat counters recoverable.
-      if(carried) {
-        const prior=archived.classicBudget && ageClassic(archived.classicBudget,cp.time);
-        if(preferClassic(carried,prior?.budget ?? archived.checkpoint.budgets[id],cp.time)) archived.classicBudget=carried;
-      }
+      const archived=old?{...old}:{config:{sites:[],rules:[rule]},checkpoint:{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:{},statistics:{},sites:{}}};
+      if(stat) archived.checkpoint={...archived.checkpoint,statistics:{...archived.checkpoint.statistics,[id]:stat}};
+      // The physical ledger and archived native ledger may describe different
+      // periods while the civil clock is corrected. Keep the original
+      // native checkpoint and the current Classic sample independently.
+      if(carried) archived.classicBudget=carried;
       retired[id]=archived;
     }
   }
@@ -245,18 +252,22 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       if(converted.notices.length && !allowLossy) fail(converted.notices.join('\n')+' Confirm how existing usage will carry forward before saving.');
       const retired={...record.retired}, active=new Map(draft.rules.map(r=>[r.id,r]));
       sampleLeavingClassic(draft,cp,retired,active);
-      for(const r of previous.rules) if(!active.has(r.id)) {
+      for(const r of previous.rules) if(!active.has(r.id) || cp.budgets[r.id] && active.get(r.id).kind!=='budget') {
         const sites=Object.fromEntries(Object.entries(cp.sites).filter(([,s])=>s.repeats?.[r.id]).map(([id,s])=>[id,{repeats:{[r.id]:s.repeats[r.id]}}]));
-        const stat=cp.statistics?.[r.id];
-        if(cp.budgets[r.id] || stat || Object.keys(sites).length) retired[r.id]={
+        const stat=cp.statistics?.[r.id], budget=cp.budgets[r.id], old=retired[r.id];
+        // A native budget can cease to exist without its stable identity
+        // disappearing. When another kind later retires, keep the independent
+        // budget checkpoint alongside that owner's lifetime and repeat data.
+        const allowance=!budget && nativeArchive(old,r.id);
+        if(budget || stat || Object.keys(sites).length) retired[r.id]={
           config:{sites:previous.sites.filter(s=>r.members.includes(s.id)).map(({id,basis})=>({id,basis})),rules:[r]},
-          checkpoint:{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:cp.budgets[r.id]?{[r.id]:cp.budgets[r.id]}:{},statistics:stat?{[r.id]:stat}:{},sites},
-          ...(retired[r.id]?.classicBudget?{classicBudget:retired[r.id].classicBudget}:{})
+          checkpoint:{time:cp.time,elapsedTime:cp.elapsedTime,civilHighWater:cp.civilHighWater,clockOffset:cp.clockOffset,budgets:budget?{[r.id]:budget}:{},statistics:stat?{[r.id]:stat}:{},sites},
+          ...(old?.classicBudget?{classicBudget:old.classicBudget}:{}),
+          ...(allowance?{nativeBudget:{config:allowance.config,checkpoint:allowance.checkpoint}}:{})
         };
       }
-      // A native non-budget owner consumes its native archive, but cannot
-      // consume a separately sampled Classic allowance.
-      for(const [id,rule] of active) if(rule.kind==='budget' || !retired[id]?.classicBudget) delete retired[id];
+      // A non-budget owner cannot consume the archived allowance.
+      for(const [id,rule] of active) if(rule.kind==='budget' || !retired[id]?.classicBudget && !nativeArchive(retired[id],id)) delete retired[id];
       // Recheck saved policy after async reconciliation, never the draft's schedule.
       authorize(actor,authDiff,{protectionRepair});
       const version={revision:base+1,date:new Date(clock()).toISOString(),summary:diff.map(d=>d.text),config:withCurrentAccess(draft)};

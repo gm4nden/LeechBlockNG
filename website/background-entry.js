@@ -120,13 +120,20 @@ async function bootWebsite() {
     if(!(amount>0 && seconds>0)) return null;
     const period=seconds/60,offset=Number(gOptions['limitOffset'+n] || 0);
     const shift=gClockOffset*60;
-    const start=getTimePeriodStart(Math.floor(time/1000)+shift,seconds,offset);
-    const td=gOptions['timedata'+n].slice();updateRolloverTime(td,amount,seconds,start);
+    let start=getTimePeriodStart(Math.floor(time/1000)+shift,seconds,offset);
+    const td=gOptions['timedata'+n].slice();
+    // If no new spend followed a backward clock correction, Classic still
+    // holds the later physical period's debit. Snapshot that actual row.
+    if(td[2]>start && getTimePeriodStart(+td[2],seconds,offset)===+td[2]) {
+      start=+td[2];
+      time=(start-shift)*1000;
+    }
+    updateRolloverTime(td,amount,seconds,start);
     // For short epoch-aligned periods, whole periods of clock shift are
     // equivalent (the longer periods also use the shifted instant's timezone).
     const realShift=seconds<=3600?((shift%seconds)+seconds)%seconds:shift;
     return {rule:{...rule,kind:'budget',amount,period,method:'fixed',legacyPeriod:true,rollover:gOptions['rollover'+n],offset:period>60?((offset*60%period)+period)%period:0,classicClockShift:realShift*1000},
-      seed:{spent:td[2]===start?td[3]/60:0,carry:td[5]/60,trackedCarry:td[6]/60,rolloverEnd:(td[7]-shift)*1000}};
+      time,seed:{spent:td[2]===start?td[3]/60:0,carry:td[5]/60,trackedCarry:td[6]/60,rolloverEnd:(td[7]-shift)*1000}};
   }
   function policy(config,instant) {
     const o=gOptions, now=Math.floor(instant/1000)+(+o.clockOffset || 0)*60, date=new Date(now*1000), minute=date.getHours()*60+date.getMinutes();

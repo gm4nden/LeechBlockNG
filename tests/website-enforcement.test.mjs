@@ -269,6 +269,99 @@ test('queued tab activations reset a focus-required wait even if focus has alrea
   assert.equal((await api.gateAction(1,'status')).state,'continue');
 });
 
+test('a queued activation cannot close a tab that redirects only after losing focus',async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{tabScope:'active',blockAction:'close'});
+  config.rules=[{id:'active-close',kind:'block',name:'Active tab block',enabled:true,members:['youtube'],schedule:config.rules[0].schedule}];
+  const outside='https://outside.invalid/';
+  const api=browserFixture([tab(1,outside),tab(2,outside+'other')]);
+  const {live,advance,flush}=await setup(t,config,api);
+  for (const inFlight of [false,true]) {
+    let entered,release;
+    const ready=new Promise(resolve=>{entered=resolve;});
+    const held=new Promise(resolve=>{release=resolve;});
+    let transaction;
+    if (inFlight) {
+      const query=api.tabs.query;
+      api.tabs.query=async () => {
+        api.tabs.query=query;
+        entered(); await held;
+        return query();
+      };
+      api.activate(2);
+      await ready;
+    } else {
+      transaction=live.transaction(async()=>{entered(); await held;});
+      await ready;
+      api.activate(2);
+    }
+    advance(1);
+    api.activate(1);
+    advance(1);
+    api.change(2,{url:yt,status:'complete'});
+    release();
+    if (transaction) await transaction;
+    await flush();
+    assert.equal(api.tabsById.get(2)?.url,yt);
+    assert.equal(api.tabsById.get(1)?.url,outside);
+    if (!inFlight) {
+      api.change(2,{url:outside+'other'});
+      await flush();
+    }
+  }
+  // The rule must still work once the restricted document really is active.
+  api.activate(2);
+  await flush();
+  assert(!api.tabsById.has(2));
+  assert(api.tabsById.has(1));
+});
+
+test('a heartbeat queued before a focus wait deadline cannot backdate a later blur',async t=>{
+  const config=fixture();
+  config.rules=[{...config.rules.find(rule=>rule.kind==='entry'),seconds:30,requireFocus:true,autoStart:false,autoContinue:false}];
+  const api=browserFixture([tab(1,yt)]);
+  const {live,advance,flush}=await setup(t,config,api);
+  for (const timing of ['queued','query pending','focus event late']) {
+    assert.equal((await api.gateAction(1,'start')).state,'waiting');
+    let entered,release;
+    const ready=new Promise(resolve=>{entered=resolve;});
+    const held=new Promise(resolve=>{release=resolve;});
+    let transaction;
+    if (timing==='queued') {
+      transaction=live.transaction(async()=>{entered(); await held;});
+      await ready;
+    } else {
+      const getLastFocused=api.windows.getLastFocused;
+      api.windows.getLastFocused=async () => {
+        api.windows.getLastFocused=getLastFocused;
+        entered(); await held;
+        return getLastFocused();
+      };
+    }
+    advance(29);
+    const heartbeat=live.flush(); // The periodic tick uses the same scan path.
+    if (!transaction) await ready;
+    advance(1.5);
+    if (timing==='focus event late') api.focused=false;
+    else api.focus(false);
+    release();
+    if (transaction) await transaction;
+    await heartbeat;
+    if (timing==='focus event late') api.focus(false);
+    await flush();
+    assert.equal((await api.gateAction(1,'status')).state,'continue',timing);
+    api.focus(true);
+    await api.gateAction(1,'continue');
+    assert.equal(api.tabsById.get(1).url,yt);
+    if (timing!=='focus event late') {
+      api.navigate(1,'https://outside.invalid/');
+      await flush();
+      api.navigate(1,yt);
+      await flush();
+    }
+  }
+});
+
 test('audible and navigation observations charge only the preceding interval; sleep never charges phantom playback',async t=>{
   const config=fixture(); config.rules=config.rules.filter(r=>r.kind==='budget');
   const api=browserFixture([tab(1,yt,{audible:true})]);

@@ -287,9 +287,18 @@ const sameEntry = (old, next) => old?.kind === 'entry' && ['legacyEntry','legacy
   JSON.stringify(old.compiledSchedule) === JSON.stringify(next.compiledSchedule);
 
 const sameFields = (old, next, fields) => JSON.stringify(fields.map(key => old[key])) === JSON.stringify(fields.map(key => next[key]));
-const sameSelector = (old, next) => sameFields(old, next, ['patterns','exceptions','regexBlock','regexAllow','legacyMatch','legacyAllowLBWebsite','matchSubdomains','ignoreHash',
-  'keywords','keywordMode','keywordScope','referrers','referrerMode','remoteURL','remoteSnapshotURL','remotePatterns','remoteExceptions','remoteKeywords','remoteReferrers',
-  'privacy','tabScope']);
+const selectorFields = ['patterns','exceptions','regexBlock','regexAllow','legacyMatch','legacyAllowLBWebsite','matchSubdomains','ignoreHash',
+  'keywords','keywordMode','keywordScope','referrers','referrerMode','remoteURL','remoteSnapshotURL','remotePatterns','remoteExceptions','remoteKeywords','remoteReferrers'];
+const scopedSelectorFields = [...selectorFields,'privacy','tabScope'];
+// All selector lists use unordered membership tests. Their order in the
+// editor (or in a remotely loaded list) is not part of the selector identity.
+export function selectorIdentity(site, {scope = true, ordered = false} = {}) {
+  return JSON.stringify((scope ? scopedSelectorFields : selectorFields).map(key => {
+    const value = site[key];
+    return !ordered && Array.isArray(value) ? [...new Set(value)].sort() : value;
+  }));
+}
+const sameSelector = (old, next) => selectorIdentity(old) === selectorIdentity(next);
 // Classic's ignoreHash excludes ordinary fragments, but hashbang routes
 // remain part of the effective target.
 const navigationTargetFor = (site, url) => {
@@ -926,9 +935,21 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       visit.navigationTarget = url;
       for (const rule of legacyRules) {
         if (rule.legacyActiveBlock || !rule.active || visit.done.has(rule.id)) continue;
-        if (!navigated && Array.isArray(navigationObligations) &&
-            !navigationObligations.some(entry => Array.isArray(entry) && entry[0] === rule.id &&
-              (entry[1] === null || Number.isFinite(entry[1]) && entry[1] > wallTime(clock, now)))) continue;
+        if (!navigated && Array.isArray(navigationObligations)) {
+          const proof = navigationObligations.find(entry => Array.isArray(entry) && entry[0] === rule.id &&
+            (entry[1] === null || Number.isFinite(entry[1]) && entry[1] > wallTime(clock, now)));
+          if (!proof) continue;
+          // A typed member proof was validated against its original selector
+          // before restoration. Scope eligibility may have changed since the
+          // navigation, but cannot add or remove a confirming website.
+          if (proof.length !== 2) {
+            const confirmed = Array.isArray(proof[2]) ? rule.members.filter(id => proof[2].includes(id)) : [];
+            if (confirmed.length) visit.navigationRules.set(rule.id,confirmed);
+            continue;
+          }
+          // Earlier builds stored only the rule ID and expiry. Their original
+          // member set is unknowable; retain the historical restore behavior.
+        }
         // Remember which websites actually established this obligation. A
         // later edit cannot move the evidence to a differently targeted site.
         const confirmed = rule.members.filter(id => matchingSites.includes(id));
@@ -955,13 +976,12 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
 
   function navigationObligations(tabId) {
     const visit = legacyVisits.get(tabId);
-    if (!visit) return undefined;
+    if (!visit?.observedAddress) return undefined;
     const owed = [];
     for (const rule of legacyRules) {
-      if (rule.legacyActiveBlock || !rule.enabled ||
-          !rule.members.some(id => sites.get(id)?.tabs.get(tabId)?.matched)) continue;
-      if (!rule.active || !visit.navigationRules.has(rule.id) || visit.done.has(rule.id)) continue;
-      owed.push([rule.id,wallTime(clock,nextScheduleAt(rule.countSchedule,now,clock))]);
+      const members = visit.navigationRules.get(rule.id);
+      if (rule.legacyActiveBlock || !rule.active || !members || visit.done.has(rule.id)) continue;
+      owed.push([rule.id,wallTime(clock,nextScheduleAt(rule.countSchedule,now,clock)),members.slice()]);
     }
     return owed;
   }

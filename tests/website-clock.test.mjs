@@ -614,6 +614,23 @@ for (const lateMatches of [true,false]) test(`a Reader shell finishing before it
   assert.equal(f.tabs.get(1).url,original);
 });
 
+test('Reader can confirm the same title as the previous page after a URL placeholder',async t=>{
+  const cfg=config([rule('wait','block',{})]);
+  Object.assign(cfg.sites[0],{keywords:['report'],keywordScope:'title'});
+  const article='https://wait.example/report', reader='about:reader?url='+encodeURIComponent(article);
+  const f=clockFixture(time('09:30'),['https://other.example/']);
+  f.tabs.get(1).title='Report';
+  const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  Object.assign(f.tabs.get(1),{url:reader,status:'complete'});
+  await live.flush();
+  assert.equal(f.tabs.get(1).url,reader,'the carried-over title is not evidence');
+  f.tabs.get(1).title=article;await live.flush();
+  assert.equal(f.tabs.get(1).url,reader,'the keyword in the placeholder URL is not an article title');
+  f.tabs.get(1).title='Report';await live.flush();
+  assert.equal((await f.gateAction(1,'status')).target,reader);
+});
+
 test('a different unreadable Reader article cannot freeze an already-running repeat wait',async t=>{
   const cfg=config([rule('wait','repeat',{interval:1,waitSeconds:60,autoStart:true,autoContinue:true})]);
   Object.assign(cfg.sites[0],{keywords:['matchphrase'],keywordScope:'text'});
@@ -636,6 +653,22 @@ test('a different unreadable Reader article cannot freeze an already-running rep
   f.step(50_000);await live.flush();
   assert.equal(f.tabs.get(1).url,original);
   assert.equal(f.tabs.get(2).url,reader);
+});
+
+test('a migrated file allowance displays its remaining time and clears the overlay when disabled',async t=>{
+  const {config:cfg}=migrateLegacy({numSets:'1',sites1:'share.example',limitMins1:'10',limitPeriod1:'3600',activeBlock1:true,timerVisible1:true},{now:time('09:30')});
+  const url='file://share.example/archive/article.html', f=clockFixture(time('09:30'),[url]);
+  let timers;
+  f.browser.tabs.sendMessage=async(id,message)=>{if (id===1 && message.type==='website-timer') timers=message.timers;};
+  const live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  assert.equal(timers?.[0].text,'10:00');
+  f.step(minute);await live.flush();
+  assert.equal(timers[0].text,'9:00');
+  const disabled=structuredClone(cfg);disabled.rules[0].enabled=false;
+  await live.configure(disabled);await live.flush();
+  assert.deepEqual(timers,[]);
+  assert.equal(f.tabs.get(1).url,url);
 });
 
 test('a migrated host filters accessible files and offers manual return from a fallback file gate',async t=>{
@@ -676,7 +709,7 @@ test('a migrated host filters accessible files and offers manual return from a f
   assert.deepEqual(attemptedFileReturns,[]);
 });
 
-test('a completed navigation-only file delay remains ready for manual reopening after restart',async t=>{
+for (const earlyTabUpdate of [false,true]) test(`a completed file delay admits one exact manual return after restart (${earlyTabUpdate?'URL before commit':'commit first'})`,async t=>{
   const {config:cfg}=migrateLegacy({numSets:'1',sites1:'share.example',times1:'0900-1000',days1:Array(7).fill(true),activeBlock1:true,
     blockURL1:'delayed.html?$S&$U',delaySecs1:'30',delayFirst1:true,delayFirstMode1:'0',delayCancel1:false,delayAutoLoad1:true},{now:time('09:30')});
   // This delay was converted while immediate blocking was enabled.
@@ -704,6 +737,29 @@ test('a completed navigation-only file delay remains ready for manual reopening 
   assert.equal(ready.target,url);
   assert.equal(f.tabs.get(1).url,gate);
   assert.deepEqual(attemptedFileReturns,[]);
+  if (earlyTabUpdate) {f.tabs.get(1).url=url;await live.flush();}
+  f.navigate(1,url);await live.flush();
+  assert.equal(f.tabs.get(1).url,url,'manual return must open the article');
+  f.navigate(1,url);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).waitSeconds,30,'the next reload is a new navigation');
+});
+
+test('opening a file gate address manually does not grant a return to its target',async t=>{
+  const {config:cfg}=migrateLegacy({numSets:'1',sites1:'share.example',times1:'0900-1000',days1:Array(7).fill(true),activeBlock1:true,
+    blockURL1:'delayed.html?$S&$U',delaySecs1:'30',delayFirst1:true,delayFirstMode1:'0',delayCancel1:false,delayAutoLoad1:true},{now:time('09:30')});
+  cfg.legacy.options.activeBlock1=false;
+  const url='file://share.example/archive/article.html', f=clockFixture(time('09:30'),['https://unrelated.example/']);
+  let live=createEnforcement(f.browser,f.options);t.after(()=>live.stop());
+  await live.configure(cfg);await live.start();
+  const fabricated=gateURL+'#'+encodeURIComponent(JSON.stringify({url,media:[],fileGate:true,navigationObligations:[]}));
+  f.navigate(1,fabricated);await live.flush();
+  const checkpoint=live.checkpoint();await live.stop();
+  live=createEnforcement(f.browser,f.options);
+  await live.configure(cfg,{checkpoint});await live.start();
+  f.navigate(1,url);await live.flush();
+  const gate=await f.gateAction(1,'status');
+  assert.equal(gate.target,url);
+  assert.equal(gate.waitSeconds,30);
 });
 
 test('file-target gate support does not decode unsafe or unsupported privileged destinations',async t=>{

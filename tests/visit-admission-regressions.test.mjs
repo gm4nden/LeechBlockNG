@@ -48,7 +48,8 @@ function browserFixture(initial) {
     i18n:{getMessage:()=>''},commands:{onCommand:signal()},alarms:{create(){},onAlarm:signal()},
   };
   const url = id => records.get(id)?.url;
-  return {browser,records,messages,url,
+  return {browser,records,messages,url,session,
+    activate(id){const {windowId}=records.get(id);for(const raw of records.values())if(raw.windowId===windowId)raw.active=raw.id===id;browser.tabs.onActivated.emit({tabId:id,windowId});},
     open(raw){records.set(raw.id,raw);browser.tabs.onCreated.emit(structuredClone(raw));},
     async go(id,target){records.set(id,{...records.get(id),url:target});browser.webNavigation.onBeforeNavigate.emit({tabId:id,frameId:0,url:target});browser.webNavigation.onCommitted.emit({tabId:id,frameId:0,url:target});},
     async gateAction(id,action,extra={}){const raw=structuredClone(records.get(id));const replies=browser.runtime.onMessage.emit({type:'website-gate',action,...extra},{tab:raw,url:raw.url,frameId:0});return (await Promise.all(replies)).find(value=>value!==undefined);},
@@ -66,9 +67,10 @@ async function liveFixture(t,settings,initial,customize) {
   await live.start();
   return {...api,get live(){return live;},async flush(){await live.flush();},async step(seconds){wall+=seconds*1000;await live.flush();},
     async commit(settings){await live.transaction(checkpoint=>({config:validateConfig(settings),checkpoint}));await live.flush();},
-    async restart(settings,placeholder){
+    async restart(settings,placeholder,seconds=0){
       const checkpoint=live.checkpoint();
       await live.stop();
+      wall+=seconds*1000;
       api.records.set(placeholder.id,placeholder);
       live=launch();
       await live.configure(validateConfig(settings),{checkpoint});
@@ -303,15 +305,73 @@ test('restoring a new hard gate as an active tab cannot invent a missed navigati
   assert.equal((await p.gateAction(2,'status')).waitSeconds,30,'a real navigation as the active tab still owes the delay');
 });
 
+for (const shared of [false,true]) test(`an active-only navigation delay remains owed while a hard gate is backgrounded through restart (${shared?'shared':'independent'} hard block)`,async t=>{
+  const {settings,delay}=navigationDelayConfig();
+  const target=settings.sites.find(site=>delay.members.includes(site.id));
+  target.tabScope='active';
+  settings.sites.push(site('hard-only',['navigate.example']));
+  settings.rules.push({...block(...(shared?[target.id,'hard-only']:['hard-only'])),allowPassword:false,schedule:until('14:00')});
+  const article='https://navigate.example/';
+  const p=await liveFixture(t,settings,[tab(1,outside),tab(2,outside)]);
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+  assert.equal((await p.gateAction(1,'status')).state,'blocked');
+  const gate=p.url(1);
+  p.activate(2);await p.flush();
+  assert.equal(p.url(1),gate);
+  await p.restart(settings,tab(1,'about:blank',{active:false}));
+  await p.browser.tabs.update(1,{url:gate,status:'complete'});
+  await p.flush();
+  assert.equal((await p.gateAction(1,'status')).state,'blocked');
+  // With an independent hard block, the delay can count once the tab is
+  // active, even while the hard gate still covers that article.
+  if (!shared) await p.step(59);
+  p.activate(1);await p.flush();
+  await p.step(shared?60:1);
+  assertGateTarget(p.url(1),article);
+  const remaining=shared?30:29;
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,remaining);
+  await p.step(remaining-1);
+  assertGateTarget(p.url(1),article);
+  await p.step(1);
+  assert.equal(p.url(1),article);
+});
+
+test('restarting an activated gate does not add another website to a shared navigation obligation',async t=>{
+  const {settings,delay}=navigationDelayConfig();
+  const original=settings.sites.find(site=>delay.members.includes(site.id));
+  const activeOnly={...original,id:'active-only',name:'Active tabs',tabScope:'active'};
+  settings.sites.push(activeOnly);
+  delay.members.push(activeOnly.id);
+  const article='https://navigate.example/';
+  const p=await liveFixture(t,settings,[tab(1,outside),tab(2,outside)]);
+  await p.go(2,article);await p.flush();
+  assertGateTarget(p.url(2),article);
+  p.activate(2);await p.flush();
+  const gate=p.url(2);
+  await p.restart(settings,tab(2,gate,{active:true}));
+  assertGateTarget(p.url(2),article);
+  assert.equal((await p.gateAction(2,'status')).waitSeconds,30);
+  const edited=structuredClone(settings);
+  edited.rules.find(rule=>rule.id===delay.id).members=[activeOnly.id];
+  await p.commit(edited);
+  assert.equal(p.url(2),article,'the active-only member did not confirm the background navigation');
+  await p.go(2,outside);await p.flush();
+  await p.go(2,article);await p.flush();
+  assertGateTarget(p.url(2),article);
+  assert.equal((await p.gateAction(2,'status')).waitSeconds,30,'the remaining member now confirms a real active navigation');
+});
+
 test('an observed nonmatching navigation-only rule records an explicitly empty gate proof',()=>{
   const {settings,delay}=navigationDelayConfig();
   const target=settings.sites.find(site=>delay.members.includes(site.id));
   target.tabScope='active';
   const article='https://navigate.example/';
   const engine=createEngine(validateConfig(settings),{start});
-  engine.applyAll([],[{id:2,url:article,navigation:1}]);
+  engine.applyAll([],[{id:2,url:article,navigation:1},{id:3,url:'about:blank',navigation:0}]);
   assert.deepEqual(engine.navigationObligations(2),[]);
-  assert.equal(engine.navigationObligations(3),undefined,'there is no proof for an unobserved tab');
+  assert.equal(engine.navigationObligations(3),undefined,'a restore placeholder has no resolved proof');
+  assert.equal(engine.navigationObligations(4),undefined,'there is no proof for an unobserved tab');
 });
 
 test('restarting a gate that actually represents a navigation-only delay restarts its full countdown',async t=>{
@@ -330,6 +390,85 @@ test('restarting a gate that actually represents a navigation-only delay restart
   await p.step(29);
   assertGateTarget(p.url(1),article);
   await p.step(1);
+  assert.equal(p.url(1),article);
+});
+
+for (const advanced of [false,true]) test(`reordering equivalent ${advanced?'metadata and hosted selectors':'domain lists'} preserves a running navigation wait`,async t=>{
+  const {settings,delay}=navigationDelayConfig();
+  const target=settings.sites.find(site=>delay.members.includes(site.id));
+  target.exceptions=['navigate.example/public','website-edited.example/public'];
+  if (advanced) Object.assign(target,{
+    keywords:['Page','Article'],keywordScope:'title',referrers:['source.example','other-source.example'],
+    remoteURL:'https://lists.example/domains.txt',remoteSnapshotURL:'https://lists.example/domains.txt',
+    remotePatterns:['remote.example','other-remote.example'],remoteExceptions:['remote.example/public','other-remote.example/public'],
+    remoteKeywords:['News','Report'],remoteReferrers:['publisher.example','other-publisher.example'],
+  });
+  const article='https://navigate.example/article';
+  const p=await liveFixture(t,settings,[tab(1,outside)]);
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+  await p.step(11);
+  const edited=structuredClone(settings);
+  const reordered=edited.sites.find(site=>site.id===target.id);
+  for(const key of Object.keys(reordered)) if(Array.isArray(reordered[key])) reordered[key].reverse();
+  const gate=p.url(1);
+  await p.commit(edited);
+  assert.equal(p.url(1),gate);
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,19);
+  await p.step(19);
+  assert.equal(p.url(1),article);
+  await p.go(1,outside);await p.flush();
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+  // The saved selector identity must also tolerate the same reorder while
+  // the gate is being restored, including decisions based on page metadata.
+  await p.restart(settings,tab(1,p.url(1)));
+  assertGateTarget(p.url(1),article);
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,30);
+  await p.step(30);
+  assert.equal(p.url(1),article);
+});
+
+for (const edit of ['selector','member','expiry']) test(`a restored navigation proof cannot survive a changed ${edit}`,async t=>{
+  const {settings,delay}=navigationDelayConfig();
+  const target=settings.sites.find(site=>delay.members.includes(site.id));
+  const article='https://navigate.example/article';
+  const p=await liveFixture(t,settings,[tab(1,outside)]);
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+  const edited=structuredClone(settings);
+  if(edit==='selector') edited.sites.find(site=>site.id===target.id).patterns=['navigate.example'];
+  if(edit==='member'){
+    edited.sites.push({...target,id:'replacement',name:'Replacement'});
+    edited.rules.find(rule=>rule.id===delay.id).members=['replacement'];
+  }
+  await p.restart(edited,tab(1,p.url(1)),edit==='expiry'?24*60*60:0);
+  assert.equal(p.url(1),article,'the typed proof cannot be reconstructed from currently matching websites');
+  await p.go(1,outside);await p.flush();
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,30);
+});
+
+test('the previous rule-only and order-sensitive session proof still restores a matching navigation delay',async t=>{
+  const {settings,delay}=navigationDelayConfig();
+  const target=settings.sites.find(site=>delay.members.includes(site.id));
+  Object.assign(target,{patterns:['website-edited.example','navigate.example'],keywords:['Page','Article'],keywordScope:'title'});
+  const article='https://navigate.example/article';
+  const p=await liveFixture(t,settings,[tab(1,outside)]);
+  await p.go(1,article);await p.flush();
+  assertGateTarget(p.url(1),article);
+  const proof=p.session.get('1:website-gate-match-v1');
+  // Reproduce the actual field order and hash used in the old profile.
+  const oldFields=['patterns','exceptions','regexBlock','regexAllow','legacyMatch','legacyAllowLBWebsite','matchSubdomains','ignoreHash',
+    'keywords','keywordMode','keywordScope','referrers','referrerMode','remoteURL','remoteSnapshotURL','remotePatterns','remoteExceptions','remoteKeywords','remoteReferrers'];
+  const digest=await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(oldFields.map(key=>target[key]))));
+  proof.matches.find(entry=>entry[0]===target.id)[1]=Buffer.from(digest).toString('hex');
+  proof.navigationObligations=proof.navigationObligations.map(entry=>entry.slice(0,2));
+  await p.restart(settings,tab(1,p.url(1)));
+  assertGateTarget(p.url(1),article);
+  assert.equal((await p.gateAction(1,'status')).waitSeconds,30);
+  await p.step(30);
   assert.equal(p.url(1),article);
 });
 

@@ -526,6 +526,48 @@ def transfer_cases(w):
     print('PASS installed Classic Sync restore preserves a literal backslash-n password in the single-line unlock input.', flush=True)
 
 
+def classic_password_files(w, folder):
+    w.settings()
+    editor = w.b.current_window_handle
+    w.tab(w.root+'options.html')
+    until(lambda:w.css('#setName1').is_displayed(), 'Classic settings did not load')
+    w.click('#tabGeneral a')
+    if w.css('#fullOptsGen').is_displayed():
+        w.click('#fullOptsGen')
+    w.css('#optionsAccess option[value="1"]').click()
+    w.click('#exportPasswords')
+    files = []
+    for suffix, button in [('txt', '#exportOptions'), ('json', '#exportOptionsJSON')]:
+        password = suffix + r'\ncredential'
+        fill(w, '#accessPassword', password)
+        w.click(button)
+        file = until(lambda:next((f for f in folder.glob('*.'+suffix) if f.stat().st_size),None),
+                     'Classic did not download its '+suffix+' export')
+        files.append((file,password))
+        w.click('.ui-dialog[aria-describedby="alertExportSuccess"] .ui-dialog-buttonpane button')
+
+    w.b.switch_to_window(editor)
+    for file, password in files:
+        nav(w, 'General settings')
+        w.css('.settings-transfer input[type=file]').send_keys(str(file))
+        w.button('Review import')
+        until(lambda:w.text('#dialog-title')=='Review imported settings', 'file import review did not open')
+        w.click('#dialog-accept')
+        until(lambda:'staged as a draft' in w.text('#notice'), 'file was not staged')
+        w.click('#save')
+        until(lambda:'Saved version' in w.text('#notice') or w.text('#view-title')=='Settings locked', 'file was not saved')
+        if w.text('#settings-access')=='Lock settings':
+            w.click('#settings-access')
+        until(lambda:w.text('#view-title')=='Settings locked', 'restored file did not lock settings')
+        w.click('#settings-access')
+        until(lambda:w.css('#confirm').is_displayed(), 'unlock prompt did not open')
+        w.css('#dialog-body input').send_keys(password)
+        w.click('#dialog-accept')
+        until(lambda:w.text('#settings-access')=='Lock settings', 'exported password could not unlock '+file.suffix+' import')
+        assert w.op('load')['workspace']['config']['legacy']['options']['password']==password
+        print('PASS Classic '+file.suffix+' export → website file import → save → unlock with literal backslash-n.', flush=True)
+
+
 def recovery_cases(w, xpi):
     w.settings()
     raw = dict(numSets='1', oa='0', setName1='Classic schedule', sites1='classic.example',
@@ -616,14 +658,20 @@ def recovery_cases(w, xpi):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firefox', required=True)
-    cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases}
+    cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files}
     parser.add_argument('--case', choices=[*cases, 'both', 'all'], default='all')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         xpi = Path(temp)/'website.xpi'
         package(xpi)
         for case in (cases if args.case=='all' else ['editor', 'challenge'] if args.case=='both' else [args.case]):
-            browser = Marionette(bin=args.firefox, port=0, headless=True, app_args=['--remote-allow-system-access'], gecko_log='-')
+            downloads = Path(temp)/'downloads'
+            prefs = {}
+            if case=='password-files':
+                downloads.mkdir()
+                prefs = {'browser.download.folderList':2, 'browser.download.dir':str(downloads), 'browser.download.useDownloadDir':True,
+                         'browser.download.alwaysOpenPanel':False, 'browser.helperApps.neverAsk.saveToDisk':'application/json,text/plain'}
+            browser = Marionette(bin=args.firefox, port=0, headless=True, app_args=['--remote-allow-system-access'], prefs=prefs, gecko_log='-')
             try:
                 browser.start_session()
                 browser.set_window_rect(width=1280,height=960)
@@ -631,6 +679,8 @@ def main():
                 w.install(xpi)
                 if case=='recovery':
                     cases[case](w, xpi)
+                elif case=='password-files':
+                    cases[case](w, downloads)
                 else:
                     cases[case](w)
             finally:
