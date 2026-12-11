@@ -34,14 +34,16 @@ def localized_gates(w, port):
     style = ('body { --classic-gate-test: present; } '
              f'html[id^="lb"] #lbWarningMsgDiv h1 {{ color: {color}; }} '
              '/* </style><p id="gate-style-injection">not markup</p> */')
-    classic_save(w, numSets='3', customStyle=style,
+    classic_save(w, numSets='4', customStyle=style,
                  setName1='Nachrichtenseite', sites1=f'127.0.0.1:{port}/gate-password',
                  blockURL1='password.html?$S&$U', passwordRequire1='3', passwordSetSpec1='test password',
                  setName2='Artikel', sites2=f'127.0.0.1:{port}/review-wait/advanced ~Waitmarker',
                  blockURL2='delayed.html?$S&$U', titleOnly2=True, showKeyword2=True,
                  delaySecs2='4', delayCancel2=False, delayAutoLoad2=False,
                  setName3='Archiv', sites3=f'127.0.0.1:{port}/gate-block', customMsg3='Meine Nachricht',
-                 **{f'{key}{n}': value for n in (1, 2, 3) for key, value in
+                 setName4='Firefox-Konfiguration', regexpBlock4='^about:config$',
+                 blockURL4='delayed.html?$S&$U', delaySecs4='5', delayCancel4=False, delayAutoLoad4=True,
+                 **{f'{key}{n}': value for n in (1, 2, 3, 4) for key, value in
                     [('times', '0000-2400'), ('days', [True]*7), ('activeBlock', True)]})
 
     def gate_title(text):
@@ -82,6 +84,15 @@ def localized_gates(w, port):
     w.click('#primary')
     until(lambda: w.b.get_url() == delay, 'localized Continue did not return to the article')
     assert not w.b.execute_script('return getComputedStyle(document.body).getPropertyValue("--classic-gate-test")')
+
+    w.tab('about:config')
+    gate_title('Warten auf Firefox-Konfiguration')
+    assert 'Öffne die Seite nach Ablauf der Wartezeit selbst' in w.text('#hint')
+    address = w.b.get_url()
+    w.clock(CLOCK + timedelta(seconds=9))
+    until(lambda: w.text('#title') == 'Du kannst diese Firefox-Seite erneut öffnen',
+          'completed wait did not offer manual return to about:config')
+    assert w.b.get_url() == address and not w.css('#primary').is_displayed()
 
     w.b.switch_to_window(recovered)
     address = w.b.get_url()

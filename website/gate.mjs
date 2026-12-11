@@ -109,7 +109,7 @@ function render(info) {
       $('clock').hidden = false;
       text('clock',time(info.waitSeconds));
       const afterWait = msg(!info.autoContinue ? 'WaitManualContinue' :
-        /^file:/i.test(info.target) ? 'WaitFileContinue' : 'WaitAutoContinue');
+        info.manualFirefoxGate || /^file:/i.test(info.target) ? 'WaitManualReopen' : 'WaitAutoContinue');
       text('hint',`${msg(info.requireFocus ? 'WaitFocused' : 'WaitUnfocused')} ${afterWait} ${msg('WaitNoDebit')}`);
       break;
     case 'continue':

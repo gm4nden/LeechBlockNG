@@ -111,9 +111,11 @@ test('Preview asks for overlapping wait actions in click, waiting, continue orde
   const actions=[{type:'open',site:'finished',url:'https://example.com/'},{type:'advance',seconds:6}];
   const run=()=>simulate(config,{start,visitSite:'finished',actions});
   assert.equal(run().visit.state,'click');
+  assert.equal(run().visit.waitSeconds,14);
   actions.push({type:'continue',site:'finished'},{type:'click',site:'finished'},{type:'advance',seconds:3});
   const result=run();
   assert.equal(result.visit.state,'waiting');
+  assert.equal(result.visit.waitSeconds,11);
   assert.equal(result.sites.finished.state,'continue');
   assert.equal(result.sites.manual.state,'continue');
   actions.push({type:'advance',seconds:11});
@@ -136,17 +138,23 @@ test('a tab closed on an explicit Preview URL does not stay closed on a new synt
   assert.equal(run.sites.closer.response,null);
 });
 
-test('Preview forecasts when overlapping schedules allow unfiltered access',()=>{
+test('Preview forecasts page access separately from unfiltered access',()=>{
   const sites=[visit('gate'),{...visit('filter'),blockAction:'filter'}];
   const schedule=end=>[{days:[1],start:'14:00',end}];
   const config={sites,rules:[block('gate-rule','gate',{schedule:schedule('14:30')}),
     block('filter-rule','filter',{schedule:schedule('14:50')})]};
   const actions=[{type:'open',site:'gate',url:'https://example.com/'}];
-  const run=()=>simulate(config,{start:new Date(2026,11,7,14,20),visitSite:'gate',actions}).visit;
-  const release=new Date(2026,11,7,14,50).getTime();
+  const run=(cfg=config)=>simulate(cfg,{start:new Date(2026,11,7,14,20),visitSite:'gate',actions}).visit;
+  const pageReturn=new Date(2026,11,7,14,30).getTime(), unfiltered=new Date(2026,11,7,14,50).getTime();
   assert.equal(run().id,'gate');
-  assert.equal(run().nextTime,release);
+  assert.equal(run().nextTime,pageReturn);
+  assert.equal(run().unfilteredTime,unfiltered);
   actions.push({type:'advance',seconds:600});
   assert.equal(run().id,'filter');
-  assert.equal(run().nextTime,release);
+  assert.equal(run().nextTime,pageReturn);
+  assert.equal(run().unfilteredTime,unfiltered);
+  actions.pop();
+  const allDayFilter={...config,rules:[config.rules[0],{...config.rules[1], schedule:allDay}]};
+  assert.equal(run(allDayFilter).nextTime,pageReturn);
+  assert.equal(run(allDayFilter).unfilteredTime,null);
 });

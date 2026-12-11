@@ -235,6 +235,24 @@ test('Preview can admit a Classic password and an overlapping native password in
   assert.equal(result.sites[site(1)].passwordGranted,true);
 });
 
+test('Preview cannot replay a Classic password while a native blank page or redirect wins',()=>{
+  for (const blockAction of ['blank','redirect']) {
+    const config=profile([{times:'0000-2400',blockURL:'password.html?$S&$U',passwordRequire:'3',passwordSetSpec:'sample'}]);
+    config.sites.push({id:'native',name:'Native',basis:'open',patterns:['example.test'],blockAction,redirectUrl:'https://other.test/'});
+    config.rules.push({id:'native-block',name:'Native block',kind:'block',enabled:true,members:['native'],
+      schedule:[{days:[1],start:'14:00',end:'14:30'}]});
+    const password={type:'password',site:site(1),classicVerifiedSites:[site(1)]};
+    const actions=[{type:'open',site:site(1),url:'https://example.test/'},password,{type:'advance',seconds:590}];
+    const run=()=>simulate(config,{start:at,visitSite:site(1),actions});
+    const result=run();
+    assert.deepEqual(result.timeline[1].visit.passwordSites,[]);
+    assert.equal(result.visit.state,'blocked');
+    assert.deepEqual(result.visit.passwordSites,[site(1)]);
+    actions.push(password);
+    assert.equal(run().visit.state,'allowed');
+  }
+});
+
 test('global override duration is elapsed for native rules but civil for Classic across clock corrections and restart',()=>{
   const config=profile([{times:'0000-2400',allowOverride:true}]);
   config.sites.push({id:'native',name:'Native',basis:'open',patterns:['example.test']});
@@ -280,4 +298,22 @@ test('Classic access forecasts can distinguish a grandfathered tab from a filter
   assert.equal(engine.nextAccessTime([site(1)],{tabId:2,includeFilters:true}),release);
   assert.equal(engine.nextAccessTime([site(1)],{tabId:2}),boundary);
   assert.equal(engine.nextAccessTime([site(1)],{includeFilters:true}),release);
+});
+
+test('Classic password expiry is rechecked at the overlapping hard-block opening',()=>{
+  const start=new Date(2026,11,7,14,20).getTime();
+  const release=new Date(2026,11,7,14,50).getTime();
+  for (const [end, expected] of [['14:24',start+240_000],['14:25',release],['14:30',release]]) {
+    const config=profile([{times:'1400-1450',blockURL:'password.html?$S&$U',passwordRequire:'3',passwordSetSpec:'sample',delayAllowMins:'5'}]);
+    config.sites.push({id:'native',name:'Native',basis:'open',patterns:['example.test']});
+    config.rules.push({id:'native-block',name:'Native block',kind:'block',enabled:true,members:['native'],
+      schedule:[{days:[1],start:'14:21',end}]});
+    const {visit,sites}=simulate(config,{start,visitSite:site(1),actions:[
+      {type:'open',site:site(1),url:'https://example.test/'},
+      {type:'password',site:site(1),classicVerifiedSites:[site(1)]},
+      {type:'advance',seconds:60},
+    ]});
+    assert.equal(sites[site(1)].passwordGranted,true);
+    assert.equal(visit.nextTime,expected,end);
+  }
 });

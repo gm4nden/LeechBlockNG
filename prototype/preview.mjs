@@ -81,7 +81,8 @@ function stateText(site) {
       if (site.passwordGranted) return 'Access granted · password';
       if (site.overrideApplied) return 'Access granted · temporary override';
       return 'Access allowed';
-    case 'blocked': return site.response && site.response.action !== 'block' ? `Blocked · ${responseLabels[site.response.action]}` : 'Blocked';
+    case 'blocked': return site.response?.action === 'filter' ? 'Access filtered' :
+      site.response && site.response.action !== 'block' ? `Blocked · ${responseLabels[site.response.action]}` : 'Blocked';
     case 'click': return `Click to start · ${Math.ceil(site.waitSeconds)} s wait`;
     case 'waiting': return `Waiting · ${Math.ceil(site.waitSeconds)} s left`;
     case 'continue': return 'Wait finished · click Continue';
@@ -115,13 +116,21 @@ function draftImpact(before, after, limiting) {
 
 function nextAccess(site) {
   if (site.state !== 'blocked') return null;
-  if (site.nextTime != null) return `${site.response?.action === 'filter' ? 'Earliest unfiltered access' : 'Earliest possible access'}: ${clock(site.nextTime)} (other restrictions may still apply).`;
-  if (site.bindings.some(rule => rule.kind === 'block' && rule.nextTime == null)) return 'Blocked all day, every day.';
-  return 'No opening predicted with the current settings and tab activity. Time away or a different schedule may be needed.';
+  if (site.nextTime == null) return 'No page opening predicted with the current settings and tab activity. Time away or a different schedule may be needed.';
+  if (site.nextTime === site.unfilteredTime) return `Earliest possible access: ${clock(site.nextTime)} (other restrictions may still apply).`;
+  const pageAccess = site.response?.action === 'filter' ? 'The page is accessible now with filtering.'
+    : `Earliest possible access: ${clock(site.nextTime)} (with filtering; other restrictions may still apply).`;
+  const unfiltered = site.unfilteredTime == null ? 'No unfiltered access predicted with the current settings.'
+    : `Earliest unfiltered access: ${clock(site.unfilteredTime)} (other restrictions may still apply).`;
+  return `${pageAccess} ${unfiltered}`;
 }
 
 function limitText(site) {
-  if (site.bindings.length) return `${site.state === 'closed' ? 'Would block on return' : 'Blocking now'}: ${site.bindings.map(rule => rule.name).join(' · ')}`;
+  if (site.bindings.length) {
+    const label = site.state === 'closed' ? 'Would block on return' : site.response?.action === 'filter' ? 'Filtering now'
+      : site.bindings.some(rule => rule.filterOnly) ? 'Restrictions now' : 'Blocking now';
+    return `${label}: ${site.bindings.map(rule => rule.name).join(' · ')}`;
+  }
   if (excluded(site)) return 'No matching restrictions apply to this tab.';
   if (site.overrideApplied || site.passwordGranted) return 'Access grant active; firm restrictions still apply.';
   if (site.remainingMinutes == null) return 'No time limit currently applies.';
@@ -161,15 +170,16 @@ function canonicalActions(site) {
 function visitResult(row, siteId) {
   if (!row) return null;
   const selected = row.sites[siteId];
-  const {id, state, profiles, nextTime} = row.visit;
+  const {id, state, profiles, nextTime, unfilteredTime, gate, waitSeconds, passwordSites} = row.visit;
   if (!profiles.length) return selected;
   const matches = profiles.map(id => row.sites[id]);
   const primary = row.sites[id], tab = mainTab(primary);
   const blocked = matches.filter(site => mainTab(site)?.state === 'blocked' || state === 'closed' && site.id === id);
-  const waits = ['click','waiting','continue'].includes(state) ? matches.map(mainTab).filter(tab => tab?.state === state) : [];
-  const passwordSites = state === 'blocked' ? blocked.filter(site => mainTab(site).passwordAvailable ?? site.passwordAvailable).map(site => site.id) : [];
   const budgets = [...new Map(matches.flatMap(site=>site.budgets.map(rule=>[rule.id,rule]))).values()];
-  const bindings = [...new Map(blocked.flatMap(site=>site.bindings.map(rule=>[rule.id==='lockdown'?`${site.id}:lockdown`:rule.id,rule]))).values()];
+  const bindings = [...new Map(blocked.flatMap(site=>site.bindings.map(rule=>[
+    rule.id==='lockdown'?`${site.id}:lockdown`:rule.id,
+    site.blockAction === 'filter' ? {...rule,filterOnly:true} : rule,
+  ]))).values()];
   const balances = matches.map(site=>site.remainingMinutes).filter(value=>value!=null);
   const warnings = matches.map(site=>site.warning).filter(Boolean);
   return {...primary, state,
@@ -178,13 +188,12 @@ function visitResult(row, siteId) {
     tabCount:state === 'closed' ? 0 : Math.max(...matches.map(site=>site.tabCount)),
     matchedTabCount:Math.max(...matches.map(site=>site.matchedTabCount)),
     focused:tab?.focused ?? primary.focused,
-    gate:waits.some(tab=>tab.gate === 'repeat') ? 'repeat' : tab?.gate ?? primary.gate,
-    waitSeconds:waits.length ? Math.max(...waits.map(tab=>tab.waitSeconds)) : null,
+    gate, waitSeconds,
     lockdownUntil:Math.max(...matches.map(site=>site.lockdownUntil ?? 0)),
     overrideUntil:Math.max(...matches.map(site=>site.overrideUntil ?? 0)),
     countedMinutes:Math.max(...matches.map(site=>site.countedMinutes)),
     remainingMinutes:balances.length?Math.min(...balances):null,budgets,bindings,
-    nextTime,
+    nextTime, unfilteredTime,
     warning:warnings.reduce((first,warning)=>!first || warning.time<first.time?warning:first,null),
     passwordAvailable:passwordSites.length > 0,
     passwordSites,
@@ -356,7 +365,9 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     if (site.response?.action === 'filter') card.append(el('p', 'preview-binding', `Filter: ${filterLabel(site.response.filter)} · ${site.response.muted ? 'Audio muted' : 'Audio not muted'}`));
     else if (site.response?.muted) card.append(el('p', 'preview-binding', 'Audio muted.'));
     for (const reason of site.bindings) {
-      card.append(el('p', 'preview-binding', `${reason.name} — ${reason.nextTime == null ? 'No predicted end to this restriction' : `Next possible opening: ${clock(reason.nextTime)}`}`));
+      const end = reason.nextTime == null ? 'No predicted end to this restriction' :
+        `${reason.filterOnly ? 'Earliest filter end' : 'Next possible opening'}: ${clock(reason.nextTime)}`;
+      card.append(el('p', 'preview-binding', `${reason.name} — ${end}`));
     }
     const access = nextAccess(site);
     if (access) card.append(el('p', '', access));
@@ -399,7 +410,8 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       password: current.passwordAvailable ? `${live?'A correct password':'A sample password'} can grant simulated access for the currently binding, opted-in rules.` : 'Password access is unavailable. A firm restriction, lockdown or missing verifier prevents it.',
       filter: 'Would apply the configured page filter. No website content is loaded.',
     };
-    gateHeading = `${name} is blocked${current.bindings.length ? ` by ${current.bindings.map(rule => rule.name).join(' and ')}` : ''}.`;
+    const reasons = current.bindings.filter(rule => Boolean(rule.filterOnly) === (action === 'filter'));
+    gateHeading = `${name} is ${action === 'filter' ? 'filtered' : 'blocked'}${reasons.length ? ` by ${reasons.map(rule => rule.name).join(' and ')}` : ''}.`;
     gateMessage = `${outcome[action] ?? outcome.block} ${nextAccess(current) ?? ''}`;
   } else if (current.state === 'closed') {
     gateMessage = current.response?.action === 'close'

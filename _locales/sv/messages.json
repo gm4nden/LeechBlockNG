@@ -86,7 +86,7 @@
 	"gateWaitRecheck": { "message": "Åtkomsten kontrolleras när väntetiden är slut." },
 	"gateWaitPaused": { "message": "Nedräkningen är pausad tills alla berörda flikar har blockerats." },
 	"gateWaitManualContinue": { "message": "När väntetiden är slut blir du ombedd att trycka på Fortsätt." },
-	"gateWaitFileContinue": { "message": "När väntetiden är slut öppnar du filen igen med Tillbaka eller via adressfältet." },
+	"gateWaitManualReopen": { "message": "När väntetiden är slut öppnar du sidan igen med Tillbaka eller via adressfältet." },
 	"gateWaitAutoContinue": { "message": "Sidan öppnas automatiskt igen när väntetiden är slut." },
 	"gateWaitFocused": { "message": "Håll en berörd blockerad flik i fokus. Om du byter flik avbryts väntetiden." },
 	"gateWaitUnfocused": { "message": "Timern fortsätter även om du byter flik." },

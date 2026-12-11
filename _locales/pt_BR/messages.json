@@ -81,7 +81,7 @@
 	"gateWaitRecheck": { "message": "O acesso será verificado quando a espera terminar." },
 	"gateWaitPaused": { "message": "A contagem regressiva está pausada até que todas as abas correspondentes sejam bloqueadas." },
 	"gateWaitManualContinue": { "message": "Quando a espera terminar, você deverá clicar em Continuar." },
-	"gateWaitFileContinue": { "message": "Quando a espera terminar, reabra o arquivo usando Voltar ou a barra de endereços." },
+	"gateWaitManualReopen": { "message": "Quando a espera terminar, reabra a página usando Voltar ou a barra de endereços." },
 	"gateWaitAutoContinue": { "message": "A página será reaberta automaticamente quando a espera terminar." },
 	"gateWaitFocused": { "message": "Mantenha em foco uma das abas bloqueadas. Se você sair dela, a espera será cancelada." },
 	"gateWaitUnfocused": { "message": "O temporizador continua mesmo se você mudar de aba." },

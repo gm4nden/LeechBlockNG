@@ -81,7 +81,7 @@
 	"gateWaitRecheck": { "message": "הגישה תיבדק בתום ההמתנה." },
 	"gateWaitPaused": { "message": "הספירה לאחור מושהית עד שכל הלשוניות הרלוונטיות ייחסמו." },
 	"gateWaitManualContinue": { "message": "בתום ההמתנה תתבקשו ללחוץ על המשך." },
-	"gateWaitFileContinue": { "message": "בתום ההמתנה, אפשר לפתוח מחדש את הקובץ באמצעות חזרה לדף הקודם או דרך שורת הכתובת." },
+	"gateWaitManualReopen": { "message": "בתום ההמתנה, אפשר לפתוח מחדש את הדף באמצעות חזרה לדף הקודם או דרך שורת הכתובת." },
 	"gateWaitAutoContinue": { "message": "הדף ייפתח מחדש אוטומטית בתום ההמתנה." },
 	"gateWaitFocused": { "message": "יש להשאיר לשונית חסומה מתאימה בחזית. מעבר ממנה יבטל את ההמתנה." },
 	"gateWaitUnfocused": { "message": "הטיימר ממשיך גם במעבר ללשונית אחרת." },

@@ -643,10 +643,75 @@ def upgraded_history(browser, url):
     print('PASS existing history upgraded in place: restored allowance, current passwords retained, retired password rejected after reload.')
 
 
+def preview_parity(browser, url):
+    browser.navigate(url+'test-blocklist.txt')
+    rendered=browser.execute_async_script("""
+      const done=arguments[0], module=file=>import(new URL(file,document.baseURI).href);
+      Promise.all([module('preview.mjs'),module('installed-rules.mjs')])
+        .then(([{renderPreview},{compileInstalledRules}])=>{
+          const days=[0,1,2,3,4,5,6], always=[{days,start:'00:00',end:'24:00'}];
+          const until=end=>[{days:[1],start:'14:00',end}];
+          const site=(id,blockAction)=>({id,name:id,basis:'open',patterns:['example.test'],blockAction});
+          const rule=(id,schedule,fields)=>({id:id+'-rule',name:id,kind:'block',enabled:true,members:[id],schedule,...fields});
+          const mount=(id,siteId,draft,saved=draft)=>{
+            const root=document.createElement('main');
+            root.id=id;
+            document.body.append(root);
+            const peers=config=>config.sites.filter(site=>site.id!==siteId).map(site=>site.id);
+            renderPreview(root,{draft,saved,siteId,live:true,snapshot:{capturedAt:new Date(2026,11,7,14,20).getTime(),seeds:{}},
+              draftSyntheticSites:peers(draft),savedSyntheticSites:peers(saved)});
+          };
+          const sites=[site('hard','block'),site('filter','filter')], hard=rule('hard',until('14:30'));
+          mount('predictions','hard',{sites,rules:[hard,rule('filter',always)]},
+            {sites,rules:[hard,rule('filter',until('14:50'))]});
+          mount('waits','manual',{sites:[site('manual'),site('auto')],
+            rules:[rule('manual',always,{kind:'entry',seconds:3,autoStart:false,autoContinue:true}),
+              rule('auto',always,{kind:'entry',seconds:20,autoStart:true,autoContinue:false})]});
+          const blank=compileInstalledRules({sites:[site('blank','blank')],rules:[rule('blank',until('14:30'))],legacy:{sets:[1],options:{
+            numSets:'1',timerId1:'88888888-8888-4888-8888-000000000001',sites1:'example.test',times1:'0000-2400',days1:Array(7).fill(true),
+            activeBlock1:true,blockURL1:'password.html?$S&$U',passwordRequire1:'3',passwordSetSpec1:'sample',
+          }}});
+          mount('blank-response','blank',blank);
+        }).then(()=>done(true),error=>done(error.stack));
+    """)
+    assert rendered is True, rendered
+    css=lambda selector: browser.find_element(By.CSS_SELECTOR,selector)
+    text=lambda selector: css(selector).text
+    def local_time(minute):
+        return browser.execute_script("""
+          return new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'})
+            .format(new Date(2026,11,7,14,arguments[0]));
+        """, script_args=[minute])
+    page_return, filter_end = local_time(30), local_time(50)
+    assert page_return in text('#predictions .preview-gate')
+    assert 'No unfiltered access predicted' in text('#predictions .preview-gate')
+    css('#predictions [data-preview-detail=rule-details] > summary').click()
+    saved=text('#predictions .preview-comparison > section:first-child')
+    assert 'Earliest possible access:' in saved and page_return in saved
+    assert 'Earliest unfiltered access:' in saved and filter_end in saved
+    css('#predictions [data-preview-control=advance-10m]').click()
+    assert 'The page is accessible now with filtering' in text('#predictions .preview-gate')
+    assert css('#predictions .preview-surface').is_displayed()
+    assert css('#blank-response [aria-label="Simulated blank page"]')
+    assert not browser.find_elements(By.CSS_SELECTOR,'#blank-response [data-preview-control=password-submit]')
+    css('#blank-response [data-preview-control=advance-10m]').click()
+    assert css('#blank-response [data-preview-control=password-submit]').is_displayed()
+    assert 'Start the 20-second entry wait' in text('#waits .preview-gate-title')
+    css('#waits [data-preview-control=start-wait]').click()
+    assert '20 s' in text('#waits [data-preview-control=finish-wait]')
+    css('#waits [data-preview-control=finish-wait]').click()
+    css('#waits [data-preview-control=continue]').click()
+    assert 'Access allowed' in text('#waits .preview-gate-title')
+    print('PASS Preview separates page return from filter release, suppresses a losing password, and shows the longest pending wait.')
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firefox',required=True);parser.add_argument('--screenshots',type=Path)
-    parser.add_argument('--cold-start',action='store_true');args=parser.parse_args()
+    scope=parser.add_mutually_exclusive_group()
+    scope.add_argument('--cold-start',action='store_true')
+    scope.add_argument('--preview-parity',action='store_true')
+    args=parser.parse_args()
     root=Path(__file__).resolve().parents[1]/'prototype'
     # Separate HTTP origins keep the planner's saved versions out of the existing revision walkthrough.
     handler=partial(QuietHandler,directory=str(root))
@@ -657,6 +722,9 @@ def main():
         try:
             cap=browser.start_session();print('Firefox',cap['browserVersion']);browser.set_window_rect(width=1280,height=960)
             origin=f'http://127.0.0.1:{server.server_port}/'
+            if args.preview_parity:
+                preview_parity(browser,origin+'settings/')
+                return
             browser.navigate(origin)
             Wait(browser, timeout=10).until(lambda _: browser.find_element(By.ID,'view-title').text=='YouTube')
             assert browser.get_url()==origin+'settings/'

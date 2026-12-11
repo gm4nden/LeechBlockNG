@@ -81,7 +81,7 @@
 	"gateWaitRecheck": { "message": "Al terminar la espera se comprobará el acceso." },
 	"gateWaitPaused": { "message": "La cuenta atrás está en pausa hasta que se bloqueen todas las pestañas afectadas." },
 	"gateWaitManualContinue": { "message": "Cuando termine la espera se te pedirá que pulses Continuar." },
-	"gateWaitFileContinue": { "message": "Cuando termine la espera, vuelve a abrir el archivo con Atrás o desde la barra de direcciones." },
+	"gateWaitManualReopen": { "message": "Cuando termine la espera, vuelve a abrir la página con Atrás o desde la barra de direcciones." },
 	"gateWaitAutoContinue": { "message": "La página volverá a abrirse automáticamente cuando termine la espera." },
 	"gateWaitFocused": { "message": "Mantén activa una de las pestañas bloqueadas. Si la dejas, se cancelará la espera." },
 	"gateWaitUnfocused": { "message": "El temporizador seguirá funcionando aunque cambies de pestaña." },

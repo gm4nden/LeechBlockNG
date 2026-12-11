@@ -81,7 +81,7 @@
 	"gateWaitRecheck": { "message": "Nach Ablauf der Wartezeit wird der Zugriff erneut geprüft." },
 	"gateWaitPaused": { "message": "Der Countdown pausiert, bis alle betroffenen Tabs gesperrt sind." },
 	"gateWaitManualContinue": { "message": "Nach Ablauf der Wartezeit wirst du zum Fortfahren aufgefordert." },
-	"gateWaitFileContinue": { "message": "Öffne die Datei nach Ablauf der Wartezeit selbst über „Zurück“ oder über die Adressleiste." },
+	"gateWaitManualReopen": { "message": "Öffne die Seite nach Ablauf der Wartezeit selbst über „Zurück“ oder über die Adressleiste." },
 	"gateWaitAutoContinue": { "message": "Deine Seite wird nach Ablauf der Wartezeit automatisch wieder geöffnet." },
 	"gateWaitFocused": { "message": "Lass einen betroffenen Sperr-Tab im Vordergrund. Wenn du wechselst, wird die Wartezeit abgebrochen." },
 	"gateWaitUnfocused": { "message": "Der Countdown läuft auch weiter, wenn du den Tab wechselst." },

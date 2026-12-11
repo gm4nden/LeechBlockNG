@@ -301,7 +301,7 @@ def gates(w,port):
     w.commit(file_wait)
     target='file://share.example/archive/article.html'
     file_gate=w.tab(w.root+'website/gate.html#'+quote(json.dumps(dict(url=target,media=[])),safe=''))
-    until(lambda:w.css('#clock').is_displayed() and 'reopen the file yourself' in w.text('#hint'),
+    until(lambda:w.css('#clock').is_displayed() and 'reopen the page yourself' in w.text('#hint'),
           'automatic file countdown did not explain manual return')
     w.edit();w.reach(CLOCK.replace(minute=14,second=5));w.b.switch_to_window(file_gate)
     until(lambda:w.text('#title')=='You can reopen this file','file gate did not offer manual return')
@@ -337,7 +337,7 @@ def gates(w,port):
         for seconds in range(5,61,5): w.reach(start+timedelta(seconds=seconds))
         w.b.switch_to_window(article)
         until(lambda:w.css('#clock').is_displayed() and 'File break' in w.text('#reason'),'repeat did not interrupt the local file')
-        assert 'reopen the file yourself' in w.text('#hint')
+        assert 'reopen the page yourself' in w.text('#hint')
         w.edit();w.reach(start+timedelta(seconds=65));w.b.switch_to_window(article)
         until(lambda:w.text('#title')=='You can reopen this file','finished file interruption did not offer manual return')
         w.b.navigate(page.as_uri())

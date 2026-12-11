@@ -134,6 +134,16 @@ function shiftStatistics(stat,from,to) {
   return from===to?stat:{...stat,start:stat.start+to-from};
 }
 
+function shiftActiveStatistics(checkpoint,activeStatistics,previous,rules) {
+  for(const rule of rules) {
+    const id=rule.id,old=previous.get(id);
+    // Restored rows have already been shifted from their archived clock.
+    if(!old || !activeStatistics?.[id]) continue;
+    const delta=statisticsShift(rule)-statisticsShift(old);
+    if(delta) checkpoint.statistics[id].start+=delta;
+  }
+}
+
 // Reconcile against the previous owner, never against the current managed
 // options. Older schema-2 records may lack metadata, but still name the
 // durable rule identities in the accounting rows.
@@ -161,15 +171,10 @@ function reconcilePolicy(saved,cp,effective) {
   }
   const removed=[...previous.values()].filter(rule=>active.get(rule.id)?.kind!==rule.kind);
   const restoring=effective.rules.some(({id})=>Object.hasOwn(saved.retired,id));
-  let retired=saved.retired, current=cp;
+  let retired=saved.retired;
   if(removed.length || restoring) retired=retireRules(retired,{rules:removed,sites:[...sites.values()]},effective,cp,false);
-  for(const [id,stat] of Object.entries(cp.statistics ?? {})) if(previous.has(id) && active.has(id)) {
-    const shifted=shiftStatistics(stat,statisticsShift(previous.get(id)),statisticsShift(active.get(id)));
-    if(shifted===stat) continue;
-    if(current===cp) current={...cp,statistics:{...cp.statistics}};
-    current.statistics[id]=shifted;
-  }
-  const converted=restoreRetired(retired,effective,previous,current).checkpoint;
+  const converted=restoreRetired(retired,effective,previous,cp).checkpoint;
+  shiftActiveStatistics(converted,cp.statistics,previous,effective.rules);
   const checkpoint=createEngine(effective,{start:cp.time,checkpoint:converted}).checkpoint();
   if(retired!==saved.retired) pruneRetired(retired,effective);
   return {checkpoint,retired};
@@ -282,7 +287,8 @@ function upgradeUsage(saved,usage,effective,raw,at,authored) {
   // A schema-1 native owner has a native accounting row. An archived
   // Classic owner (including a managed converted timer) instead has a
   // physical row. The newly installed policy cannot select that source.
-  const native=old.rules.filter(rule=>!rule.legacySet || original.budgets[rule.id] || original.statistics?.[rule.id]);
+  const native=old.rules.filter(rule=>!rule.legacySet || original.budgets[rule.id] || original.statistics?.[rule.id] ||
+    rule.kind==='repeat' && rule.members.some(site=>original.sites[site]?.repeats?.[rule.id]));
   const nativeIds=new Set(native.map(rule=>rule.id)), tombstones=new Set(old.legacy?.converted?.flatMap(n=>{
     const id=legacyRuleId(old.legacy.options['timerId'+n]);
     return old.rules.some(rule=>rule.id===id)?[]:[id];
@@ -304,7 +310,7 @@ function upgradeUsage(saved,usage,effective,raw,at,authored) {
     sites:[...old.sites,...classic.sites.filter(site=>site.classicPolicy && classicRules.some(rule=>seeds[rule.id] && rule.members.includes(site.id)))],
     rules:[...native,...classicRules.filter(rule=>seeds[rule.id])]};
   const source=transferLegacyLockdowns(original,native,classicRules,priorSettings);
-  const restored=convertCheckpoint({...source,overrideUsage:overrideUsage(priorSettings,at)},previous).checkpoint;
+  const restored=convertCheckpoint(source,previous).checkpoint;
   const highWater=archiveWatermark(saved.retired,seedWatermark(seeds,Math.max(wallHigh(source),at)));
   mergeCalendarSeeds(seeds,previous,priorSettings,at,highWater);
   const checkpoint=createEngine(previous,{start:at,seeds,checkpoint:{...restored,civilHighWater:highWater}}).checkpoint();
@@ -315,6 +321,9 @@ function upgradeUsage(saved,usage,effective,raw,at,authored) {
       rule,checkpoint.budgets[rule.id],ageRetired(archive,checkpoint).budgets[rule.id],wallHigh(checkpoint),
       seeds[rule.id].observedStart ?? -Infinity,observed.get(rule.id) ?? archive.checkpoint.budgets[rule.id].legacyStart);
   }
+  // The physical override was sampled against the current wall clock, not
+  // the older native checkpoint. Interpret it only after aging that ledger.
+  checkpoint.overrideUsage=overrideUsage(priorSettings,at);
   return reconcilePolicy({...saved,workspace:{...saved.workspace,config:authored},retired,installed:installedAccounting(previous)},checkpoint,effective);
 }
 
@@ -463,8 +472,10 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     sessions.set(actor,cred.key);challenges.delete(actor);return status(actor,true);
   }
   function conversion(draft,cp) {
-    const next=compile(draft);
-    return {...restoreRetired(record.retired,next,new Set(effective.rules.map(r=>r.id)),cp),config:next};
+    const next=compile(draft),previous=new Map(effective.rules.map(rule=>[rule.id,rule]));
+    const converted=restoreRetired(record.retired,next,previous,cp);
+    shiftActiveStatistics(converted.checkpoint,cp.statistics,previous,next.rules);
+    return {...converted,config:next};
   }
   function* retiredStatistics() {
     const installed=new Set(effective.rules.map(rule=>rule.id));

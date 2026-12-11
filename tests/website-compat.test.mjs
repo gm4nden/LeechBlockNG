@@ -49,7 +49,7 @@ function hybridSource(t) {
 // Run the manifest's actual background, with only WebExtension observations
 // and effects substituted. A redirect updates the physical tab; a close
 // removes it, and messages to content scripts record their rendered effects.
-async function launch(t,saved,tabs=[tab()],synced={}, {managed={},sourceRoot=currentRoot,classic=false,time}={}) {
+async function launch(t,saved,tabs=[tab()],synced={}, {managed={},sourceRoot=currentRoot,classic=false,time,duringStartup}={}) {
   const records=new Map(tabs.map(raw=>[raw.id,structuredClone(raw)]));
   const badges=new Map(), titles=new Map(), messages=[], requests=[], warnings=[], history=[], intervals=new Map();
   let intervalId=0;
@@ -73,6 +73,7 @@ async function launch(t,saved,tabs=[tab()],synced={}, {managed={},sourceRoot=cur
     fetch:url=>new Promise(resolve=>requests.push({url,reply:(text,status=200)=>resolve({status,async text(){return text;}})}))});
   const scripts=classic?classicScripts:JSON.parse(readFileSync(join(sourceRoot,'manifest.json'),'utf8')).background.scripts.map(name=>readFileSync(join(sourceRoot,name),'utf8')).join('\n');
   runInContext(scripts,context,{importModuleDynamically:constants.USE_MAIN_CONTEXT_DEFAULT_LOADER});
+  if(duringStartup) await duringStartup(browser,records);
   // Baseline persisted options normally include regexes from its editor.
   // Construct those using the baseline's own option compiler, not our matcher.
   if(classic) {
@@ -132,6 +133,18 @@ async function presentSync(p,fields) {
   await editorOp(p,'sync-presented',{candidate:preview.candidate});
   return preview;
 }
+
+test('a commit that wakes Firefox arms only the newly navigated matching tab',async t=>{
+  clock(t);
+  const saved={numSets:'1',sites1:'limits.example',times1:'0000-2400',days1:dayNames,activeBlock1:false};
+  const p=await launch(t,saved,[tab(1),tab(2),tab(3)],{}, {duringStartup(browser){
+    browser.webNavigation.onCommitted.emit({tabId:1,frameId:0,url:target});
+    browser.webNavigation.onCommitted.emit({tabId:2,frameId:1,url:target});
+  }});
+  assert.ok(p.records.get(1).url.startsWith(root+'website/gate.html#'),'waking top-level navigation must be gated');
+  assert.equal(p.records.get(2).url,target,'subframe commit is not a page visit');
+  assert.equal(p.records.get(3).url,target,'an already open matching page is not a new visit');
+});
 
 test('a live Classic Sync store remains the startup source with counters when a second profile upgrades after a website upload',async t=>{
   clock(t);

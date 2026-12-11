@@ -81,7 +81,7 @@
 	"gateWaitRecheck": { "message": "Access will be checked when the wait finishes." },
 	"gateWaitPaused": { "message": "Countdown paused until all matching tabs have been gated." },
 	"gateWaitManualContinue": { "message": "You will be asked to Continue after the wait." },
-	"gateWaitFileContinue": { "message": "When the wait finishes, reopen the file yourself using Back or the address bar." },
+	"gateWaitManualReopen": { "message": "When the wait finishes, reopen the page yourself using Back or the address bar." },
 	"gateWaitAutoContinue": { "message": "Your page returns automatically when the wait finishes." },
 	"gateWaitFocused": { "message": "Keep a matching gate tab focused; switching away cancels this wait." },
 	"gateWaitUnfocused": { "message": "The timer continues even when you switch away." },

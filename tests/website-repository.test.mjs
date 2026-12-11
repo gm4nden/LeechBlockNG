@@ -24,7 +24,7 @@ async function profile(seed=sampleConfig(),saved={},{
   if(start) await repo.start();
   const api={repo,saved,set:t=>instant=t,error:v=>refuse=v,wait:f=>delay=f,draft:()=>structuredClone(repo.config()),save:(draft,extra)=>repo.commit({actor:7,base:repo.revision(),draft,...extra})};
   api.checkpoint=()=>engine.checkpoint();
-  api.open=(rule,url)=>engine.apply({type:'open',site:rule.members[0],tab:rule.id,url,focused:true});
+  api.open=(rule,url,site=rule.members[0],tab=rule.id)=>engine.apply({type:'open',site,tab,url,focused:true});
   api.advance=t=>{instant=t;engine.advanceTo(t);};
   api.snapshot=()=>engine.snapshot();
   api.setLockdowns=(ids,until)=>engine.setLockdowns(ids,until);
@@ -241,6 +241,53 @@ for(const previouslyClassic of [false,true]) test(`schema1 usage follows the pre
   assert.deepEqual(p.checkpoint().statistics[id],previouslyClassic?classicStat:nativeStat);
 });
 
+test('schema1 upgrade imports a live physical override after a backward wall clock correction',async()=>{
+  const now=at(10,3),until=at(10,12),oldTime=at(11);
+  const config=migrateLegacy({numSets:'2',sites1:'native-override.example',activeBlock1:true,days1:days,times1:'0000-2400',
+    sites2:'classic-override.example',activeBlock2:true,days2:days,times2:'0000-2400',allowOverride2:true},{now}).config;
+  config.rules[0].allowOverride=true;
+  config.legacy.options.clockOffset='15';
+  const cp=createEngine({sites:[],rules:[]},{start:oldTime}).checkpoint();
+  delete cp.overrideUsage;
+  const physical={...config.legacy.options,oret:until/1000+15*60,orlps:at(10)/1000,orlc:2};
+  const p=await profile(config,previousProfile(config,cp),{start:false,readLegacyProfile:()=>physical});
+  p.set(now);
+  await p.repo.start();
+  assert.deepEqual(p.checkpoint().overrideUsage,{until,periodStart:physical.orlps,count:2});
+  const [native,classic]=p.repo.effectiveConfig().rules;
+  const states=()=>[native,classic].map(rule=>p.snapshot()[rule.members[0]].state);
+  p.open(native,'https://native-override.example/');
+  p.open(classic,'https://classic-override.example/');
+  assert.deepEqual(states(),['allowed','allowed']);
+  p.advance(until-1000);
+  assert.deepEqual(states(),['allowed','allowed']);
+  p.advance(until);
+  assert.deepEqual(states(),['blocked','blocked']);
+});
+
+test('schema1 upgrade preserves per-site repeat waits and progress without a Statistics or budget row',async()=>{
+  const config=migrateLegacy({numSets:'1',sites1:'pending.example',activeBlock1:true,days1:days,times1:'0000-2400'},{now:start}).config;
+  const [pending]=config.sites,progress={...pending,id:'progress',name:'Progress',patterns:['progress.example']},[rule]=config.rules;
+  config.sites.push(progress);
+  rule.members.push(progress.id);
+  Object.assign(rule,{kind:'repeat',interval:2,waitSeconds:30,autoStart:false,autoContinue:true,requireFocus:false});
+  const cp=createEngine(config,{start}).checkpoint();
+  delete cp.statistics;
+  // The pending site already owed a wait when the interval was increased.
+  cp.sites[pending.id].repeats[rule.id]={counted:60_000,due:true};
+  cp.sites[progress.id].repeats[rule.id]={counted:90_000,due:false};
+  const physical={...config.legacy.options,timedata1:[at(8)/1000,540,0,0,0,0,0,0,0]};
+  const p=await profile(config,previousProfile(config,cp),{readLegacyProfile:()=>physical});
+  p.open(rule,'https://pending.example/');
+  p.open(rule,'https://progress.example/',progress.id,'progress-tab');
+  assert.equal(p.snapshot()[pending.id].state,'click');
+  assert.equal(p.snapshot()[progress.id].state,'allowed');
+  p.advance(start+29_000);
+  assert.equal(p.snapshot()[progress.id].state,'allowed');
+  p.advance(start+30_000);
+  assert.equal(p.snapshot()[progress.id].state,'click');
+});
+
 test('a removed managed non-budget retains its lockdown and shifted Statistics across restarts',async()=>{
   const config=migrateLegacy({}).config, timer='12345678-1234-4567-89ab-123456789abc',id='legacy-rule-'+timer;
   const shift=15*60_000,until=at(10,20),stat={start:at(8)+shift,total:987_000};
@@ -443,6 +490,38 @@ test('restarting one retired Statistics row is durable and leaves both allowance
   assert.deepEqual(checkpoint.statistics[two.id],seeds[two.id].statistics);
   assert.equal(checkpoint.budgets[one.id].spent,10*60_000);
   assert.equal(checkpoint.budgets[two.id].spent,15*60_000);
+});
+
+test('live clock offset edits preserve the absolute Statistics start for active and restored numbered rules',async()=>{
+  const config=migrateLegacy({numSets:'2',sites1:'native.example',activeBlock1:true,days1:days,times1:'0000-0100',
+    sites2:'advanced.example',activeBlock2:true,days2:days,times2:'0000-0100',closeTab2:true},{now:start}).config;
+  config.legacy.options.clockOffset='60';
+  const native=ruleId(config,1),advanced=ruleId(config,2),actualStart=at(8),totals={[native]:60_000,[advanced]:120_000};
+  const seeds=Object.fromEntries([native,advanced].map(id=>[id,{statistics:{start:at(9),total:totals[id]}}]));
+  const p=await profile(config,{}, {seeds});
+  const expectActive=(profile,offset,ids=[native,advanced])=>{
+    for(const id of ids) assert.deepEqual(profile.checkpoint().statistics[id],{start:actualStart+offset*60_000,total:totals[id]});
+  };
+  const shifted=p.draft();
+  shifted.legacy.options.clockOffset='15';
+  await p.save(shifted);
+  expectActive(p,15);
+
+  const removed=p.draft();
+  removed.rules=[];
+  removed.legacy.options.clockOffset='-30';
+  await p.save(removed);
+  expectActive(p,-30,[advanced]);
+  const [archived]=p.repo.retiredStatistics();
+  assert.equal(archived.start-archived.clockShift,actualStart);
+  assert.equal(archived.total,totals[native]);
+
+  const restored=p.draft();
+  restored.rules=shifted.rules;
+  await p.save(restored);
+  expectActive(p,-30);
+  const restarted=await profile(config,p.saved);
+  expectActive(restarted,-30);
 });
 
 test('one tab completing a challenge does not authorize a second tab, a context menu, or a locked surface',async()=>{

@@ -301,7 +301,7 @@ export async function connectWebsite(browser,classic) {
     try{await repo.commit({actor,draft,base:repo.revision()});return {saved:true};}catch{return {saved:false};}
   }});
   repo=createRepository({storage:browser.storage.local,live,initial:async()=>migrateLegacy(await classic.initial(),{source:'profile'}),project:classic.project,applyClassic:classic.apply,legacyPolicy:classic.policy,effectiveLegacyOptions:classic.effectiveOptions,readLegacyProfile:classic.readLegacyProfile ?? classic.initial,managedSets:classic.managedSets,managedOptions:Object.keys(classic.managedOptions ?? {}),managedValues:classic.managedOptions,checkDraft:classic.check});
-  await repo.start();await live.start();
+  await repo.start();await live.start(classic.handoffStartup);
   const sync=createSyncTransfer(browser.storage.sync), imported=new Map(), previews=new Map();
   const root=browser.runtime.getURL(''), settings=root+'website/settings.html', advanced=root+'options.html';
   function actorOf(sender){return sender?.tab?.id ?? null;}

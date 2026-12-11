@@ -86,7 +86,7 @@
 	"gateWaitRecheck": { "message": "Gözləmə bitdikdən sonra giriş yenidən yoxlanacaq." },
 	"gateWaitPaused": { "message": "Bütün uyğun vərəqlər bloklanana qədər geri sayım dayandırılıb." },
 	"gateWaitManualContinue": { "message": "Gözləmə bitəndə «Davam et» düyməsini basmağınız istənəcək." },
-	"gateWaitFileContinue": { "message": "Gözləmə bitəndə geri qayıdaraq və ya ünvan sətrindən istifadə edərək faylı yenidən açın." },
+	"gateWaitManualReopen": { "message": "Gözləmə bitəndə geri qayıdaraq və ya ünvan sətrindən istifadə edərək səhifəni yenidən açın." },
 	"gateWaitAutoContinue": { "message": "Gözləmə bitəndə səhifə öz-özünə açılacaq." },
 	"gateWaitFocused": { "message": "Uyğun bloklanmış vərəqlərdən birini aktiv saxlayın. Başqa vərəqə keçmək gözləməni ləğv edir." },
 	"gateWaitUnfocused": { "message": "Başqa vərəqə keçsəniz də, geri sayım davam edəcək." },

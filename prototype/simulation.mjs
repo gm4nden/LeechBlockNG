@@ -661,11 +661,24 @@ function earliestClear(subjects, now, availability, raw, includeLockdown = false
   while (true) {
     let nextPhase = null, blockedUntil = null;
     const grouped = new Map();
-    for (const [site, rules, tab] of subjects) for (const rule of rules) {
+    for (const [site, rules, tabs] of subjects) for (const rule of rules) {
       if (!raw && passwordAdmitted(site, rule)) continue;
-      if (!raw && overridden(site, rule, cursor) && (!rule.classicPolicy || (tab ?
-        classicOverrideForTab(site,rule,tab,cursor) : ![...site.tabs.values()].some(tab=>
-          tab.matched && !tab.countOnly && !tab.admitted && !classicOverrideForTab(site,rule,tab,cursor))))) {
+      if (!raw && tabs) {
+        // A Classic rule can bind as soon as one matching tab no longer has
+        // an admission or override. Permanent admissions contribute no deadline.
+        let starts = Infinity;
+        for (const tab of tabs) {
+          const admission = classicAdmission(tab,rule,cursor) ? tab.legacyVisit.admission.until ?? Infinity : cursor;
+          const override = classicOverrideForTab(site,rule,tab,cursor) ? site.overrideUntil : cursor;
+          starts = Math.min(starts,Math.max(admission,override));
+          if (starts === cursor) break;
+        }
+        if (starts > cursor) {
+          if (starts !== Infinity) nextPhase = minimum(nextPhase,starts);
+          continue;
+        }
+      } else if (!raw && overridden(site, rule, cursor) && (!rule.classicPolicy ||
+        ![...site.tabs.values()].some(tab=>tab.matched && !tab.countOnly && !tab.admitted && !classicOverrideForTab(site,rule,tab,cursor)))) {
         nextPhase = minimum(nextPhase, site.overrideUntil);
         continue;
       }
@@ -1085,15 +1098,16 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     for (const id of siteIds) {
       const site = sites.get(id);
       if (!includeFilters && site.blockAction === 'filter') continue;
-      const tab = site.tabs.get(tabId);
-      const eligible = (rule, tab) => tab?.matched && !tab.countOnly && !tab.admitted &&
-        (!navigationOnly(rule) || navigationOwed(rule,tab));
-      const hardRules = site.rules.filter(rule=>isHardRule(rule) && (!rule.classicPolicy || (tabId == null ?
-        !site.tabs.size || [...site.tabs.values()].some(tab=>eligible(rule,tab)) : eligible(rule,tab))));
+      const classic = site.classicPolicy && site.rules[0];
+      const tabs = classic && (tabId != null || site.tabs.size) ?
+        (tabId == null ? [...site.tabs.values()] : [site.tabs.get(tabId)]).filter(tab=>
+          tab?.matched && !tab.countOnly && (!navigationOnly(classic) || navigationOwed(classic,tab))) : null;
+      if (tabs && !tabs.length) continue;
+      const hardRules = site.rules.filter(isHardRule);
       for (const rule of hardRules) if (rule.budget && !availability.has(rule.id)) {
         availability.set(rule.id, rule.budget.timeForBalance(now, 0, rule.budget.earning(sites)));
       }
-      subjects.push([site, hardRules, tab]);
+      subjects.push([site, hardRules, tabs]);
     }
     return subjects.length ? wallTime(clock, earliestClear(subjects, now, availability, false, true)) : wallTime(clock, now);
   }
@@ -1670,6 +1684,12 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     return true;
   }
 
+  // An allowance already available now is not evidence of exhaustion when
+  // replaying a navigation that predates the first storage read.
+  function protectionBalanceTime(rule, at) {
+    const available = rule.budget?.timeForBalance(now,0,rule.budget.earning(sites));
+    return available === now && at < now ? at : available;
+  }
   function protectsSettings(id, atWall = wallTime(clock,now)) {
     const rule = ruleById.get(id);
     if (!rule?.enabled) return false;
@@ -1679,20 +1699,20 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       const site = sites.get(siteId);
       if (rule.classicPolicy && (site.minBlockUntil > at || site.lockdownUntil > at)) return true;
       if (!rule.classicPolicy && site.localLockdownUntil > at) return true;
-      const earning = rule.budget?.earning(sites);
-      const available = rule.budget?.timeForBalance(now,0,earning);
+      const available = protectionBalanceTime(rule,at);
       const exhausted = Boolean(rule.budget && !site.accountingSuspended && (available == null || available > at));
       if (rule.kind === 'repeat' || rule.kind === 'entry' && !rule.classicPolicy) return false;
       return scheduleAt(bindingSchedule(rule,exhausted),at,rule.clock);
     });
   }
 
-  function protectionEnd(id) {
+  function protectionEnd(id, atWall = wallTime(clock,now)) {
     const rule = ruleById.get(id);
-    if (!rule?.enabled) return wallTime(clock,now);
+    if (!rule?.enabled) return atWall;
+    const at = elapsedTime(clock,atWall);
     const available = new Map();
-    if (rule.budget) available.set(rule.id,rule.budget.timeForBalance(now,0,rule.budget.earning(sites)));
-    return wallTime(clock,earliestClear(rule.members.map(siteId=>[sites.get(siteId),[rule]]),now,available,true,true));
+    if (rule.budget) available.set(rule.id,protectionBalanceTime(rule,at));
+    return wallTime(clock,earliestClear(rule.members.map(siteId=>[sites.get(siteId),[rule]]),at,available,true,true));
   }
 
   function restartStatistics(ids) {
@@ -1813,26 +1833,42 @@ export function simulate(config, {start, seeds = {}, checkpoint, actions = [], v
   const previewClosures = visitSite == null ? null : new Map();
   const waitPriority = {click:0,waiting:1,continue:2};
   const ordered = [...config.sites].sort((a,b)=>(a.classicPolicy?.set ?? Infinity)-(b.classicPolicy?.set ?? Infinity));
+  function visitFor(views, id) {
+    const closed = previewClosures.get(id);
+    if (closed) return {id:closed.site.id,state:'closed',profiles:[closed.site.id],waitSeconds:null,gate:null,passwordSites:[]};
+    const profiles = [], passwords = [];
+    let primary, waitSeconds = 0, repeat = false;
+    for (const site of ordered) {
+      const view = views[site.id], tab = view.tabs.find(t=>t.id===id);
+      if (!tab?.matched) continue;
+      profiles.push(site.id);
+      const response = site.classicPolicy ? tab.response : view.response;
+      const rank = effectRank(site,response,tab.state);
+      if (rank === 5) {
+        waitSeconds = Math.max(waitSeconds,tab.waitSeconds);
+        repeat ||= tab.gate === 'repeat';
+      }
+      if (tab.state === 'blocked' && (tab.passwordAvailable ?? view.passwordAvailable)) passwords.push(site.id);
+      if (rank < (primary?.rank ?? Infinity) || rank===5 && primary?.rank===5 && waitPriority[tab.state] < waitPriority[primary.state])
+        primary = {id:site.id,rank,state:tab.state,action:response?.action,gate:tab.gate};
+    }
+    const siteId = primary?.id ?? (profiles.includes(visitSite) ? visitSite : profiles[0] ?? visitSite);
+    return {id:siteId,state:primary?.state ?? views[siteId]?.tabs.find(tab=>tab.id===id)?.state ?? 'closed',profiles,
+      waitSeconds:primary?.rank === 5 ? waitSeconds : null,
+      gate:primary?.rank === 5 ? repeat ? 'repeat' : primary.gate : null,
+      passwordSites:primary?.action === 'password' || primary?.action === 'block' ? passwords : []};
+  }
   function record(row) {
     if (previewClosures) {
-      const matched = [];
-      let primary;
-      const closed = previewClosures.get('main');
-      for (const site of ordered) {
-        const view = row.sites[site.id], tab = view.tabs.find(t=>t.id==='main');
-        if (!tab?.matched) continue;
-        matched.push(site.id);
-        const response = site.classicPolicy ? tab.response : view.response;
-        const rank = effectRank(site,response,tab.state);
-        if (rank < (primary?.rank ?? Infinity) || rank===5 && primary?.rank===5 && waitPriority[tab.state] < waitPriority[primary.state])
-          primary = {id:site.id,rank,state:tab.state};
-      }
-      if (closed) primary = {id:closed.site.id,state:'closed'};
-      primary ??= {id:matched.includes(visitSite) ? visitSite : matched[0] ?? (row.sites[visitSite] ? visitSite : null)};
-      const profiles = closed ? [primary.id] : matched;
-      const blocked = closed || primary.state === 'blocked';
-      row.visit = {id:primary.id,state:primary.state ?? row.sites[primary.id]?.tabs.find(tab=>tab.id==='main')?.state ?? 'closed',profiles,
-        nextTime:blocked ? engine.nextAccessTime(profiles,{includeFilters:true,...(!closed && {tabId:'main'})}) : null};
+      const visit = visitFor(row.sites,'main');
+      const closed = previewClosures.has('main');
+      const blocked = closed || visit.state === 'blocked';
+      const scope = closed ? {} : {tabId:'main'};
+      visit.nextTime = !blocked ? null : row.sites[visit.id].blockAction === 'filter' ? row.time :
+        engine.nextAccessTime(visit.profiles,scope);
+      visit.unfilteredTime = blocked && visit.profiles.some(id=>row.sites[id].blockAction === 'filter') ?
+        engine.nextAccessTime(visit.profiles,{...scope,includeFilters:true}) : visit.nextTime;
+      row.visit = visit;
     }
     timeline.push(row);
   }
@@ -1874,18 +1910,16 @@ export function simulate(config, {start, seeds = {}, checkpoint, actions = [], v
       engine.applyAll(batch,[...physicalTabs.values()]);
       for (const tab of physicalTabs.values()) tab.navigate = false;
     } else if (['click','continue','password'].includes(action.type)) {
-      const {sites:views,visit} = timeline.at(-1);
+      const row = timeline.at(-1);
+      const visit = id === 'main' ? row.visit : visitFor(row.sites,id);
       const expected = {click:'click',continue:'continue',password:'blocked'}[action.type];
-      if (id === 'main' && visit.state !== expected) continue;
+      if (visit.state !== expected) continue;
       // Sample eligibility before changing any profile, just like a single
       // submission on the installed gate. One proof may admit several profiles.
-      const candidates = ordered.filter(site=>{
-        const tab = views[site.id].tabs.find(t=>t.id===id);
-        return tab?.matched && (action.type==='password' ?
-          tab.state === 'blocked' && (site.classicPolicy ? tab.passwordAvailable : views[site.id].passwordAvailable) : tab.state===expected);
-      });
-      for (const site of candidates) {
-        engine.apply({...action,site:site.id,tab:id,classicVerified:action.classicVerifiedSites?.includes(site.id) === true});
+      const candidates = action.type === 'password' ? visit.passwordSites : visit.profiles.filter(siteId=>
+        row.sites[siteId].tabs.find(tab=>tab.id===id)?.state === expected);
+      for (const siteId of candidates) {
+        engine.apply({...action,site:siteId,tab:id,classicVerified:action.classicVerifiedSites?.includes(siteId) === true});
       }
     } else if (action.type === 'advance' || action.type === 'suspend' || action.type === 'resume' || config.sites.some(site=>site.id===action.site)) engine.apply(action);
   }

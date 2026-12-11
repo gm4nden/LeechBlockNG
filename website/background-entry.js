@@ -2,7 +2,7 @@
  * Runtime counters and blocking decisions come only from the website engine. */
 let websiteStartup;
 function websiteService() {
-  return websiteStartup ??= bootWebsite().catch(error=>{websiteStartup=null;warn('Cannot initialize website settings: '+error);throw error;});
+  return websiteStartup ??= bootWebsite().catch(error=>{startupEvents.length=0;websiteStartup=null;warn('Cannot initialize website settings: '+error);throw error;});
 }
 async function bootWebsite() {
   const {connectWebsite}=await import(browser.runtime.getURL('website/service.mjs'));
@@ -210,7 +210,7 @@ async function bootWebsite() {
   // Until schema 1 is retired the physical ledger still uses the previous
   // timer IDs and clock. Do not sample it through the new policy overlay.
   const priorPhysical=local.websiteSettingsV1?.schema===1 ? {...local.websiteSettingsV1.workspace?.config?.legacy?.options,...raw} : physical;
-  const api=await connectWebsite(browser,{initial:()=>Object.keys(raw).length?initial:{},readLegacyProfile:()=>priorPhysical,options,compile,apply,policy,effectiveOptions,authoredOptions:normalized,stageHosted,previewPolicy,managedRevision:()=>managedRevision,check,project,managedSets,managedOptions:managed,prepareHosted:prepareHostedLists,statisticsView});
+  const api=await connectWebsite(browser,{initial:()=>Object.keys(raw).length?initial:{},readLegacyProfile:()=>priorPhysical,options,compile,apply,policy,effectiveOptions,authoredOptions:normalized,stageHosted,previewPolicy,managedRevision:()=>managedRevision,check,project,managedSets,managedOptions:managed,prepareHosted:prepareHostedLists,statisticsView,handoffStartup});
   gWebsite=api;refreshMenus();loadSiteLists();return api;
 }
 
@@ -225,4 +225,45 @@ const wakeForTab = () => { if (!gWebsite) startWebsite(); };
 browser.webNavigation.onCommitted.addListener(wakeForTab);
 browser.tabs.onActivated.addListener(wakeForTab);
 browser.tabs.onUpdated.addListener(wakeForTab);
+
+// Discovery must distinguish the commit that woke Firefox from an already
+// open document. Hand off the commit and subsequent route/scope changes in
+// delivery order; the scan remains authoritative for which tabs still exist.
+const startupEvents=[], startupListeners=[];
+let tabScopeRevision=0, windowFocusRevision=0;
+const {tabs,windows,webNavigation}=browser;
+for(const source of [webNavigation.onCommitted,webNavigation.onHistoryStateUpdated,webNavigation.onReferenceFragmentUpdated,
+    tabs.onActivated,tabs.onAttached,tabs.onDetached,tabs.onRemoved,tabs.onReplaced,windows?.onFocusChanged]) {
+  if(!source) continue;
+  const capture=(...args)=>{
+    const [detail]=args;
+    if(detail?.frameId!=null && detail.frameId!==0) return;
+    if(source===webNavigation.onCommitted) {
+      const early={at:Date.now()}, scope=tabScopeRevision, focus=windowFocusRevision;
+      tabs.get?.(detail.tabId).then(tab=>{
+        if(scope===tabScopeRevision) early.sample={windowId:tab.windowId,active:tab.active};
+      },()=>{});
+      windows?.getLastFocused?.().then(window=>{
+        if(focus===windowFocusRevision) {
+          early.focusSample=window.focused ? window.id : -1;
+          early.lastFocusSample=window.id;
+        }
+      },()=>{});
+      args.push(early);
+    } else if(source===windows?.onFocusChanged) windowFocusRevision++;
+    else if(source===tabs.onActivated || source===tabs.onAttached || source===tabs.onDetached) tabScopeRevision++;
+    startupEvents.push([source,args]);
+  };
+  source.addListener(capture);
+  startupListeners.push([source,capture]);
+}
+function handoffStartup(listeners) {
+  for(const [source,capture] of startupListeners) source.removeListener(capture);
+  startupListeners.length=0;
+  if(startupEvents.length) {
+    const handlers=new Map(listeners);
+    for(const [source,args] of startupEvents) handlers.get(source)(...args);
+    startupEvents.length=0;
+  }
+}
 startWebsite();

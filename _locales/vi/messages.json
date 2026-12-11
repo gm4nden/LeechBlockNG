@@ -80,7 +80,7 @@
     "gateWaitRecheck": { "message": "Quyền truy cập sẽ được kiểm tra khi hết thời gian chờ." },
     "gateWaitPaused": { "message": "Tạm dừng đếm ngược cho đến khi tất cả các thẻ liên quan bị chặn." },
     "gateWaitManualContinue": { "message": "Khi hết thời gian chờ, bạn sẽ được yêu cầu nhấn Tiếp tục." },
-    "gateWaitFileContinue": { "message": "Khi hết thời gian chờ, hãy tự mở lại tệp bằng nút Quay lại hoặc thanh địa chỉ." },
+    "gateWaitManualReopen": { "message": "Khi hết thời gian chờ, hãy tự mở lại trang bằng nút Quay lại hoặc thanh địa chỉ." },
     "gateWaitAutoContinue": { "message": "Trang sẽ tự mở lại khi hết thời gian chờ." },
     "gateWaitFocused": { "message": "Hãy giữ một thẻ bị chặn đang được chọn. Nếu rời khỏi thẻ đó, thời gian chờ sẽ bị hủy." },
     "gateWaitUnfocused": { "message": "Đồng hồ vẫn chạy ngay cả khi bạn chuyển thẻ." },

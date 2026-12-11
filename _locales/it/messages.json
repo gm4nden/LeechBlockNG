@@ -81,7 +81,7 @@
 	"gateWaitRecheck": { "message": "L’accesso verrà verificato al termine dell’attesa." },
 	"gateWaitPaused": { "message": "Il conto alla rovescia è in pausa finché tutte le schede interessate non saranno bloccate." },
 	"gateWaitManualContinue": { "message": "Al termine dell’attesa ti verrà chiesto di premere Continua." },
-	"gateWaitFileContinue": { "message": "Al termine dell’attesa, riapri il file con Indietro o dalla barra degli indirizzi." },
+	"gateWaitManualReopen": { "message": "Al termine dell’attesa, riapri la pagina usando Indietro o la barra degli indirizzi." },
 	"gateWaitAutoContinue": { "message": "La pagina si riaprirà automaticamente al termine dell’attesa." },
 	"gateWaitFocused": { "message": "Tieni in primo piano una delle schede bloccate. Se passi a un’altra scheda, l’attesa sarà annullata." },
 	"gateWaitUnfocused": { "message": "Il timer continua anche se passi a un’altra scheda." },

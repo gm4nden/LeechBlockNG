@@ -86,7 +86,7 @@
     "gateWaitRecheck": { "message": "等待结束后将检查访问权限。" },
     "gateWaitPaused": { "message": "倒计时已暂停，直到所有相关标签页都被阻止访问。" },
     "gateWaitManualContinue": { "message": "等待结束后，系统会提示你点击“继续”。" },
-    "gateWaitFileContinue": { "message": "等待结束后，请使用后退按钮或地址栏自行重新打开文件。" },
+    "gateWaitManualReopen": { "message": "等待结束后，请使用后退按钮或地址栏自行重新打开页面。" },
     "gateWaitAutoContinue": { "message": "等待结束后，页面将自动返回。" },
     "gateWaitFocused": { "message": "请保持一个相关的受阻标签页处于焦点状态。离开将取消此次等待。" },
     "gateWaitUnfocused": { "message": "即使切换标签页，倒计时也会继续。" },
