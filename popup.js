@@ -7,15 +7,12 @@ const SUPPORT_URL = "https://www.proginosko.com/leechblock/support/";
 // Initialize page
 //
 function initializePage() {
-	browser.storage.local.get("sync").then(onGotSync);
+	browser.runtime.sendMessage({ type: "tool-options" }).then(onGot, error => console.warn(error.message));
+	const protection=document.createElement("p");protection.setAttribute("role","status");
+	document.getElementById("button-container").before(protection);
+	const update=()=>browser.runtime.sendMessage({type:"website-settings",op:"toolbar-status"}).then(s=>{protection.textContent=s.label;},e=>{protection.textContent=e.message;});
+	update();window.setInterval(update,1000);
 
-	function onGotSync(options) {
-		if (options["sync"]) {
-			browser.storage.sync.get("theme").then(onGot);
-		} else {
-			browser.storage.local.get("theme").then(onGot);
-		}
-	}
 
 	function onGot(options) {
 		let theme = options["theme"];
@@ -29,7 +26,7 @@ function initializePage() {
 // Open options page
 //
 function openOptions() {
-	openExtensionPage("options.html");
+	openExtensionPage("website/settings.html");
 }
 
 // Open lockdown page
@@ -92,9 +89,7 @@ function cancelOverride() {
 		type: "override",
 		endTime: 0
 	};
-	browser.runtime.sendMessage(message);
-
-	window.close();
+	browser.runtime.sendMessage(message).then(() => window.close(), error => window.alert(error.message));
 }
 
 // Reset rollover time
@@ -103,9 +98,7 @@ function resetRollover() {
 	let message = {
 		type: "reset-rollover",
 	};
-	browser.runtime.sendMessage(message);
-
-	window.close();
+	browser.runtime.sendMessage(message).then(() => window.close(), error => window.alert(error.message));
 }
 
 // Discard remaining time
@@ -114,9 +107,7 @@ function discardTime() {
 	let message = {
 		type: "discard-time",
 	};
-	browser.runtime.sendMessage(message);
-
-	window.close();
+	browser.runtime.sendMessage(message).then(() => window.close(), error => window.alert(error.message));
 }
 
 // Open online support page

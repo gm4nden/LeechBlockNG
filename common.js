@@ -99,7 +99,7 @@ const GENERAL_OPTIONS = {
 	// def: default value, id: form element identifier (see options.html)
 	simplified: { type: "boolean", def: true, id: null }, // default: show simplified options
 	numSets: { type: "string", def: "6", id: "numSets" }, // default: 6 block sets
-	sync: { type: "boolean", def: false, id: "syncStorage" }, // default: use local storage
+	sync: { type: "boolean", def: false, id: null }, // retained for pre-redesign profiles
 	theme: { type: "string", def: "", id: "theme" }, // default: light theme
 	customStyle: { type: "string", def: "", id: "customStyle" }, // default: no custom style
 	oa: { type: "string", def: "0", id: "optionsAccess" }, // default: no password or code
@@ -136,7 +136,7 @@ const GENERAL_OPTIONS = {
 	allowLBWebsite: { type: "boolean", def: true, id: "allowLBWebsite" }, // default: enabled
 	diagMode: { type: "boolean", def: false, id: "diagMode" }, // default: disabled
 	exportPasswords: { type: "boolean", def: false, id: "exportPasswords" }, // default: disabled
-	autoExportSync: { type: "boolean", def: true, id: "autoExportSync" }, // default: enabled
+	autoExportSync: { type: "boolean", def: true, id: null }, // historical backup preference, not an active control
 	lockdownHours: { type: "string", def: "", id: null }, // default: blank
 	lockdownMins: { type: "string", def: "", id: null }, // default: blank
 };
@@ -153,7 +153,7 @@ function listObjectProperties(obj, name) {
 
 // Clean options (check types and set default values where needed)
 //
-function cleanOptions(options) {
+function cleanOptions(options, managedTimerSlots) {
 	// Capture legacy presentation before filling defaults. Explicit per-set values win.
 	let hasLegacyPresentation = options.timerVisible !== undefined
 			|| options.timerSize !== undefined || options.timerLocation !== undefined;
@@ -213,7 +213,9 @@ function cleanOptions(options) {
 		}
 	}
 
-	let timerIds = new Set();
+	// Managed and authored timers have distinct accounting owners even when
+	// policy happens to specify an existing authored UUID.
+	const authoredIds = new Set(), managedIds = managedTimerSlots?.size ? new Set() : authoredIds;
 	for (let set = 1; set <= numSets; set++) {
 		for (let [name, pattern] of [["timerSize", /^[0-3]$/], ["timerAnchor", /^[0-8]$/]]) {
 			if (!pattern.test(options[`${name}${set}`])) {
@@ -227,6 +229,7 @@ function cleanOptions(options) {
 				options[`${name}${set}`] = String(Number(options[`${name}${set}`]));
 			}
 		}
+		const timerIds = managedTimerSlots?.has(set) ? managedIds : authoredIds;
 		let id = options[`timerId${set}`];
 		if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)
 				|| timerIds.has(id.toLowerCase())) {
@@ -443,6 +446,11 @@ function checkPosNegIntFormat(value) {
 //
 function checkPosNumberFormat(value) {
   return (value == "") || /^(0\.\d+|[1-9]\d*(\.\d+)?)$/.test(value);
+}
+
+// Older Classic settings accepted this spelling as a nonempty time limit.
+function isLegacyZeroLimit(value) {
+	return /^0\.0+$/.test(value);
 }
 
 // Check blocking page URL format
@@ -687,3 +695,11 @@ function hashCode32(str) {
 function getTimestampSuffix() {
 	return new Date().toISOString().substring(0, 19).replaceAll(":", "-");
 }
+
+// Pure legacy primitives are also used by the website migration. Keep the
+// original compiler and option definitions as the source of truth.
+globalThis.LeechBlockLegacy = {
+	PER_SET_OPTIONS, GENERAL_OPTIONS, MAX_SETS, PARSE_URL, LEECHBLOCK_URL,
+	getRegExpSites, getTimePeriodStart, getMinPeriods, cleanTimePeriods,
+	decodeDays, checkTimerOffsetFormat, isLegacyZeroLimit, updateRolloverTime, cleanOptions
+};

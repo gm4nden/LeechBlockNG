@@ -7,25 +7,24 @@ function warn(message) { console.warn("[LBNG] " + message); }
 
 function getElement(id) { return document.getElementById(id); }
 
-var gStorage = browser.storage.local;
 
 var gFormHTML;
-var gNumSets;
-var gClockOffset;
+var gRules = [];
+var gActivating = false;
 
 // Initialize form (with specified number of block sets)
 //
-function initForm(numSets) {
-	//log("initForm: " + numSets);
+function initForm(rules) {
 
 	// Reset form to original HTML
 	$("#form").html(gFormHTML);
 
-	gNumSets = +numSets;
+	gRules = rules;
 
 	// Use HTML for first check box to create other check boxes
 	let blockSetHTML = $("#blockSets").html();
-	for (let set = 2; set <= gNumSets; set++) {
+	if (!rules.length) $("#blockSets").empty();
+	for (let set = 2; set <= rules.length; set++) {
 		let nextSetHTML = blockSetHTML
 				.replace(/(Block Set) 1/g, `$1 ${set}`)
 				.replace(/(id|for)="(\w+)1"/g, `$1="$2${set}"`);
@@ -42,51 +41,20 @@ function initForm(numSets) {
 // Refresh page
 //
 function refreshPage() {
-	//log("refreshPage");
-
+	if (gActivating) return;
 	$("#form").hide();
+	browser.runtime.sendMessage({ type: "tool-options" }).then(onGot, onError);
 
-	browser.storage.local.get("sync").then(onGotSync, onError);
-
-	function onGotSync(options) {
-		gStorage = options["sync"]
-				? browser.storage.sync
-				: browser.storage.local;
-
-		gStorage.get().then(onGot, onError);
-	}
-
-	function onGot(options) {
-		cleanOptions(options);
+	function onGot({ theme, hours, mins, rules }) {
 
 		// Initialize form
-		initForm(options["numSets"]);
-
-		setTheme(options["theme"]);
-
-		gClockOffset = options["clockOffset"];
-
-		let lockdownHours = options["lockdownHours"];
-		if (lockdownHours > 0) {
-			getElement("hours").value = lockdownHours;
-		}
-
-		let lockdownMins = options["lockdownMins"];
-		if (lockdownMins > 0) {
-			getElement("mins").value = lockdownMins;
-		}
-
-		for (let set = 1; set <= gNumSets; set++) {
-			let lockdown = options[`lockdown${set}`];
-			if (lockdown) {
-				getElement(`blockSet${set}`).checked = lockdown;
-			}
-
-			// Append custom set name to check box label (if specified)
-			let setName = options[`setName${set}`];
-			if (setName) {
-				getElement(`blockSetLabel${set}`).innerText += ` (${setName})`;
-			}
+		initForm(rules);
+		setTheme(theme);
+		getElement("hours").value = hours ?? "";
+		getElement("mins").value = mins ?? "";
+		for (let i = 0; i < rules.length; i++) {
+			getElement(`blockSet${i + 1}`).checked = rules[i].selected;
+			getElement(`blockSetLabel${i + 1}`).textContent = rules[i].name;
 		}
 
 		$("#form").show();
@@ -100,55 +68,34 @@ function refreshPage() {
 
 // Handle activate button click
 //
-function onActivate() {
-	//log("onActivate");
+async function onActivate() {
+	if (gActivating) return;
 
 	// Get lockdown duration
 	let hours = getElement("hours").value;
 	let mins = getElement("mins").value;
 	let duration = hours * 3600 + mins * 60;
 
-	if (!duration || duration < 0) {
+	if (!Number.isFinite(duration) || duration <= 0 || +hours < 0 || +mins < 0) {
 		$("#alertNoDuration").dialog("open");
 		return;
 	}
 
-	// Calculate end time for lockdown
-	let endTime = Math.floor(Date.now() / 1000) + (gClockOffset * 60) + duration;
-
-	// Request lockdown for each selected set
-	let noneSelected = true;
-	for (let set = 1; set <= gNumSets; set++) {
-		let selected = getElement(`blockSet${set}`).checked;
-		if (selected) {
-			noneSelected = false;
-			let message = {
-				type: "lockdown",
-				endTime: endTime,
-				set: set
-			};
-			// Request lockdown for this set
-			browser.runtime.sendMessage(message);
-		}
-	}
-
-	if (noneSelected) {
+	const ids = gRules.filter((rule, i) => getElement(`blockSet${i + 1}`).checked).map(rule => rule.id);
+	if (!ids.length) {
 		$("#alertNoSets").dialog("open");
 		return;
 	}
-
-	// Save options for next time
-	let options = {};
-	options["lockdownHours"] = hours;
-	options["lockdownMins"] = mins;
-	for (let set = 1; set <= gNumSets; set++) {
-		options[`lockdown${set}`] = getElement(`blockSet${set}`).checked;
+	gActivating = true;
+	$("#activate").button("disable");
+	try {
+		await browser.runtime.sendMessage({ type: "lockdown", until: Date.now() + duration * 1000, ids, hours, mins });
+		$("#form").hide({ effect: "fade", complete: closePage });
+	} catch (error) {
+		gActivating = false;
+		$("#activate").button("enable");
+		window.alert(error.message);
 	}
-	gStorage.set(options).catch(
-		function (error) { warn("Cannot set options: " + error); }
-	);
-
-	$("#form").hide({ effect: "fade", complete: closePage });
 }
 
 // Handle cancel button click

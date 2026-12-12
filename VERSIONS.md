@@ -1,3 +1,8 @@
+# Unreleased (private build)
+* Website restrictions and advanced block sets now use the same blocker. Classic backups and the advanced settings form remain supported. Updating an existing profile keeps its usage and active lockdowns; importing a settings file does not import usage.
+* Pause playback as soon as a limit redirects a page, even if the destination loads slowly. Keep pending background waits when selecting the interrupted tab.
+* History asks for a replacement password when restoring a deleted Advanced set that needs one. Preview distinguishes pages that spend an allowance from pages that will be blocked.
+
 # Version 1.8.4 (private build)
 * Require Firefox 142 or newer on desktop and Android to match the privacy declaration and optional-permission API support. Keep the private add-on ID introduced in 1.8.3.
 

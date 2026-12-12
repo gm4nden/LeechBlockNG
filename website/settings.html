@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en" data-settings="extension">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LeechBlock · Settings</title>
+<link rel="icon" href="../prototype/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../prototype/style.css"><link rel="stylesheet" href="../prototype/editor.css"><link rel="stylesheet" href="../prototype/preview.css"><link rel="stylesheet" href="../prototype/components.css">
+<link rel="stylesheet" href="../prototype/window-planner.css"><link rel="stylesheet" href="../prototype/window-timeline.css">
+</head>
+<body>
+<a class="skip" href="#view-title">Skip to selected view</a>
+<header class="mast"><div class="mast-inner"><strong>LeechBlock</strong><span>Settings</span></div></header>
+<div class="layout">
+<aside><button type="button" id="browse" aria-controls="sidebar" aria-expanded="false">Browse settings</button><nav aria-label="Settings navigation" id="sidebar"></nav></aside>
+<main>
+<section class="clock" aria-label="Editing window status"><div class="clockface"><strong id="window-status">Loading…</strong><span>Local time: <span id="clock-now"></span></span><button type="button" id="settings-access" hidden>Unlock settings</button></div></section>
+<div id="workspace" hidden><header class="viewhead"><h1 tabindex="-1" id="view-title"></h1><button type="button" id="domains" aria-haspopup="dialog" hidden></button></header>
+<div class="toolbar"><nav class="sections" aria-label="Current view" id="sections"></nav><div class="savebar" id="draft-bar" hidden><div><span id="draft-status"></span><small id="draft-caption"></small></div><div class="actions"><button type="button" id="discard">Discard draft</button><button type="button" class="primary" id="save">Save changes</button></div></div></div>
+<div role="status" aria-live="polite" id="notice"></div><div id="content"></div>
+</div><noscript>Enable JavaScript to configure LeechBlock.</noscript></main></div>
+<dialog id="confirm" data-slot="dialog-content" aria-labelledby="dialog-title"><form method="dialog"><h2 id="dialog-title" data-slot="dialog-title"></h2><div id="dialog-body"></div><footer data-slot="dialog-footer"><button type="button" value="cancel" autofocus>Cancel</button><button value="ok" class="primary" id="dialog-accept">Confirm</button></footer></form></dialog>
+<script type="module" src="settings.mjs"></script></body></html>

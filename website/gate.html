@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LeechBlock</title>
+  <link rel="stylesheet" href="gate.css">
+  <style id="customStyle"></style>
+  <script type="module" src="gate.mjs"></script>
+</head>
+<body>
+  <main>
+    <p class="brand" data-message="Brand"></p>
+    <div id="lbWarningMsgDiv"><h1 id="title"></h1></div>
+    <p id="target" class="address"></p>
+    <p id="reason" role="status" aria-live="polite"></p>
+    <p id="custom-message" hidden></p>
+    <p id="keyword" hidden></p>
+    <p class="hint" id="retry" hidden></p>
+    <p id="clock" class="clock" hidden></p>
+    <section id="blocks" hidden aria-labelledby="blocks-title">
+      <h2 id="blocks-title"></h2>
+      <ul id="bindings"></ul>
+    </section>
+    <section id="balances" hidden aria-labelledby="balances-title">
+      <h2 id="balances-title" data-message="Allowances"></h2>
+      <dl id="budgets"></dl>
+    </section>
+    <div id="actions" class="actions">
+      <button type="button" id="primary" hidden></button>
+      <button type="button" id="close"></button>
+    </div>
+    <form id="password" hidden>
+      <label for="password-input" data-message="PasswordLabel"></label>
+      <div class="actions">
+        <input id="password-input" type="password" autocomplete="off">
+        <button type="submit" data-message="PasswordSubmit"></button>
+      </div>
+    </form>
+    <p id="notice" role="alert"></p>
+    <p class="hint" id="hint"></p>
+  </main>
+</body>
+</html>

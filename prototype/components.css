@@ -1,0 +1,88 @@
+/* Native DOM adaptations of shadcn/ui (base-nova NativeSelect and Dialog)
+   and AppleCN (Switch and horizontal Stepper). No client-side registry access.
+   MIT License
+   Copyright (c) 2023 shadcn
+   Copyright (c) 2026 Neoptolemos Kyriakou
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE. */
+
+/* AppleCN macOS switch geometry and web stepper geometry. */
+:root {
+  --switch-width: 54px;
+  --switch-height: 24px;
+  --switch-thumb-width: 31px;
+  --switch-thumb-height: 20px;
+  --switch-inset: 2px;
+  --stepper-width: 64px;
+  --stepper-height: 28px;
+  --stepper-radius: 6px;
+}
+[data-slot=switch] { display: inline-grid; position: relative; width: var(--switch-width); height: var(--switch-height); flex: none; vertical-align: middle; }
+[data-slot=switch] > input { appearance: none; width: 100%; height: 100%; margin: 0; border: 1px solid var(--control); border-radius: 999px; background: var(--hover); cursor: pointer; }
+[data-slot=switch] > input:checked { background: var(--ink); border-color: var(--ink); }
+[data-slot=switch-thumb] { pointer-events: none; position: absolute; inset-inline-start: var(--switch-inset); top: var(--switch-inset); width: var(--switch-thumb-width); height: var(--switch-thumb-height); border-radius: 999px; background: var(--muted); }
+input:checked + [data-slot=switch-thumb] { inset-inline-start: calc(100% - var(--switch-thumb-width) - var(--switch-inset)); background: var(--bg); }
+[data-slot=switch]:has(:disabled) { opacity: .55; }
+[data-slot=switch] > input:disabled { cursor: not-allowed; }
+@media (prefers-reduced-motion: no-preference) {
+  [data-slot=switch-thumb] { transition: inset-inline-start 110ms ease-out; }
+}
+[data-slot=stepper] { display: inline-flex; align-items: stretch; position: relative; width: var(--stepper-width); min-height: var(--stepper-height); border-radius: var(--stepper-radius); background: var(--hover); }
+[data-slot=stepper]::after { content: ''; position: absolute; inset: 6px auto 6px 50%; border-left: 1px solid var(--control); pointer-events: none; }
+[data-slot=stepper] > button { flex: 1; min-width: 0; min-height: inherit; padding: 0; border: 0; border-radius: inherit; font: 500 1.05rem/1 system-ui, sans-serif; background: transparent; }
+[data-slot=stepper] > button:enabled:hover { background: var(--line); }
+[data-slot=stepper] > button:enabled:active { background: var(--control); }
+[data-slot=stepper] > button:disabled { opacity: .45; }
+
+#domains::after, .ed-expander::after, .ed-fact > summary > :last-child::after, [data-slot=native-select-wrapper]::after {
+  content: '';
+  box-sizing: border-box;
+  width: .65rem;
+  height: .65rem;
+  border: solid var(--ink);
+  border-width: 0 2.5px 2.5px 0;
+  pointer-events: none;
+}
+
+/* NativeSelect keeps the OS picker; the wrapper only supplies its chevron. */
+[data-slot=native-select-wrapper] { position: relative; display: inline-grid; width: fit-content; max-width: 100%; }
+[data-slot=native-select-wrapper]::after { position: absolute; inset-inline-end: .85rem; top: 50%; transform: translateY(-70%) rotate(45deg); }
+[data-slot=native-select-wrapper]:has(select:disabled)::after { border-color: var(--muted); }
+[data-slot=native-select-wrapper] > select { appearance: none; width: 100%; font-size: .88rem; padding: .35rem 2.15rem .35rem .7rem; border-radius: .45rem; border-color: var(--control); background: var(--surface); cursor: pointer; }
+[data-slot=native-select-wrapper] > select:enabled:hover { background: var(--hover); }
+[data-slot=native-select-wrapper] > select:disabled { cursor: not-allowed; }
+label > [data-slot=native-select-wrapper] { display: grid; margin-top: .25rem; }
+
+/* Keep the native modal's focus trap, Escape dismissal and focus restoration. */
+[data-slot=dialog-content] { background: var(--surface); color: var(--ink); border: 1px solid var(--control); border-radius: .75rem; width: min(26rem,calc(100% - 2rem)); max-height: 88vh; padding: 0; }
+[data-slot=dialog-content]::backdrop { background: rgb(0 0 0 / .65); }
+[data-slot=dialog-content] form { padding: 1.25rem; font-size: .92rem; }
+[data-slot=dialog-title] { margin: 0 0 .65rem; }
+[data-slot=dialog-footer] { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; background: var(--bg); border-top: 1px solid var(--line); padding: 1rem 1.25rem; margin: 1.25rem -1.25rem -1.25rem; }
+[data-slot=dialog-footer] button { border-radius: .4rem; }
+@media (max-width: 28rem) {
+  [data-slot=dialog-footer] { flex-direction: column-reverse; }
+}
+@media (forced-colors: active) {
+  [data-slot=switch] > input { appearance: auto; }
+  [data-slot=switch] { width: 1.2rem; height: 1.2rem; }
+  [data-slot=switch-thumb], [data-slot=native-select-wrapper]::after { display: none; }
+  [data-slot=native-select-wrapper] > select { appearance: auto; padding-inline-end: .5rem; }
+  [data-slot=stepper] > button { border: 1px solid ButtonText; }
+}

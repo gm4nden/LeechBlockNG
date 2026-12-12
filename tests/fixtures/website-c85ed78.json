@@ -1,0 +1,741 @@
+{
+  "file": {
+    "format": "leechblock-website-settings",
+    "version": 1,
+    "config": {
+      "sites": [
+        {
+          "patterns": [
+            "navigate.example",
+            "website-edited.example"
+          ],
+          "exceptions": [],
+          "basis": "focused",
+          "legacyMatch": true,
+          "matchSubdomains": false,
+          "ignoreHash": true,
+          "legacyAllowLBWebsite": true,
+          "warningSeconds": 90,
+          "id": "legacy-site-9715959b-3692c755",
+          "name": "Navigation website"
+        },
+        {
+          "patterns": [
+            "scheduled.example"
+          ],
+          "exceptions": [],
+          "basis": "focused",
+          "legacyMatch": true,
+          "matchSubdomains": false,
+          "ignoreHash": true,
+          "legacyAllowLBWebsite": true,
+          "warningSeconds": 60,
+          "id": "legacy-site-39103b89-978465c3",
+          "name": "Scheduled"
+        },
+        {
+          "patterns": [
+            "budget.example"
+          ],
+          "exceptions": [],
+          "basis": "focused",
+          "legacyMatch": true,
+          "matchSubdomains": false,
+          "ignoreHash": true,
+          "legacyAllowLBWebsite": true,
+          "warningSeconds": 60,
+          "id": "legacy-site-614edf45-9d08c383",
+          "name": "Budget"
+        },
+        {
+          "patterns": [
+            "removed.example"
+          ],
+          "exceptions": [],
+          "basis": "focused",
+          "legacyMatch": true,
+          "matchSubdomains": false,
+          "ignoreHash": true,
+          "legacyAllowLBWebsite": true,
+          "warningSeconds": 60,
+          "id": "legacy-site-d282fcc6-24ee2484",
+          "name": "Removed"
+        },
+        {
+          "id": "native-site",
+          "name": "Native site",
+          "patterns": [
+            "native.example"
+          ],
+          "exceptions": [],
+          "basis": "open"
+        }
+      ],
+      "rules": [
+        {
+          "id": "legacy-rule-a0000000-0000-4000-8000-000000000001",
+          "name": "Website-edited navigation delay",
+          "legacySet": 1,
+          "enabled": true,
+          "members": [
+            "legacy-site-9715959b-3692c755"
+          ],
+          "schedule": [
+            {
+              "days": [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6
+              ],
+              "start": "13:10",
+              "end": "13:20"
+            }
+          ],
+          "timer": {
+            "id": "a0000000-0000-4000-8000-000000000001",
+            "visible": false,
+            "label": true,
+            "size": "1",
+            "anchor": "0",
+            "offsetX": "-12.5",
+            "offsetY": "2",
+            "badge": true
+          },
+          "kind": "entry",
+          "seconds": 45,
+          "autoStart": true,
+          "requireFocus": true,
+          "autoContinue": true,
+          "legacyEntry": true
+        },
+        {
+          "id": "legacy-rule-a0000000-0000-4000-8000-000000000002",
+          "name": "Website-edited scheduled delay",
+          "legacySet": 2,
+          "enabled": true,
+          "members": [
+            "legacy-site-39103b89-978465c3"
+          ],
+          "schedule": [
+            {
+              "days": [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6
+              ],
+              "start": "13:10",
+              "end": "13:20"
+            }
+          ],
+          "timer": {
+            "id": "a0000000-0000-4000-8000-000000000002",
+            "visible": false,
+            "label": true,
+            "size": "1",
+            "anchor": "0",
+            "offsetX": "2",
+            "offsetY": "2",
+            "badge": true
+          },
+          "kind": "entry",
+          "seconds": 20,
+          "autoStart": true,
+          "requireFocus": true,
+          "autoContinue": true,
+          "legacyEntry": true
+        },
+        {
+          "id": "legacy-rule-a0000000-0000-4000-8000-000000000003",
+          "name": "Daily budget",
+          "legacySet": 3,
+          "enabled": true,
+          "members": [
+            "legacy-site-614edf45-9d08c383"
+          ],
+          "schedule": [
+            {
+              "days": [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6
+              ],
+              "start": "00:00",
+              "end": "24:00"
+            }
+          ],
+          "timer": {
+            "id": "a0000000-0000-4000-8000-000000000003",
+            "visible": false,
+            "label": true,
+            "size": "1",
+            "anchor": "0",
+            "offsetX": "2",
+            "offsetY": "2",
+            "badge": true
+          },
+          "kind": "budget",
+          "amount": 35,
+          "period": 60,
+          "method": "fixed",
+          "offset": 0,
+          "rollover": false,
+          "legacyPeriod": true
+        },
+        {
+          "id": "native-budget",
+          "name": "Native budget",
+          "kind": "budget",
+          "amount": 17,
+          "method": "fixed",
+          "period": 60,
+          "members": [
+            "native-site"
+          ],
+          "enabled": true,
+          "schedule": [
+            {
+              "days": [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6
+              ],
+              "start": "00:00",
+              "end": "24:00"
+            }
+          ]
+        }
+      ],
+      "protection": {
+        "enabled": false,
+        "windows": [],
+        "surfaces": []
+      },
+      "legacy": {
+        "options": {
+          "numSets": "4",
+          "warnSecs": "60",
+          "warnImmediate": false,
+          "days1": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "activeBlock1": false,
+          "timerId1": "a0000000-0000-4000-8000-000000000001",
+          "times1": "1310-1320",
+          "blockURL1": "delayed.html?$S&$U",
+          "delaySecs1": "30",
+          "delayAutoLoad1": true,
+          "sites1": "navigate.example",
+          "setName1": "Navigation delay",
+          "days2": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "activeBlock2": true,
+          "timerId2": "a0000000-0000-4000-8000-000000000002",
+          "times2": "1310-1320",
+          "blockURL2": "delayed.html?$S&$U",
+          "delaySecs2": "30",
+          "delayAutoLoad2": true,
+          "sites2": "scheduled.example",
+          "setName2": "Scheduled delay",
+          "days3": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "activeBlock3": true,
+          "timerId3": "a0000000-0000-4000-8000-000000000003",
+          "sites3": "budget.example",
+          "setName3": "Daily budget",
+          "limitMins3": "40",
+          "limitPeriod3": "3600",
+          "days4": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "activeBlock4": false,
+          "timerId4": "a0000000-0000-4000-8000-000000000004",
+          "times4": "1310-1320",
+          "blockURL4": "delayed.html?$S&$U",
+          "delaySecs4": "30",
+          "delayAutoLoad4": true,
+          "sites4": "removed.example",
+          "setName4": "Deleted navigation delay",
+          "simplified": true,
+          "sync": false,
+          "theme": "",
+          "customStyle": "",
+          "oa": "0",
+          "password": "",
+          "hpp": true,
+          "apt": "",
+          "timerMaxHours": "24",
+          "timerBadge": true,
+          "orm": "",
+          "orln": "",
+          "orlp": "",
+          "ora": "0",
+          "orcode": "",
+          "orp": "",
+          "orc": true,
+          "contextMenu": true,
+          "matchSubdomains": false,
+          "disableLink": false,
+          "clockTimeFormat": "0",
+          "saveSecs": "10",
+          "clockOffset": "",
+          "ignoreJumpSecs": "",
+          "allFocused": false,
+          "useDocFocus": true,
+          "processTabsSecs": "1",
+          "processActiveTabs": false,
+          "prevPastePassword": false,
+          "accessCodeImage": true,
+          "allowLBWebsite": true,
+          "diagMode": false,
+          "exportPasswords": false,
+          "autoExportSync": true,
+          "lockdownHours": "",
+          "lockdownMins": "",
+          "timerVisible1": false,
+          "timerSize1": "1",
+          "timerAnchor1": "0",
+          "timerOffsetX1": "2",
+          "timerOffsetY1": "2",
+          "timerVisible2": false,
+          "timerSize2": "1",
+          "timerAnchor2": "0",
+          "timerOffsetX2": "2",
+          "timerOffsetY2": "2",
+          "timerVisible3": false,
+          "timerSize3": "1",
+          "timerAnchor3": "0",
+          "timerOffsetX3": "2",
+          "timerOffsetY3": "2",
+          "timerVisible4": false,
+          "timerSize4": "1",
+          "timerAnchor4": "0",
+          "timerOffsetX4": "2",
+          "timerOffsetY4": "2",
+          "sortSites1": true,
+          "sortSites2": true,
+          "sortSites3": true,
+          "sortSites4": true,
+          "times3": "",
+          "limitMins1": "",
+          "limitMins2": "",
+          "limitMins4": "",
+          "limitPeriod1": "",
+          "limitPeriod2": "",
+          "limitPeriod4": "",
+          "limitOffset1": "",
+          "limitOffset2": "",
+          "limitOffset3": "",
+          "limitOffset4": "",
+          "rollover1": false,
+          "rollover2": false,
+          "rollover3": false,
+          "rollover4": false,
+          "conjMode1": false,
+          "conjMode2": false,
+          "conjMode3": false,
+          "conjMode4": false,
+          "blockURL3": "blocked.html?$S&$U",
+          "passwordRequire1": "0",
+          "passwordRequire2": "0",
+          "passwordRequire3": "0",
+          "passwordRequire4": "0",
+          "passwordSetSpec1": "",
+          "passwordSetSpec2": "",
+          "passwordSetSpec3": "",
+          "passwordSetSpec4": "",
+          "customMsg1": "",
+          "customMsg2": "",
+          "customMsg3": "",
+          "customMsg4": "",
+          "incogMode1": "0",
+          "incogMode2": "0",
+          "incogMode3": "0",
+          "incogMode4": "0",
+          "activeTabMode1": "0",
+          "activeTabMode2": "0",
+          "activeTabMode3": "0",
+          "activeTabMode4": "0",
+          "applyFilter1": false,
+          "applyFilter2": false,
+          "applyFilter3": false,
+          "applyFilter4": false,
+          "filterName1": "grayscale",
+          "filterName2": "grayscale",
+          "filterName3": "grayscale",
+          "filterName4": "grayscale",
+          "filterMute1": false,
+          "filterMute2": false,
+          "filterMute3": false,
+          "filterMute4": false,
+          "filterCustom1": "",
+          "filterCustom2": "",
+          "filterCustom3": "",
+          "filterCustom4": "",
+          "closeTab1": false,
+          "closeTab2": false,
+          "closeTab3": false,
+          "closeTab4": false,
+          "minBlock1": "",
+          "minBlock2": "",
+          "minBlock3": "",
+          "minBlock4": "",
+          "countFocus1": true,
+          "countFocus2": true,
+          "countFocus3": true,
+          "countFocus4": true,
+          "countAllowed1": false,
+          "countAllowed2": false,
+          "countAllowed3": false,
+          "countAllowed4": false,
+          "countAudio1": false,
+          "countAudio2": false,
+          "countAudio3": false,
+          "countAudio4": false,
+          "showKeyword1": true,
+          "showKeyword2": true,
+          "showKeyword3": true,
+          "showKeyword4": true,
+          "titleOnly1": false,
+          "titleOnly2": false,
+          "titleOnly3": false,
+          "titleOnly4": false,
+          "delayFirst1": true,
+          "delayFirst2": true,
+          "delayFirst3": true,
+          "delayFirst4": true,
+          "delayFirstMode1": "0",
+          "delayFirstMode2": "0",
+          "delayFirstMode3": "0",
+          "delayFirstMode4": "0",
+          "delaySecs3": "60",
+          "delayAllowMins1": "",
+          "delayAllowMins2": "",
+          "delayAllowMins3": "",
+          "delayAllowMins4": "",
+          "delayAutoLoad3": true,
+          "delayCancel1": true,
+          "delayCancel2": true,
+          "delayCancel3": true,
+          "delayCancel4": true,
+          "reloadSecs1": "",
+          "reloadSecs2": "",
+          "reloadSecs3": "",
+          "reloadSecs4": "",
+          "addHistory1": false,
+          "addHistory2": false,
+          "addHistory3": false,
+          "addHistory4": false,
+          "allowOverride1": false,
+          "allowOverride2": false,
+          "allowOverride3": false,
+          "allowOverride4": false,
+          "allowOverLock1": true,
+          "allowOverLock2": true,
+          "allowOverLock3": true,
+          "allowOverLock4": true,
+          "prevOpts1": false,
+          "prevOpts2": false,
+          "prevOpts3": false,
+          "prevOpts4": false,
+          "prevGenOpts1": false,
+          "prevGenOpts2": false,
+          "prevGenOpts3": false,
+          "prevGenOpts4": false,
+          "prevAddons1": false,
+          "prevAddons2": false,
+          "prevAddons3": false,
+          "prevAddons4": false,
+          "prevSupport1": false,
+          "prevSupport2": false,
+          "prevSupport3": false,
+          "prevSupport4": false,
+          "prevProfiles1": false,
+          "prevProfiles2": false,
+          "prevProfiles3": false,
+          "prevProfiles4": false,
+          "prevDebugging1": false,
+          "prevDebugging2": false,
+          "prevDebugging3": false,
+          "prevDebugging4": false,
+          "prevOverride1": false,
+          "prevOverride2": false,
+          "prevOverride3": false,
+          "prevOverride4": false,
+          "disable1": false,
+          "disable2": false,
+          "disable3": false,
+          "disable4": false,
+          "showTimer1": true,
+          "showTimer2": true,
+          "showTimer3": true,
+          "showTimer4": true,
+          "timerLabel1": true,
+          "timerLabel2": true,
+          "timerLabel3": true,
+          "timerLabel4": true,
+          "allowRefers1": false,
+          "allowRefers2": false,
+          "allowRefers3": false,
+          "allowRefers4": false,
+          "allowKeywords1": false,
+          "allowKeywords2": false,
+          "allowKeywords3": false,
+          "allowKeywords4": false,
+          "waitSecs1": "",
+          "waitSecs2": "",
+          "waitSecs3": "",
+          "waitSecs4": "",
+          "sitesURL1": "",
+          "sitesURL2": "",
+          "sitesURL3": "",
+          "sitesURL4": "",
+          "regexpBlock1": "",
+          "regexpBlock2": "",
+          "regexpBlock3": "",
+          "regexpBlock4": "",
+          "regexpAllow1": "",
+          "regexpAllow2": "",
+          "regexpAllow3": "",
+          "regexpAllow4": "",
+          "regexpKeyword1": "",
+          "regexpKeyword2": "",
+          "regexpKeyword3": "",
+          "regexpKeyword4": "",
+          "ignoreHash1": true,
+          "ignoreHash2": true,
+          "ignoreHash3": true,
+          "ignoreHash4": true,
+          "blockRE1": "^(https?|file):\\/+([\\w:]+@)?((www\\.)?navigate\\.example)",
+          "allowRE1": "",
+          "referRE1": "",
+          "keywordRE1": "",
+          "blockRE2": "^(https?|file):\\/+([\\w:]+@)?((www\\.)?scheduled\\.example)",
+          "allowRE2": "",
+          "referRE2": "",
+          "keywordRE2": "",
+          "blockRE3": "^(https?|file):\\/+([\\w:]+@)?((www\\.)?budget\\.example)",
+          "allowRE3": "",
+          "referRE3": "",
+          "keywordRE3": "",
+          "blockRE4": "^(https?|file):\\/+([\\w:]+@)?((www\\.)?removed\\.example)",
+          "allowRE4": "",
+          "referRE4": "",
+          "keywordRE4": ""
+        },
+        "sets": [],
+        "converted": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "order": [
+          "legacy-rule-a0000000-0000-4000-8000-000000000001",
+          "legacy-rule-a0000000-0000-4000-8000-000000000002",
+          "legacy-rule-a0000000-0000-4000-8000-000000000003",
+          "legacy-rule-a0000000-0000-4000-8000-000000000004"
+        ],
+        "reasons": {},
+        "members": {}
+      }
+    }
+  },
+  "checkpoint": {
+    "time": 1796648880000,
+    "elapsedTime": 1796648880000,
+    "civilHighWater": 1796648880000,
+    "clockOffset": 0,
+    "budgets": {
+      "legacy-rule-a0000000-0000-4000-8000-000000000003": {
+        "method": "fixed",
+        "period": 3600000,
+        "offset": 0,
+        "rollover": false,
+        "legacyPeriod": true,
+        "capacity": 2100000,
+        "spent": 750000,
+        "balance": 1350000,
+        "carry": 0,
+        "reset": 1796652000000,
+        "anchor": null,
+        "legacyStart": 1796648400000,
+        "legacyRolloverEnd": 1796652000000,
+        "legacyTrackedCarry": 1350000,
+        "history": [],
+        "held": 0,
+        "heldUntil": null,
+        "seedNote": null
+      },
+      "native-budget": {
+        "method": "fixed",
+        "period": 3600000,
+        "offset": 0,
+        "rollover": false,
+        "legacyPeriod": false,
+        "capacity": 1020000,
+        "spent": 240000,
+        "balance": 780000,
+        "carry": 0,
+        "reset": 1796652000000,
+        "anchor": null,
+        "legacyStart": null,
+        "legacyRolloverEnd": null,
+        "legacyTrackedCarry": null,
+        "history": [],
+        "held": 0,
+        "heldUntil": null,
+        "seedNote": null
+      }
+    },
+    "statistics": {
+      "legacy-rule-a0000000-0000-4000-8000-000000000001": {
+        "start": 1796562480000,
+        "total": 123000
+      },
+      "legacy-rule-a0000000-0000-4000-8000-000000000003": {
+        "start": 1796562480000,
+        "total": 987000
+      }
+    },
+    "sites": {
+      "legacy-site-9715959b-3692c755": {
+        "repeats": {},
+        "lockdownUntil": null,
+        "overrideUntil": null
+      },
+      "legacy-site-39103b89-978465c3": {
+        "repeats": {},
+        "lockdownUntil": null,
+        "overrideUntil": null
+      },
+      "legacy-site-614edf45-9d08c383": {
+        "repeats": {},
+        "lockdownUntil": null,
+        "overrideUntil": null
+      },
+      "legacy-site-d282fcc6-24ee2484": {
+        "repeats": {},
+        "lockdownUntil": null,
+        "overrideUntil": null
+      },
+      "native-site": {
+        "repeats": {},
+        "lockdownUntil": null,
+        "overrideUntil": null
+      }
+    }
+  },
+  "sync": {
+    "websiteSyncV1": {
+      "format": 2,
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "parts": 16
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:0": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "{\n  \"format\": \"leechblock-website-settings\",\n  \"version\": 1,\n  \"config\": {\n    \"sites\": [\n      {\n        \"patterns\": [\n          \"navigate.example\",\n          \"website-edited.example\"\n        ],\n        \"exceptions\": [],\n        \"basis\": \"focused\",\n        \"legacyMatch\": true,\n        \"matchSubdomains\": false,\n        \"ignoreHash\": true,\n        \"legacyAllowLBWebsite\": true,\n        \"warningSeconds\": 90,\n        \"id\": \"legacy-site-9715959b-3692c755\",\n        \"name\": \"Navigation website\"\n      },\n      {\n        \"patterns\": [\n          \"scheduled.example\"\n        ],\n        \"exceptions\": [],\n        \"basis\": \"focused\",\n        \"legacyMatch\": true,\n        \"matchSubdomains\": false,\n        \"ignoreHash\": true,\n        \"legacyAllowLBWebsite\": true,\n        \"warningSeconds\": 60,\n        \"id\": \"legacy-site-39103b89-978465c3\",\n        \"name\": \"Scheduled\"\n      },\n      {\n        \"patterns\": [\n          \"budget.example\"\n        ],\n        \"exceptions\": [],\n        \"basis\": \"focused\",\n        "
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:1": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "\"legacyMatch\": true,\n        \"matchSubdomains\": false,\n        \"ignoreHash\": true,\n        \"legacyAllowLBWebsite\": true,\n        \"warningSeconds\": 60,\n        \"id\": \"legacy-site-614edf45-9d08c383\",\n        \"name\": \"Budget\"\n      },\n      {\n        \"patterns\": [\n          \"removed.example\"\n        ],\n        \"exceptions\": [],\n        \"basis\": \"focused\",\n        \"legacyMatch\": true,\n        \"matchSubdomains\": false,\n        \"ignoreHash\": true,\n        \"legacyAllowLBWebsite\": true,\n        \"warningSeconds\": 60,\n        \"id\": \"legacy-site-d282fcc6-24ee2484\",\n        \"name\": \"Removed\"\n      },\n      {\n        \"id\": \"native-site\",\n        \"name\": \"Native site\",\n        \"patterns\": [\n          \"native.example\"\n        ],\n        \"exceptions\": [],\n        \"basis\": \"open\"\n      }\n    ],\n    \"rules\": [\n      {\n        \"id\": \"legacy-rule-a0000000-0000-4000-8000-000000000001\",\n        \"name\": \"Website-edited navigation delay\",\n        \"legacySet\": 1,\n        \"enabled\": true,\n        \"members\": [\n "
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:2": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "         \"legacy-site-9715959b-3692c755\"\n        ],\n        \"schedule\": [\n          {\n            \"days\": [\n              0,\n              1,\n              2,\n              3,\n              4,\n              5,\n              6\n            ],\n            \"start\": \"13:10\",\n            \"end\": \"13:20\"\n          }\n        ],\n        \"timer\": {\n          \"id\": \"a0000000-0000-4000-8000-000000000001\",\n          \"visible\": false,\n          \"label\": true,\n          \"size\": \"1\",\n          \"anchor\": \"0\",\n          \"offsetX\": \"-12.5\",\n          \"offsetY\": \"2\",\n          \"badge\": true\n        },\n        \"kind\": \"entry\",\n        \"seconds\": 45,\n        \"autoStart\": true,\n        \"requireFocus\": true,\n        \"autoContinue\": true,\n        \"legacyEntry\": true\n      },\n      {\n        \"id\": \"legacy-rule-a0000000-0000-4000-8000-000000000002\",\n        \"name\": \"Website-edited scheduled delay\",\n        \"legacySet\": 2,\n        \"enabled\": true,\n        \"members\": [\n          \"legacy-site-39103b89-978465c3\"\n    "
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:3": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "    ],\n        \"schedule\": [\n          {\n            \"days\": [\n              0,\n              1,\n              2,\n              3,\n              4,\n              5,\n              6\n            ],\n            \"start\": \"13:10\",\n            \"end\": \"13:20\"\n          }\n        ],\n        \"timer\": {\n          \"id\": \"a0000000-0000-4000-8000-000000000002\",\n          \"visible\": false,\n          \"label\": true,\n          \"size\": \"1\",\n          \"anchor\": \"0\",\n          \"offsetX\": \"2\",\n          \"offsetY\": \"2\",\n          \"badge\": true\n        },\n        \"kind\": \"entry\",\n        \"seconds\": 20,\n        \"autoStart\": true,\n        \"requireFocus\": true,\n        \"autoContinue\": true,\n        \"legacyEntry\": true\n      },\n      {\n        \"id\": \"legacy-rule-a0000000-0000-4000-8000-000000000003\",\n        \"name\": \"Daily budget\",\n        \"legacySet\": 3,\n        \"enabled\": true,\n        \"members\": [\n          \"legacy-site-614edf45-9d08c383\"\n        ],\n        \"schedule\": [\n          {\n            \"days\": [\n    "
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:4": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "          0,\n              1,\n              2,\n              3,\n              4,\n              5,\n              6\n            ],\n            \"start\": \"00:00\",\n            \"end\": \"24:00\"\n          }\n        ],\n        \"timer\": {\n          \"id\": \"a0000000-0000-4000-8000-000000000003\",\n          \"visible\": false,\n          \"label\": true,\n          \"size\": \"1\",\n          \"anchor\": \"0\",\n          \"offsetX\": \"2\",\n          \"offsetY\": \"2\",\n          \"badge\": true\n        },\n        \"kind\": \"budget\",\n        \"amount\": 35,\n        \"period\": 60,\n        \"method\": \"fixed\",\n        \"offset\": 0,\n        \"rollover\": false,\n        \"legacyPeriod\": true\n      },\n      {\n        \"id\": \"native-budget\",\n        \"name\": \"Native budget\",\n        \"kind\": \"budget\",\n        \"amount\": 17,\n        \"method\": \"fixed\",\n        \"period\": 60,\n        \"members\": [\n          \"native-site\"\n        ],\n        \"enabled\": true,\n        \"schedule\": [\n          {\n            \"days\": [\n              0,\n              1,\n     "
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:5": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "         2,\n              3,\n              4,\n              5,\n              6\n            ],\n            \"start\": \"00:00\",\n            \"end\": \"24:00\"\n          }\n        ]\n      }\n    ],\n    \"protection\": {\n      \"enabled\": false,\n      \"windows\": [],\n      \"surfaces\": []\n    },\n    \"legacy\": {\n      \"options\": {\n        \"numSets\": \"4\",\n        \"warnSecs\": \"60\",\n        \"warnImmediate\": false,\n        \"days1\": [\n          true,\n          true,\n          true,\n          true,\n          true,\n          true,\n          true\n        ],\n        \"activeBlock1\": false,\n        \"timerId1\": \"a0000000-0000-4000-8000-000000000001\",\n        \"times1\": \"1310-1320\",\n        \"blockURL1\": \"delayed.html?$S&$U\",\n        \"delaySecs1\": \"30\",\n        \"delayAutoLoad1\": true,\n        \"sites1\": \"navigate.example\",\n        \"setName1\": \"Navigation delay\",\n        \"days2\": [\n          true,\n          true,\n          true,\n          true,\n          true,\n          true,\n          true\n        ],\n        \"activeBl"
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:6": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "ock2\": true,\n        \"timerId2\": \"a0000000-0000-4000-8000-000000000002\",\n        \"times2\": \"1310-1320\",\n        \"blockURL2\": \"delayed.html?$S&$U\",\n        \"delaySecs2\": \"30\",\n        \"delayAutoLoad2\": true,\n        \"sites2\": \"scheduled.example\",\n        \"setName2\": \"Scheduled delay\",\n        \"days3\": [\n          true,\n          true,\n          true,\n          true,\n          true,\n          true,\n          true\n        ],\n        \"activeBlock3\": true,\n        \"timerId3\": \"a0000000-0000-4000-8000-000000000003\",\n        \"sites3\": \"budget.example\",\n        \"setName3\": \"Daily budget\",\n        \"limitMins3\": \"40\",\n        \"limitPeriod3\": \"3600\",\n        \"days4\": [\n          true,\n          true,\n          true,\n          true,\n          true,\n          true,\n          true\n        ],\n        \"activeBlock4\": false,\n        \"timerId4\": \"a0000000-0000-4000-8000-000000000004\",\n        \"times4\": \"1310-1320\",\n        \"blockURL4\": \"delayed.html?$S&$U\",\n        \"delaySecs4\": \"30\",\n        \"delayAuto"
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:7": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "Load4\": true,\n        \"sites4\": \"removed.example\",\n        \"setName4\": \"Deleted navigation delay\",\n        \"simplified\": true,\n        \"sync\": false,\n        \"theme\": \"\",\n        \"customStyle\": \"\",\n        \"oa\": \"0\",\n        \"hpp\": true,\n        \"apt\": \"\",\n        \"timerMaxHours\": \"24\",\n        \"timerBadge\": true,\n        \"orm\": \"\",\n        \"orln\": \"\",\n        \"orlp\": \"\",\n        \"ora\": \"0\",\n        \"orc\": true,\n        \"contextMenu\": true,\n        \"matchSubdomains\": false,\n        \"disableLink\": false,\n        \"clockTimeFormat\": \"0\",\n        \"saveSecs\": \"10\",\n        \"clockOffset\": \"\",\n        \"ignoreJumpSecs\": \"\",\n        \"allFocused\": false,\n        \"useDocFocus\": true,\n        \"processTabsSecs\": \"1\",\n        \"processActiveTabs\": false,\n        \"prevPastePassword\": false,\n        \"accessCodeImage\": true,\n        \"allowLBWebsite\": true,\n        \"diagMode\": false,\n        \"exportPasswords\": false,\n        \"autoExportSync\": true,\n        \"lockdownHours\": \"\",\n        \"lockdownMins\": \"\","
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:8": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "\n        \"timerVisible1\": false,\n        \"timerSize1\": \"1\",\n        \"timerAnchor1\": \"0\",\n        \"timerOffsetX1\": \"2\",\n        \"timerOffsetY1\": \"2\",\n        \"timerVisible2\": false,\n        \"timerSize2\": \"1\",\n        \"timerAnchor2\": \"0\",\n        \"timerOffsetX2\": \"2\",\n        \"timerOffsetY2\": \"2\",\n        \"timerVisible3\": false,\n        \"timerSize3\": \"1\",\n        \"timerAnchor3\": \"0\",\n        \"timerOffsetX3\": \"2\",\n        \"timerOffsetY3\": \"2\",\n        \"timerVisible4\": false,\n        \"timerSize4\": \"1\",\n        \"timerAnchor4\": \"0\",\n        \"timerOffsetX4\": \"2\",\n        \"timerOffsetY4\": \"2\",\n        \"sortSites1\": true,\n        \"sortSites2\": true,\n        \"sortSites3\": true,\n        \"sortSites4\": true,\n        \"times3\": \"\",\n        \"limitMins1\": \"\",\n        \"limitMins2\": \"\",\n        \"limitMins4\": \"\",\n        \"limitPeriod1\": \"\",\n        \"limitPeriod2\": \"\",\n        \"limitPeriod4\": \"\",\n        \"limitOffset1\": \"\",\n        \"limitOffset2\": \"\",\n        \"limitOffset3\": \"\",\n        \"limitOffset4\": \"\","
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:9": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "\n        \"rollover1\": false,\n        \"rollover2\": false,\n        \"rollover3\": false,\n        \"rollover4\": false,\n        \"conjMode1\": false,\n        \"conjMode2\": false,\n        \"conjMode3\": false,\n        \"conjMode4\": false,\n        \"blockURL3\": \"blocked.html?$S&$U\",\n        \"passwordRequire1\": \"0\",\n        \"passwordRequire2\": \"0\",\n        \"passwordRequire3\": \"0\",\n        \"passwordRequire4\": \"0\",\n        \"customMsg1\": \"\",\n        \"customMsg2\": \"\",\n        \"customMsg3\": \"\",\n        \"customMsg4\": \"\",\n        \"incogMode1\": \"0\",\n        \"incogMode2\": \"0\",\n        \"incogMode3\": \"0\",\n        \"incogMode4\": \"0\",\n        \"activeTabMode1\": \"0\",\n        \"activeTabMode2\": \"0\",\n        \"activeTabMode3\": \"0\",\n        \"activeTabMode4\": \"0\",\n        \"applyFilter1\": false,\n        \"applyFilter2\": false,\n        \"applyFilter3\": false,\n        \"applyFilter4\": false,\n        \"filterName1\": \"grayscale\",\n        \"filterName2\": \"grayscale\",\n        \"filterName3\": \"grayscale\",\n        \"filterName4\": \"grayscal"
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:10": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "e\",\n        \"filterMute1\": false,\n        \"filterMute2\": false,\n        \"filterMute3\": false,\n        \"filterMute4\": false,\n        \"filterCustom1\": \"\",\n        \"filterCustom2\": \"\",\n        \"filterCustom3\": \"\",\n        \"filterCustom4\": \"\",\n        \"closeTab1\": false,\n        \"closeTab2\": false,\n        \"closeTab3\": false,\n        \"closeTab4\": false,\n        \"minBlock1\": \"\",\n        \"minBlock2\": \"\",\n        \"minBlock3\": \"\",\n        \"minBlock4\": \"\",\n        \"countFocus1\": true,\n        \"countFocus2\": true,\n        \"countFocus3\": true,\n        \"countFocus4\": true,\n        \"countAllowed1\": false,\n        \"countAllowed2\": false,\n        \"countAllowed3\": false,\n        \"countAllowed4\": false,\n        \"countAudio1\": false,\n        \"countAudio2\": false,\n        \"countAudio3\": false,\n        \"countAudio4\": false,\n        \"showKeyword1\": true,\n        \"showKeyword2\": true,\n        \"showKeyword3\": true,\n        \"showKeyword4\": true,\n        \"titleOnly1\": false,\n        \"titleOnly2\": false,\n      "
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:11": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "  \"titleOnly3\": false,\n        \"titleOnly4\": false,\n        \"delayFirst1\": true,\n        \"delayFirst2\": true,\n        \"delayFirst3\": true,\n        \"delayFirst4\": true,\n        \"delayFirstMode1\": \"0\",\n        \"delayFirstMode2\": \"0\",\n        \"delayFirstMode3\": \"0\",\n        \"delayFirstMode4\": \"0\",\n        \"delaySecs3\": \"60\",\n        \"delayAllowMins1\": \"\",\n        \"delayAllowMins2\": \"\",\n        \"delayAllowMins3\": \"\",\n        \"delayAllowMins4\": \"\",\n        \"delayAutoLoad3\": true,\n        \"delayCancel1\": true,\n        \"delayCancel2\": true,\n        \"delayCancel3\": true,\n        \"delayCancel4\": true,\n        \"reloadSecs1\": \"\",\n        \"reloadSecs2\": \"\",\n        \"reloadSecs3\": \"\",\n        \"reloadSecs4\": \"\",\n        \"addHistory1\": false,\n        \"addHistory2\": false,\n        \"addHistory3\": false,\n        \"addHistory4\": false,\n        \"allowOverride1\": false,\n        \"allowOverride2\": false,\n        \"allowOverride3\": false,\n        \"allowOverride4\": false,\n        \"allowOverLock1\": true,\n        "
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:12": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "\"allowOverLock2\": true,\n        \"allowOverLock3\": true,\n        \"allowOverLock4\": true,\n        \"prevOpts1\": false,\n        \"prevOpts2\": false,\n        \"prevOpts3\": false,\n        \"prevOpts4\": false,\n        \"prevGenOpts1\": false,\n        \"prevGenOpts2\": false,\n        \"prevGenOpts3\": false,\n        \"prevGenOpts4\": false,\n        \"prevAddons1\": false,\n        \"prevAddons2\": false,\n        \"prevAddons3\": false,\n        \"prevAddons4\": false,\n        \"prevSupport1\": false,\n        \"prevSupport2\": false,\n        \"prevSupport3\": false,\n        \"prevSupport4\": false,\n        \"prevProfiles1\": false,\n        \"prevProfiles2\": false,\n        \"prevProfiles3\": false,\n        \"prevProfiles4\": false,\n        \"prevDebugging1\": false,\n        \"prevDebugging2\": false,\n        \"prevDebugging3\": false,\n        \"prevDebugging4\": false,\n        \"prevOverride1\": false,\n        \"prevOverride2\": false,\n        \"prevOverride3\": false,\n        \"prevOverride4\": false,\n        \"disable1\": false,\n        \"disable2"
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:13": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "\": false,\n        \"disable3\": false,\n        \"disable4\": false,\n        \"showTimer1\": true,\n        \"showTimer2\": true,\n        \"showTimer3\": true,\n        \"showTimer4\": true,\n        \"timerLabel1\": true,\n        \"timerLabel2\": true,\n        \"timerLabel3\": true,\n        \"timerLabel4\": true,\n        \"allowRefers1\": false,\n        \"allowRefers2\": false,\n        \"allowRefers3\": false,\n        \"allowRefers4\": false,\n        \"allowKeywords1\": false,\n        \"allowKeywords2\": false,\n        \"allowKeywords3\": false,\n        \"allowKeywords4\": false,\n        \"waitSecs1\": \"\",\n        \"waitSecs2\": \"\",\n        \"waitSecs3\": \"\",\n        \"waitSecs4\": \"\",\n        \"sitesURL1\": \"\",\n        \"sitesURL2\": \"\",\n        \"sitesURL3\": \"\",\n        \"sitesURL4\": \"\",\n        \"regexpBlock1\": \"\",\n        \"regexpBlock2\": \"\",\n        \"regexpBlock3\": \"\",\n        \"regexpBlock4\": \"\",\n        \"regexpAllow1\": \"\",\n        \"regexpAllow2\": \"\",\n        \"regexpAllow3\": \"\",\n        \"regexpAllow4\": \"\",\n        \"regexpKeyword1\": \"\""
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:14": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": ",\n        \"regexpKeyword2\": \"\",\n        \"regexpKeyword3\": \"\",\n        \"regexpKeyword4\": \"\",\n        \"ignoreHash1\": true,\n        \"ignoreHash2\": true,\n        \"ignoreHash3\": true,\n        \"ignoreHash4\": true,\n        \"blockRE1\": \"^(https?|file):\\\\/+([\\\\w:]+@)?((www\\\\.)?navigate\\\\.example)\",\n        \"allowRE1\": \"\",\n        \"referRE1\": \"\",\n        \"keywordRE1\": \"\",\n        \"blockRE2\": \"^(https?|file):\\\\/+([\\\\w:]+@)?((www\\\\.)?scheduled\\\\.example)\",\n        \"allowRE2\": \"\",\n        \"referRE2\": \"\",\n        \"keywordRE2\": \"\",\n        \"blockRE3\": \"^(https?|file):\\\\/+([\\\\w:]+@)?((www\\\\.)?budget\\\\.example)\",\n        \"allowRE3\": \"\",\n        \"referRE3\": \"\",\n        \"keywordRE3\": \"\",\n        \"blockRE4\": \"^(https?|file):\\\\/+([\\\\w:]+@)?((www\\\\.)?removed\\\\.example)\",\n        \"allowRE4\": \"\",\n        \"referRE4\": \"\",\n        \"keywordRE4\": \"\"\n      },\n      \"sets\": [],\n      \"converted\": [\n        1,\n        2,\n        3,\n        4\n      ],\n      \"order\": [\n        \"legacy-rule-a0000000-0000-4000-8000-00000"
+    },
+    "websiteSyncPart:5329e5dc-01b8-4846-808e-fc62611cceac:15": {
+      "id": "5329e5dc-01b8-4846-808e-fc62611cceac",
+      "text": "0000001\",\n        \"legacy-rule-a0000000-0000-4000-8000-000000000002\",\n        \"legacy-rule-a0000000-0000-4000-8000-000000000003\",\n        \"legacy-rule-a0000000-0000-4000-8000-000000000004\"\n      ],\n      \"reasons\": {},\n      \"members\": {}\n    }\n  }\n}\n"
+    }
+  }
+}

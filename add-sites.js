@@ -6,6 +6,7 @@ function log(message) { console.log("[LBNG] " + message); }
 function warn(message) { console.warn("[LBNG] " + message); }
 
 function getElement(id) { return document.getElementById(id); }
+let baseRevision;
 
 // Initialize form (with specified number of block sets)
 //
@@ -29,40 +30,18 @@ function refreshPage() {
 
 	$("#form").hide();
 
-	browser.storage.local.get("sync").then(onGotSync, onError);
-
-	function onGotSync(options) {
-		if (options["sync"]) {
-			browser.storage.sync.get().then(onGot, onError);
-		} else {
-			browser.storage.local.get().then(onGot, onError);
-		}
-	}
-
-	function onGot(options) {
-		cleanOptions(options);
-
-		let numSets = +options["numSets"];
-
+	browser.runtime.sendMessage({type:"website-targets"}).then(reply=>{
+		baseRevision=reply.base;
+		const targets=reply.targets;
 		// Initialize form
 		initForm();
 
-		setTheme(options["theme"]);
-
-		// Update drop-down list of block sets
-		let blockSetHTML = "";
-		for (let set = 1; set <= numSets; set++) {
-			blockSetHTML += `<option value="${set}">Block Set ${set}`;
-			let setName = options[`setName${set}`];
-			if (setName) {
-				blockSetHTML += ` (${setName})`;
-			}
-			blockSetHTML += "</option>";
-		}
-		$("#blockSet").html(blockSetHTML);
+		const select=getElement("blockSet");
+		for(const {id,name} of targets) select.add(new Option(name,id));
+		getElement("addSites").disabled=!targets.length;
 
 		$("#form").show();
-	}
+	},onError);
 
 	function onError(error) {
 		warn("Cannot get options: " + error);
@@ -84,9 +63,8 @@ function onAddSites() {
 		set: blockSet
 	};
 	// Request add sites for this set
-	browser.runtime.sendMessage(message);
-
-	$("#form").hide({ effect: "fade", complete: closePage });
+	message.base=baseRevision;
+	browser.runtime.sendMessage(message).then(()=>$("#form").hide({effect:"fade",complete:closePage}),error=>window.alert(error.message));
 }
 
 // Handle cancel button click
