@@ -264,11 +264,18 @@ def history_password(w):
             imported=w.op('inspect-import',text=json.dumps(shared))
             approved=w.op('accept-import',candidate=imported['candidate'])
             w.op('commit',base=approved['base'],importId=approved['importId'],draft=imported['config'])
+            access_password='history-settings-password'
             w.tab(w.root+'options.html')
-            w.op('classic-save',base=7,options={**first,'orp':''},allowLossy=True)
+            w.op('classic-save',base=7,options={**first,'oa':'1','password':access_password,'orp':''},allowLossy=True)
             w.b.close()
             w.b.switch_to_window(primary)
             w.settings()
+            until(lambda:w.text('#view-title')=='Settings locked','settings password did not protect the editor')
+            w.click('#settings-access')
+            until(lambda:w.text('#dialog-title')=='Unlock settings' and w.css('#confirm').is_displayed(),'unlock prompt did not open')
+            fill(w,'#dialog-body input',access_password)
+            w.click('#dialog-accept')
+            until(lambda:w.text('#settings-access')=='Lock settings','settings password did not unlock the editor')
             restore(7)
             assert 'Shared reading' in w.text('#dialog-body') and 'missing its override password' in w.text('#dialog-body')
             w.click('#dialog-accept')
@@ -276,13 +283,27 @@ def history_password(w):
             w.click('#save')
             until(lambda:'missing its override password' in w.text('#notice'),'restore saved without its shared password')
             assert w.op('status')['revision']==8
-            w.tab(w.root+'options.html')
-            w.op('classic-save',base=8,options={**first,'orp':'new-override-password'},allowLossy=True)
-            w.b.close()
-            w.b.switch_to_window(primary)
+            nav(w,'Retained')
+            fill(w,amount,'43')
+            # Follow the review link with an edited restore already staged.
+            restore(7)
+            w.click('#dialog-body a')
+            until(lambda:w.b.get_url()==w.root+'options.html' and w.css('#setName1').is_displayed(),
+                  'History link did not open Advanced options in the unlocked tab')
+            w.click('#tabGeneral a')
+            if w.css('#fullOptsGen').is_displayed():
+                w.click('#fullOptsGen')
+            override=w.css('#overridePassword')
+            assert override.is_displayed() and override.is_enabled(), 'Override password was not editable'
+            assert override.get_property('value')=='', 'Advanced options recovered a retired override password'
+            fill(w,'#overridePassword','new-override-password')
+            w.click('#saveOptions')
+            until(lambda:w.op('classic-read')['base']==9,'override password was not saved from Advanced options')
+            w.b.go_back()
             keep_against_latest()
             until(lambda:'Comparison acknowledged' in w.text('#notice'),'configured password did not rebase the restore')
             config=save(w,10)
+            assert next(r for r in config['rules'] if r['kind']=='budget')['amount']==43
             assert config['legacy']['options']['orp']=='new-override-password'
             w.tab(url)
             until(lambda:w.b.get_url().startswith(w.root+'website/gate.html#'),'restored shared password page did not protect the site')
@@ -292,7 +313,7 @@ def history_password(w):
             until(lambda:w.b.get_url()==url,'new override password did not grant access')
         finally:
             server.shutdown()
-    print('PASS History and retained imports recover missing set passwords after rebase; History warns and rejects saving without a shared password.',flush=True)
+    print('PASS History and retained imports recover missing set passwords; the shared-password link keeps the editor unlocked and preserves the restore draft.',flush=True)
 
 
 def editor_cases(w):
@@ -842,10 +863,19 @@ def sync_password_cases(w):
     until(lambda:'uploaded' in w.text('#notice'),'protected settings were not uploaded')
     remote=w.api('return api.storage.sync.get(null);')
     assert verifier not in json.dumps(remote)
+    redacted=w.op('export')
     w.commit(lambda c:c.update(sites=[],rules=[]))
     w.settings()
-    nav(w,'General settings')
     password='#dialog-body input[type="password"]'
+    preview(w,redacted)
+    assert 'Reading · replacement website password' in w.text('#dialog-body')
+    w.css(password).send_keys('file replacement',Keys.ENTER)
+    until(lambda:'staged as a draft' in w.text('#notice'),'redacted file was not staged')
+    assert not w.op('load')['workspace']['config']['sites']
+    w.click('#discard')
+    w.click('#dialog-accept')
+    until(lambda:'Draft discarded' in w.text('#notice'),'file draft was not discarded')
+    nav(w,'General settings')
     def review():
         w.button('Review synced settings')
         until(lambda:w.css(password).is_displayed() and not w.css('#dialog-accept').get_property('disabled'),
@@ -857,10 +887,9 @@ def sync_password_cases(w):
     until(lambda:not w.css('#confirm').is_displayed(),'empty replacement prevented cancel')
     assert not w.op('load')['workspace']['config']['sites']
     review()
-    w.click('#dialog-accept')
-    assert w.css('#confirm').is_displayed(), 'an omitted password was accepted'
-    fill(w,password,'first replacement')
-    w.click('#dialog-accept')
+    w.css(password).send_keys(Keys.ENTER)
+    assert w.css('#confirm').is_displayed(), 'Enter dismissed the comparison without a password'
+    w.css(password).send_keys('first replacement',Keys.ENTER)
     until(lambda:'staged as a draft' in w.text('#notice'),'Sync replacement was not staged')
     assert not w.op('load')['workspace']['config']['sites']
     nav(w,'Reading')

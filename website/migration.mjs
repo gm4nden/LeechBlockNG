@@ -357,7 +357,9 @@ function projection(options, set, timedata, now, previousDelays = false) {
   if (DERIVED.some((key,index) => get(key) !== compiled[['block','allow','refer','keyword'][index]])) return reason('Saved matching expressions differ from the website list; the exact expressions are preserved in advanced options.');
   if (options.allowLBWebsite && compiled.block && new RegExp(compiled.block,'i').test(LEECHBLOCK_URL) && !(compiled.allow && new RegExp(compiled.allow,'i').test(LEECHBLOCK_URL))) return reason('The legacy documentation exemption affects this target and its accounting.');
   if (get('countAllowed') || get('incogMode') !== '0' || get('activeTabMode') !== '0' || get('waitSecs')) return reason('Exception accounting or special tab scope is configured in advanced options.');
-  if (get('applyFilter') || get('closeTab') || get('minBlock') || get('reloadSecs') || get('addHistory') || get('customMsg') || get('allowOverride') || get('passwordRequire') !== '0' || get('passwordSetSpec') || (!block && !delay)) return reason('Custom block actions, password admission or override behavior are edited through advanced options.');
+  // Only the Password Page uses a set password. Keep inactive values in
+  // the archive without changing the owner of a normal block or delay.
+  if (get('applyFilter') || get('closeTab') || get('minBlock') || get('reloadSecs') || get('addHistory') || get('customMsg') || get('allowOverride') || get('passwordRequire') !== '0' || (!block && !delay)) return reason('Custom block actions, password admission or override behavior are edited through advanced options.');
   if (!days.length || get('conjMode') && (!times || !hasLimit) || !times && !hasLimit) return reason('Inactive or incomplete blocking conditions are preserved in advanced options.');
   if (!!get('limitMins') !== !!get('limitPeriod')) return reason('Incomplete allowance fields are preserved in advanced options; configured hours still apply.');
   if (delay && (hasLimit || !get('delayFirst') || get('delayFirstMode') !== '0' || get('delayAllowMins'))) return reason('Per-page, per-set, limited-time or budget-triggered delay is configured in advanced options.');
@@ -1041,7 +1043,7 @@ export function validateConfig(config, options) {
   return checkConfig(config,options);
 }
 
-// Only a Sync comparison may defer credentials absent from the backup.
+// Only an interactive comparison may defer credentials absent from the backup.
 // The completed candidate must pass normal validation before import approval.
 function checkConfig(config, {allowUnreachable=false,effectiveLegacyOptions=cfg=>cfg.legacy?.options}={}, missingPasswords) {
   if (!validKeys(config,'sites rules protection legacy general') || !Array.isArray(config.sites) || !Array.isArray(config.rules) || !record(config.protection) ||
@@ -1159,7 +1161,7 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false,cla
   if (/^[{[]/.test(trimmed)) {
     try { payload = JSON.parse(trimmed); } catch { error('Settings JSON is corrupt.'); }
     if (!record(payload)) error('Settings JSON must contain an object.');
-  } else return migrateLegacy(readTextOptions(text.replace(/^\uFEFF/,'')),{source:'options-only',previous,now});
+  } else return projectLegacy(readTextOptions(text.replace(/^\uFEFF/,'')),{source:'options-only',previous,now,missingPasswords});
   if (!own(payload,'format') && !own(payload,'version')) return projectLegacy(payload,{source:classicSync?'classic-sync':'options-only',previous,now,missingPasswords});
   if (classicOnly) error('Open website settings to import a website settings file.');
   if (payload.format !== FORMAT || payload.version !== VERSION) error('Unsupported website settings format or version.');

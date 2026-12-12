@@ -520,7 +520,13 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     const current=config(), p=policy(), locked=lockedRules();
     const reason=changeLockReason(current,localSecond(clock()),protectionRepair?diff.filter(d=>d.entity!=='protection'):diff,{unlockedWith:settingsKey(current.protection),lockedRuleIds:locked});
     if(reason) fail(reason+' Your draft is retained.');
-    if(diff.some(d=>p.generalLocked && (d.surfaces.includes('general') || d.surfaces.includes('protection')) || d.entity==='legacy' && p.lockedSets?.size && (d.id===null || p.lockedSets.has(+d.id)))) fail('A blocking classic set protects these settings. Your draft is retained.');
+    if(diff.some(d=>{
+      if(p.generalLocked && (d.surfaces.includes('general') || d.surfaces.includes('protection'))) return true;
+      if(d.entity!=='legacy' || !p.lockedSets?.size) return false;
+      // Both General and whole-set ordering changes have no set number.
+      // Only the latter touches the locked sets.
+      return d.id===null ? d.surfaces.includes('sites') : p.lockedSets.has(+d.id);
+    })) fail('A blocking classic set protects these settings. Your draft is retained.');
     if(diff.some(d=>d.entity==='sites' && [...p.lockedSets ?? []].some(n=>current.legacy?.members?.[n]?.includes(d.id)))) fail('This website belongs to a protected classic block set.');
     if (diff.some(d=>d.entity==='rules' && d.id===null) && current.rules.some(r=>r.lockWhileBlocked && locked.has(r.id))) fail('Locked restrictions cannot be reordered.');
   }

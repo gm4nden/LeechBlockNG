@@ -124,12 +124,12 @@ function countSchedule(rule, schedule) {
 }
 
 function makeSite(site, rules, saved) {
-  const repeats = new Map(), repeatObligations = new Set();
+  const repeats = new Map(), repeatObligations = new Map();
   for (const rule of rules) {
     if (rule.kind !== 'repeat') continue;
     const prior = saved?.repeats?.[rule.id];
     repeats.set(rule.id, prior?.counted ?? 0);
-    if (prior?.due) repeatObligations.add(rule.id);
+    if (prior?.due) repeatObligations.set(rule.id, prior.obligation ?? newRepeatObligation(site));
   }
   return {
     ...site, rules, tabs: new Map(), visiting: false, visitEntry: false, wait: null,
@@ -339,6 +339,8 @@ function classicTimerSeconds(site,rule,tab,now) {
   return Number.isFinite(remaining) ? remaining/1000 : null;
 }
 
+// Identify this instance of the debt, not just a rule that may come due again.
+const newRepeatObligation = site => site.repeatContinueKey ? crypto.randomUUID() : null;
 const repeatOwed = (site, rule) => rule.kind === 'repeat' && nonnegative(rule.interval) > 0 &&
   (site.repeatObligations.has(rule.id) || site.repeats.get(rule.id) >= rule.interval * MINUTE);
 const repeatDue = (site, rule) => rule.active && repeatOwed(site,rule);
@@ -620,6 +622,7 @@ function waitDetails(wait, now, ready) {
     gate: wait?.kind ?? null, gateName: wait?.due.map(r=>r.name).join(' + ') ?? null,
     waitRequireFocus: wait?.requireFocus ?? null, waitAutoContinue: wait?.autoContinue ?? null,
     waitReady: wait ? ready : null, waitAutoStart: wait?.autoStart ?? null, waitStartRequested: wait?.startRequested ?? false,
+    ...(wait?.stage === 'continue' && wait.continueKey ? {repeatContinue:wait.continueKey} : {}),
     ...(wait?.due[0]?.classicPolicy ? {legacySet:wait.due[0].classicPolicy.set} : {}),
   };
 }
@@ -747,7 +750,7 @@ function canAdmitPassword(site, time) {
   return eligible;
 }
 
-function settle(site, now, onRepeatObligationChange) {
+function settle(site, now, onRepeatObligationChange, restoredContinues) {
   site.overrideApplied = false;
   if (!site.matchedTabCount) {
     site.state = site.tabs.size ? 'allowed' : 'closed';
@@ -765,6 +768,19 @@ function settle(site, now, onRepeatObligationChange) {
   // that another tab was already carrying outside that scope.
   const wait = site.wait = gating(site, now, false, site.hasScopedTab && !blocked);
   if (wait) {
+    if (wait.kind === 'repeat' && !wait.autoContinue && site.repeatContinueKey) {
+      wait.continueKey ??= JSON.stringify([site.repeatContinueKey,site.basis,wait.duration,
+        wait.due.map(rule => [rule.id,site.repeatObligations.get(rule.id),rule.interval,rule.waitSeconds,
+          Boolean(rule.requireFocus),Boolean(rule.autoStart),Boolean(rule.autoContinue),Boolean(rule.allowOverride),
+          rule.basis ?? site.basis,rule.compiledSchedule]).sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0)]);
+      // The browser supplies a claim only when opening a session-authenticated
+      // gate. The countdown is complete, but the interruption remains owed.
+      if (restoredContinues?.has(wait.continueKey)) {
+        wait.stage = 'continue';
+        wait.end = null;
+        wait.startRequested = false;
+      }
+    }
     if (wait.requireFocus && !waitFocused(site) && wait.stage === 'waiting') {
       wait.stage = 'click';
       wait.end = null;
@@ -1792,7 +1808,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     }
   }
 
-  function settleAll() {
+  function settleAll(restoredContinues) {
     const changes = onEvent ? [] : null;
     for (const rule of rules) {
       const wasActive = rule.active;
@@ -1810,7 +1826,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     const previous = changes && orderedSites.map(site=>site.state);
     // Observe preview navigation and both sides of gate handoffs before
     // displaying a result or advancing accounting.
-    do settleSites(changes);
+    do settleSites(changes,restoredContinues);
     while (settlePhysicalEffects());
     if (changes) for (const [i, site] of orderedSites.entries()) {
       const label = stateLabel(site, previous[i]);
@@ -1822,11 +1838,11 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
 
   function oweRepeat(site, id) {
     if (site.repeatObligations.has(id)) return;
-    site.repeatObligations.add(id);
+    site.repeatObligations.set(id,newRepeatObligation(site));
     onRepeatObligationChange?.();
   }
 
-  function settleSites(changes) {
+  function settleSites(changes,restoredContinues) {
     const earlier = new Set();
     for (const site of orderedSites) {
       for (const [field, label] of [['localLockdownUntil','lockdown'], ['localOverrideUntil','override'], ['minBlockUntil','minimum block']]) {
@@ -1845,7 +1861,8 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
           visit.navigationRules.delete(site.rules[0].id);
           visit.navigationCandidates.delete(site.rules[0].id);
         }
-      const response = site.classicPolicy ? settleClassic(site,now,earlier) : settle(site, now, onRepeatObligationChange);
+      const response = site.classicPolicy ? settleClassic(site,now,earlier) :
+        settle(site,now,onRepeatObligationChange,restoredContinues?.get(site.id));
       if (response) changes?.push(response);
     }
   }
@@ -2603,16 +2620,22 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     if (actions.some(action => !tabAction(action) || !sites.has(action.site))) throw new RangeError('Batch requires known-site tab actions.');
     if (!browserTabs) pruneVisits(new Set(actions.filter(action=>action.type==='open').map(action=>action.tab ?? 'main')));
     const changed = new Set();
+    let restoredContinues;
     for (const action of actions) {
       const site = sites.get(action.site);
       mutateTab(site, action, Boolean(browserTabs));
       changed.add(site);
+      if (action.type === 'open' && action.repeatContinue) {
+        restoredContinues ??= new Map();
+        if (!restoredContinues.has(site.id)) restoredContinues.set(site.id,new Set());
+        restoredContinues.get(site.id).add(action.repeatContinue);
+      }
     }
     if (browserTabs) observeBrowserVisits(browserTabs);
     else pruneVisits();
     attachVisits();
     for (const site of changed) updateActivity(site);
-    settleAll();
+    settleAll(restoredContinues);
     if (onEvent) emit(`Visit: ${actions[0]?.type ?? 'activity'}`);
   }
 
@@ -2821,7 +2844,10 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
       overrideUsage:{...overrideUsage,...(nativeOverrideUntil !== elapsedTime(clock,overrideUsage.until) && {elapsedUntil:nativeOverrideUntil})},
       lockdowns:Object.fromEntries(lockdowns),
       sites: Object.fromEntries([...sites].map(([id, site]) => [id, {
-        repeats: Object.fromEntries([...site.repeats].map(([ruleId, counted]) => [ruleId, {counted, due: site.repeatObligations.has(ruleId)}])),
+        repeats: Object.fromEntries([...site.repeats].map(([ruleId, counted]) => {
+          const obligation = site.repeatObligations.get(ruleId);
+          return [ruleId,{counted,due:site.repeatObligations.has(ruleId),...(obligation && {obligation})}];
+        })),
         lockdownUntil:site.localLockdownUntil, overrideUntil:site.localOverrideUntil,
         ...(site.classicPolicy ? {minBlockUntil:site.minBlockUntil,accountingSuspended:site.accountingSuspended} : {}),
       }])),
@@ -2879,7 +2905,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     settleAll();
     for (const [id, site] of sites) {
       const previous=liveSites.get(id), old=previous?.wait, wait=site.wait;
-      if (continuingSites.has(id) && sameWait(old,wait)) {
+      if (continuingSites.has(id) && sameWait(old,wait) && old.continueKey === wait.continueKey) {
         wait.stage = old.stage;
         wait.end = old.end;
         wait.startRequested = old.startRequested;

@@ -69,35 +69,46 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
         for name,data in sources.items(): xpi.writestr(name,data)
 
 
-def player_track():
+def player_track(half_cycle=8):
     track=io.BytesIO()
     with wave.open(track,'wb') as wav:
         wav.setparams((1,1,8000,0,'NONE','not compressed'))
-        wav.writeframes((bytes([132])*8+bytes([124])*8)*30000)
+        wav.writeframes((bytes([132])*half_cycle+bytes([124])*half_cycle)*(240000//half_cycle))
     return track.getvalue()
 
 
-def player_page(track):
-    # A local, seekable track in a video element. No codec tools, network or
-    # HTTP range support needed. Like the reported player, it preloads nothing.
-    return (b'<!doctype html><title>Local player</title><video id="sample" preload="none" controls src="data:audio/wav;base64,'
-            +base64.b64encode(track)+b'"></video><button id="play" onclick="sample.play()">Play sample</button>')
+def player_page(src):
+    return (b'<!doctype html><title>Local player</title><video id="sample" preload="none" controls src="'
+            +src+b'"></video><button id="play" onclick="sample.play()">Play sample</button>')
 
 
 class Media(BaseHTTPRequestHandler):
     track=player_track()
-    page=player_page(track)
+    page=player_page(b'data:audio/wav;base64,'+base64.b64encode(track))
+    playlist={
+        '/resume-route/track.wav?token=private-track-one':track,
+        '/resume-route/track.wav?token=private-track-two':player_track(10),
+    }
     reader_delays={}
     navigation_requests=[]
     resume_delays={}
     def do_GET(self):
-        if delay:=self.resume_delays.get(self.path):
-            requested,release=delay
-            requested.set();release.wait(20)
+        delay=self.resume_delays.get(self.path)
+        if delay or self.path in self.playlist:
+            if delay:
+                requested,release=delay
+                requested.set();release.wait(20)
+            track=self.playlist.get(self.path,self.track)
+            start,_,end=self.headers.get('Range','').removeprefix('bytes=').partition('-')
+            offset=int(start) if start else 0
+            stop=min(len(track),int(end)+1) if end else len(track)
             try:
-                self.send_response(200);self.send_header('Content-Type','audio/wav')
-                self.send_header('Content-Length',str(len(self.track)));self.end_headers()
-                self.wfile.write(self.track)
+                self.send_response(206 if start else 200)
+                self.send_header('Content-Type','audio/wav')
+                self.send_header('Accept-Ranges','bytes')
+                if start:self.send_header('Content-Range',f'bytes {offset}-{stop-1}/{len(track)}')
+                self.send_header('Content-Length',str(stop-offset));self.end_headers()
+                self.wfile.write(memoryview(track)[offset:stop])
             except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
                 pass  # Replacing the source cancels this browser request.
             return
@@ -121,6 +132,11 @@ class Media(BaseHTTPRequestHandler):
             data=f'<!doctype html><title>Third-party player</title><iframe id="player" src="{src}" width="460" height="240"></iframe>'.encode()
         elif self.path=='/navigation/lb-custom':
             data=b'<!doctype html><title>Local break</title><span id="lbBlockedSet">Break</span><span id="lbBlockedURL"></span>'
+        elif self.path in ('/resume-route/playlist-changed','/resume-route/playlist-same'):
+            first,second=self.playlist
+            changed=self.path.endswith('changed')
+            data=player_page((first if changed else second).encode())
+            if changed:data+=f'<video id="neighbor" preload="none" src="{second}"></video>'.encode()
         elif self.path=='/review-reader':
             data=b'<!doctype html><title>Local article</title><article><h1>Local article</h1>'+b'<p>A local article for the Firefox reading view. Each paragraph has enough text to be read in the simplified view.</p>'*12+b'</article>'
         elif self.path.startswith('/review-wait/'):
@@ -203,12 +219,12 @@ def resume_route(w,port):
     handoff='''
       const tab=(await api.tabs.query({})).find(tab=>tab.url===args[0]);
       return api.tabs.sendMessage(tab.id,{type:'website-resume-media',url:tab.url,
-        media:[{kind:'video',index:0,seconds:13,playing:args[1]}]},{frameId:0});
+        media:[{kind:'video',index:0,seconds:13,playing:args[1],...(args[2] ? {sourceKey:args[2]} : {})}]},{frameId:0});
     '''
     button='.leechblock-resume-media'
-    def accept(url,handle,playing):
+    def accept(url,handle,playing,source_key=None):
         w.edit()
-        assert w.api(handoff,url,playing)=={'accepted':True}
+        assert w.api(handoff,url,playing,source_key)=={'accepted':True}
         w.b.switch_to_window(handle)
     def script(source,*args):
         return w.b.execute_script("const sample=document.getElementById('sample');"+source,script_args=list(args))
@@ -256,20 +272,74 @@ def resume_route(w,port):
             w.b.close()
             w.edit()
 
+    first,second=Media.playlist
+    for i,scenario in enumerate(('changed','same')):
+        path='playlist-'+scenario
+        url=base+path
+        def cap(c):
+            c['sites']=[dict(id=path,name=path,patterns=['127.0.0.1/resume-route/'+path],exceptions=[],basis='audio')]
+            c['rules']=[dict(id=path+'-cap',name='Playlist limit',kind='budget',enabled=True,members=[path],
+                             schedule=ALL,amount=.1,method='fixed',period=120,offset=0,rollover=False)]
+        w.commit(cap)
+        handle=w.tab(url)
+        if scenario=='changed':
+            script('sample.src=arguments[0];',second)
+        w.click('#play')
+        until(lambda:script('return !sample.paused && sample.readyState>=2;'),'playlist playback did not start')
+        script('sample.currentTime=6;')
+        until(lambda:script('return !sample.seeking && sample.currentTime>=6;'),'playlist did not reach the saved position')
+        w.edit()
+        until(lambda:any(t['url']==url and t['audible'] for t in w.physical()),'playlist never became audible')
+        start=CLOCK+timedelta(seconds=16*i)
+        for seconds in (4,8,12): w.reach(start+timedelta(seconds=seconds))
+        w.b.switch_to_window(handle)
+        until(lambda:'Playlist limit' in w.text('#bindings'),'playlist did not reach its cap')
+        gate=unquote(urlsplit(w.b.get_url()).fragment)
+        capture,=json.loads(gate)['media']
+        assert capture['playing'] and capture['seconds']>=6,capture
+        assert 'private-track' not in gate and 'track.wav' not in gate,gate
+        w.edit();w.commit(lambda c:c['rules'][0].update(enabled=False));w.b.switch_to_window(handle)
+        expected=first if scenario=='changed' else second
+        until(lambda:w.b.get_url()==url and script('return document.readyState==="complete" && sample.getAttribute("src")===arguments[0];',expected),
+              'the playlist did not return with its initial track')
+        if scenario=='changed':
+            # Let tab completion and another enforcement pass deliver the
+            # handoff; a rejected match must not even preload the wrong track.
+            w.edit();w.reach(start+timedelta(seconds=16));w.b.switch_to_window(handle)
+            # The neighboring player happens to use the captured source. It
+            # is not the player that the extension paused.
+            assert script('return Array.from(document.querySelectorAll("video"),media=>[media.preload,media.paused,media.currentTime]);')==[['none',True,0]]*2
+            assert not w.b.find_elements(By.CSS_SELECTOR,button)
+        else:
+            until(lambda:w.css(button).is_displayed(),'same track did not offer Resume after blocked autoplay')
+            until(lambda:script('return sample.paused && Math.abs(sample.currentTime-arguments[0])<.25;',capture['seconds']),
+                  'same track did not restore the saved position')
+            w.click(button)
+            until(lambda:script('return !sample.paused && sample.currentTime > arguments[0]+.2;',capture['seconds']),
+                  'same track did not resume from the saved position')
+        w.b.close()
+        w.edit()
+    print('PASS a real playlist cap restores the same HTTP track but does not seek, play or offer Resume on a different track.',flush=True)
+
     for moved in (False,True):
         url=base+('empty' if moved else 'lazy')
         handle=w.tab(url)
-        script('document.body.dataset.source=sample.src; sample.remove();')
-        accept(url,handle,playing=moved)
+        script('sample.remove();')
+        accept(url,handle,playing=moved,source_key=capture['sourceKey'])
         script('''
           if(arguments[0]) history.pushState({},'',arguments[1]);
           const player=document.createElement('video');
           player.id='sample';
-          player.preload='metadata';
-          player.src=document.body.dataset.source;
+          player.preload=arguments[0] ? 'metadata' : 'none';
+          const unsupported=document.createElement('source');
+          unsupported.src=arguments[2]+'-unsupported';
+          unsupported.type='audio/unsupported-local-test';
+          const source=document.createElement('source');
+          source.src=arguments[2];
+          player.append(unsupported,source);
           player.addEventListener('loadedmetadata',()=>document.body.dataset.metadataSeen='yes',{once:true});
           document.body.prepend(player);
-        ''',moved,base+'new-player')
+        ''',moved,base+'new-player',second)
         metadata()
         if moved:
             assert paused_position()==[True,0]

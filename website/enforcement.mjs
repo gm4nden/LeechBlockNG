@@ -110,8 +110,10 @@ const mediaFrame = frame => Array.isArray(frame) && frame.length > 0 && frame.ev
   typeof step.id === 'string' && typeof step.name === 'string');
 const cleanMedia = entries => Array.isArray(entries) ? entries.filter(m => m &&
   ['video', 'audio'].includes(m.kind) && mediaIndex(m.index) && Number.isFinite(m.seconds) && m.seconds >= 0 &&
-  (m.frame === undefined || mediaFrame(m.frame))).slice(0,16).map(({kind,index,seconds,playing,frame}) =>
-    ({kind,index,seconds,playing:Boolean(playing),...(frame ? {frame:frame.map(({index,url,id,name}) => ({index,url,id,name}))} : {})})) : [];
+  (m.sourceKey === undefined || typeof m.sourceKey === 'string' && m.sourceKey.length === 16 && /^[0-9a-f]{16}$/.test(m.sourceKey)) &&
+  (m.frame === undefined || mediaFrame(m.frame))).slice(0,16).map(({kind,index,seconds,playing,frame,sourceKey}) =>
+    ({kind,index,seconds,playing:Boolean(playing),...(sourceKey ? {sourceKey} : {}),
+      ...(frame ? {frame:frame.map(({index,url,id,name}) => ({index,url,id,name}))} : {})})) : [];
 
 
 /** A tab's gate address is its session state, not part of configuration history
@@ -194,6 +196,11 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   function clearRedirectChain(tab) {
     tab.redirectChain = null;
   }
+  function retireRepeatGate(tab) {
+    tab.repeatGateRetired = true;
+    tab.repeatGateOwned = false;
+    tab.restoredContinues = null;
+  }
   function observeUrl(tab, url, sameDocument = false, extensionNavigation = false) {
     if (url == null) return;
     // A fragment change can be reported after the Tabs URL already moved.
@@ -202,6 +209,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         (tab.mediaHold.url === tab.url || tab.mediaHold.url === tab.urlChangeObserved?.from))
       tab.mediaHold.url = url;
     if (tab.url === url) return;
+    if (tab.url && tab.url !== 'about:blank') retireRepeatGate(tab);
     if (!extensionNavigation && (tab.redirectChain || tab.navigationFailure) && canonicalURL(tab.url) !== canonicalURL(url)) {
       clearRedirectChain(tab);
       tab.navigationFailure = null;
@@ -572,6 +580,16 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       return confirmed.length ? [[rule,expiry,confirmed]] : [];
     });
   }
+  function ownsRestoredRepeatGate(tab,proof) {
+    // Issued gates already carry background membership evidence (possibly
+    // empty). A copied address, a superseded gate, or two copies of the same
+    // session gate cannot establish ownership of a completed countdown.
+    if (tab.repeatGateRetired || !Array.isArray(proof.backgroundWaits)) return false;
+    if (Array.isArray(proof.repeatContinues)) {
+      for (const other of records.values()) if (other !== tab && other.url === tab.url) return false;
+    }
+    return true;
+  }
   async function restoreSessions() {
     await Promise.all([...records.values()].map(async tab => {
       // Firefox restores tab values before replacing the initial about:blank.
@@ -588,6 +606,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
           await upgradeNavigationKeys(proof.navigationObligations);
           const matches = validatedMatches(proof,tab,true);
           tab.savedGateProof = proof;
+          tab.repeatGateOwned = ownsRestoredRepeatGate(tab,proof);
+          tab.restoredContinues = tab.repeatGateOwned && Array.isArray(proof.repeatContinues) ? proof.repeatContinues : null;
           // An older record identifies the gate but not who opened it.
           tab.gate.fileGate = proof.fileGate === true;
           tab.gate.manualFirefoxGate = proof.manualFirefoxGate === true;
@@ -793,6 +813,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     return warmScan;
   }
   const sameDecisions = (a,b) => a.length === b.length && a.every((entry,i) => Array.isArray(b[i]) && entry.length === b[i].length && entry.every((value,j) => value === b[i][j]));
+  const sameRepeatContinues = (a,b) => a === b || Array.isArray(b) && Array.isArray(a) && sameDecisions(a,b);
   async function saveDocumentProof(tab, readerKey) {
     if (!tab.gateProof || !readerKey && !tab.documentId && !tab.readerSwitch) return;
     const matches = tab.gateProof.matches.filter(([id,key,,refer]) =>
@@ -1085,8 +1106,12 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         if ((inScope || continuingBackground) && decision === true || p.classicMatch?.accounting) matched.set(tab.id,p);
         else if (!parkedGate && !p.visitPending && !p.waitPending) continue;
         next.set(tab.id,p);
-        if (!before) actions.push({type:'open',site:site.id,tab:tab.id,...p,...(restoredWait?.length && {backgroundWait:restoredWait})});
-        else if (changed(before,p)) actions.push({type:'activity',site:site.id,tab:tab.id,...p});
+        if (!before) {
+          const repeatContinue = !site.classicPolicy && decision === true && p.waitGate
+            ? tab.restoredContinues?.find(entry => entry?.[0] === site.id)?.[1] : null;
+          actions.push({type:'open',site:site.id,tab:tab.id,...p,...(restoredWait?.length && {backgroundWait:restoredWait}),
+            ...(repeatContinue && {repeatContinue})});
+        } else if (changed(before,p)) actions.push({type:'activity',site:site.id,tab:tab.id,...p});
       }
       for (const id of prior.keys()) if (!next.has(id)) actions.push({type:'close',site:site.id,tab:id});
       desired.set(site.id,matched);
@@ -1099,6 +1124,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     // ending a visit when its last tab is replaced at the same instant.
     engine.applyAll(actions,[...records.values()].map(tab => {
       const p = page(tab), scope = navigationSites(tab,p);
+      tab.restoredContinues = null;
       return {id:tab.id,url:p.url,navigation:tab.documentGeneration ?? 0,gated:p.gated,
         navigationObligations:tab.gate ? validatedNavigationObligations(tab.gateProof) : undefined,...scope};
     }));
@@ -1137,7 +1163,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       if (!current) return site.classicPolicy ? [] : [snapshot];
       const perTab = {...snapshot,state:current.state,gate:current.gate,gateName:current.gateName,
         waitSeconds:current.waitSeconds,waitRequireFocus:current.waitRequireFocus,waitAutoContinue:current.waitAutoContinue,
-        waitReady:current.waitReady,waitAutoStart:current.waitAutoStart,waitStartRequested:current.waitStartRequested,warning:current.warning,
+        waitReady:current.waitReady,waitAutoStart:current.waitAutoStart,waitStartRequested:current.waitStartRequested,repeatContinue:current.repeatContinue,warning:current.warning,
         waitOnly:current.excludedReason !== null && Boolean(current.gate),
         ...(background ? {backgroundWait:current.backgroundWait,response:current.state === 'blocked' ? snapshot.response : null} : {})};
       if (site.classicPolicy) {
@@ -1271,6 +1297,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     const backgroundWaits = issuing || Array.isArray(tab.gateProof?.backgroundWaits) ?
       state.sites.flatMap(({id,backgroundWait}) => backgroundWait?.length ?
         [[id,nativeSites.find(site => site.id === id).backgroundWaitKey,backgroundWait]] : []) : undefined;
+    const repeatContinues = tab.repeatGateOwned && state.sites.some(site => site.repeatContinue) ?
+      state.sites.flatMap(site => site.repeatContinue ? [[site.id,site.repeatContinue]] : []) : undefined;
     const previous = tab.savedGateProof;
     const fileGate = /^file:/i.test(state.target) ? !tab.gate || tab.gate.fileGate === true : undefined;
     const manualFirefoxGate = MANUAL_FIREFOX_PAGE.test(state.target) ? !tab.gate || tab.gate.manualFirefoxGate === true : undefined;
@@ -1278,7 +1306,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         previous.fileGate === fileGate && previous.manualFirefoxGate === manualFirefoxGate &&
         sameDecisions(matches,previous.matches) &&
         JSON.stringify(navigationObligations) === JSON.stringify(previous.navigationObligations) &&
-        JSON.stringify(backgroundWaits) === JSON.stringify(previous.backgroundWaits)) return;
+        JSON.stringify(backgroundWaits) === JSON.stringify(previous.backgroundWaits) &&
+        sameRepeatContinues(repeatContinues,previous.repeatContinues)) return;
     if (!matches.length && !readerBack && navigationObligations === undefined && backgroundWaits === undefined && !fileGate && !manualFirefoxGate) {
       tab.gateProof = null;
       if (previous && await writeSession(tab,gateSessionKey,null)) tab.savedGateProof = null;
@@ -1287,16 +1316,18 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     const payload = {gateKey:await fingerprint(url),matches,readerBack,...(fileGate !== undefined ? {fileGate} : {}),
       ...(manualFirefoxGate !== undefined ? {manualFirefoxGate} : {}),
       ...(navigationObligations !== undefined ? {navigationObligations} : {}),
-      ...(backgroundWaits !== undefined ? {backgroundWaits} : {})};
+      ...(backgroundWaits !== undefined ? {backgroundWaits} : {}),
+      ...(repeatContinues && {repeatContinues})};
     if (issuing) return payload;
     await saveGateProof(tab,state.target,payload);
   }
   async function saveGateProof(tab,target,payload) {
-    const before = tab.gateProof?.backgroundWaits, after = payload.backgroundWaits;
+    const before = tab.gateProof, priorBackground = before?.backgroundWaits, nextBackground = payload.backgroundWaits;
     tab.gateProof = {target:matchingURL(target),...payload};
-    // Persist the associated repeat debit or completion on this turn, not
-    // at some later periodic checkpoint after the gate has been changed.
-    if ((before?.length || after?.length) && JSON.stringify(before) !== JSON.stringify(after)) checkpointPending = true;
+    // Keep the durable debt in sync with its gate evidence rather than
+    // waiting for the next periodic checkpoint.
+    if ((priorBackground?.length || nextBackground?.length) && JSON.stringify(priorBackground) !== JSON.stringify(nextBackground) ||
+        payload.repeatContinues && !sameRepeatContinues(payload.repeatContinues,before?.repeatContinues)) checkpointPending = true;
     if (await writeSession(tab,gateSessionKey,payload)) tab.savedGateProof = payload;
   }
   async function sendChildMediaHold(tabId, frameId, holdVersion, hold) {
@@ -1374,6 +1405,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         visit:crypto.randomUUID()}));
       const proof = await rememberGateMatches(tab,state,url,readerBack,owed,true);
       if (await navigate(tab,url)) {
+        tab.repeatGateOwned = true;
         tab.gate.fileGate = proof.fileGate === true;
         tab.gate.manualFirefoxGate = proof.manualFirefoxGate === true;
         await saveGateProof(tab,state.target,proof);
@@ -2103,7 +2135,10 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     const block = tab.customBlock;
     const fromAddressBar = detail.transitionQualifiers?.includes('from_address_bar');
     // Cold replay can see the user commit before the tab's proof is read.
-    if (fromAddressBar) tab.customBlockSessionRetired = true;
+    if (fromAddressBar) {
+      tab.customBlockSessionRetired = true;
+      retireRepeatGate(tab);
+    }
     const restoreCommit = detail.transitionQualifiers?.includes('forward_back') || detail.transitionType === 'reload';
     tab.customRestoreCommitted = restoreCommit && !fromAddressBar;
     // Firefox can first commit a restored placeholder at the saved address,
@@ -2243,6 +2278,10 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       switch (message.action) {
         case 'status': break;
         case 'close':
+          if (tab.savedGateProof?.repeatContinues) {
+            const {repeatContinues,...proof} = tab.savedGateProof;
+            if (await writeSession(tab,gateSessionKey,proof)) tab.savedGateProof = proof;
+          }
           await browser.tabs.remove(tab.id);
           records.delete(tab.id);
           browserVersion++;
@@ -2299,8 +2338,10 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         (isLegacyEntry(rule,installed) || rule.classicPolicy && !rule.classicPolicy.activeBlock));
       const backgroundWait = !site.classicPolicy && site.tabScope === 'background' &&
         installed.rules.some(rule => member(rule) && (rule.kind === 'entry' || rule.kind === 'repeat'));
-      const key = navigation || backgroundWait ? await fingerprint(selectorIdentity(site)) : null;
+      const repeatContinue = !site.classicPolicy && installed.rules.some(rule => member(rule) && rule.kind === 'repeat');
+      const key = navigation || backgroundWait || repeatContinue ? await fingerprint(selectorIdentity(site)) : null;
       return {...site,...await matchKeys(site),navigationKey:navigation ? key : null,backgroundWaitKey:backgroundWait ? key : null,
+        repeatContinueKey:repeatContinue ? key : null,
         filterKey:site.blockAction === 'filter' ? await fingerprint(JSON.stringify([site.filter,site.classicPolicy?.filterCustom])) : null,
         ...await redirectKeys(site)};
     }))};
@@ -2502,7 +2543,10 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         tab.scopeOrder = order;
         tab.detached = false;
       }));
-      listener(browser.tabs.onReplaced,(added,removed) => topologyChanged(added,removed,() => records.delete(removed)));
+      listener(browser.tabs.onReplaced,(added,removed) => topologyChanged(added,removed,() => {
+        records.delete(removed);
+        retireRepeatGate(record(added));
+      }));
       listener(browser.windows?.onFocusChanged, id => {
         if (!hasScanned) coldFocusOrder = ++observationOrder;
         event(() => { if (id >= 0) lastFocusedWindow = id; focusWindow = id; });

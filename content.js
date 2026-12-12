@@ -524,6 +524,23 @@ function hideAlert() {
 // Holding a document is separate from restoring playback after a real gate.
 const MEDIA_FRAMES = "iframe,frame";
 const MEDIA_ELEMENTS = "video,audio";
+const MEDIA_SOURCES = ":scope > source[src]";
+
+function mediaSourceKey(url) {
+	// Blob URLs and streams don't identify a resource across page loads.
+	// Don't copy or hash large inline media, or put any URL in the handoff.
+	if (url.length > 4096 || !/^(?:https?|file):\/\//.test(url)) return;
+	// Synchronous FNV-1a 64, split into 32-bit words. This is an equality
+	// hint, not a credential or proof, and works on ordinary HTTP pages.
+	let hi = 0xcbf29ce4, lo = 0x84222325;
+	for (let i = 0; i < url.length; i++) {
+		lo = (lo ^ url.charCodeAt(i)) >>> 0;
+		const product = lo * 435;
+		hi = (Math.imul(hi, 435) + Math.imul(lo, 256) + Math.floor(product / 0x100000000)) >>> 0;
+		lo = product >>> 0;
+	}
+	return hi.toString(16).padStart(8, "0") + lo.toString(16).padStart(8, "0");
+}
 
 function cancelMediaRestore() {
 	if (gMediaRestore) {
@@ -592,10 +609,12 @@ function pauseWebsiteMedia(message) {
 				for (const kind of ["video", "audio"]) {
 					doc.querySelectorAll(kind).forEach((media, index) => {
 						const seconds = media.currentTime, playing = !media.paused && !media.ended;
-						if (capture && Number.isFinite(seconds) && (seconds > 0 || playing)) {
-							entries.push({kind, index, seconds, playing, ...(path.length ? {frame:path} : {})});
-						}
 						pause(media);
+						if (capture && entries.length < 16 && Number.isFinite(seconds) && (seconds > 0 || playing)) {
+							const sourceKey = !media.srcObject && mediaSourceKey(media.currentSrc || media.src);
+							entries.push({kind, index, seconds, playing, ...(path.length ? {frame:path} : {}),
+								...(sourceKey ? {sourceKey} : {})});
+						}
 					});
 				}
 			}
@@ -640,19 +659,31 @@ function findWebsiteMedia(target, watch) {
 	return doc.querySelectorAll(entry.kind)[entry.index];
 }
 
+function matchesWebsiteMediaSource(media, key) {
+	if (media.srcObject) return false;
+	const src = media.getAttribute("src");
+	if (src !== null) return src ? mediaSourceKey(media.src) === key : undefined;
+	const current = media.currentSrc;
+	if (current && media.readyState >= HTMLMediaElement.HAVE_METADATA) return mediaSourceKey(current) === key;
+	const sources = media.querySelectorAll(MEDIA_SOURCES);
+	for (const source of sources) {
+		if (mediaSourceKey(source.src) === key) return null;
+	}
+	return sources.length || current ? false : undefined;
+}
+
 function watchWebsiteMediaSource(media) {
-	// Keep source identity in this restore only, never in the gate or history.
+	// Keep raw source URLs local to this restore for post-binding changes.
 	// currentSrc may be empty until a preload=none player selects a resource.
 	const {src, srcObject} = media;
 	let current = media.currentSrc;
-	const selector = ":scope > source[src]";
-	const sources = src || srcObject ? null : Array.from(media.querySelectorAll(selector), node => node.src);
+	const sources = src || srcObject ? null : Array.from(media.querySelectorAll(MEDIA_SOURCES), node => node.src);
 	if (!src && !srcObject && !current && !sources.length) return;
 	return () => {
 		const resolved = media.currentSrc;
 		if (media.src !== src || media.srcObject !== srcObject || (current && resolved && current !== resolved)) return false;
 		if (sources) {
-			const nodes = media.querySelectorAll(selector);
+			const nodes = media.querySelectorAll(MEDIA_SOURCES);
 			if (nodes.length !== sources.length || sources.some((url, i) => url !== nodes[i].src)) return false;
 		}
 		current ||= resolved;
@@ -683,8 +714,9 @@ function restoreWebsiteMedia(message) {
 	function updateButton() {
 		let offer = false, active = false;
 		for (const target of targets) {
-			offer ||= target.retry || (!waiting && !target.media && target.entry.playing);
-			active ||= waiting || !!target.media || target.entry.playing;
+			const opaquePending = target.entry.playing && !target.entry.sourceKey;
+			offer ||= target.retry || (!waiting && !target.media && opaquePending);
+			active ||= waiting || !!target.media || opaquePending;
 		}
 		if (!active) {
 			cancelMediaRestore();
@@ -716,6 +748,7 @@ function restoreWebsiteMedia(message) {
 	}
 	function getMedia(target, watch) {
 		const media = findWebsiteMedia(target, watch);
+		if (target.candidate && media !== target.candidate) return null;
 		if (target.media && (media !== target.media || !target.source())) return null;
 		return media;
 	}
@@ -775,6 +808,17 @@ function restoreWebsiteMedia(message) {
 			} else if (target.media) {
 				if (fromButton && target.retry && !target.playing) play(target, true);
 			} else if (media && (waiting || fromButton)) {
+				if (target.entry.sourceKey) {
+					const matches = matchesWebsiteMediaSource(media, target.entry.sourceKey);
+					if (matches === false) discard(target);
+					if (matches === null) {
+						// Let Firefox select a playable <source> without seeking
+						// or playing. Don't let a neighbor take this one's place.
+						target.candidate = media;
+						if (media.preload !== "metadata") media.preload = "metadata";
+					}
+					if (!matches) continue;
+				}
 				const source = watchWebsiteMediaSource(media);
 				if (!source) continue;
 				target.media = media;

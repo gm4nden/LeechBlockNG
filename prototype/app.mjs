@@ -447,10 +447,8 @@ function renderGeneral(root,effective) {
 function dialog(title,content,accept) {
 	const d=$('confirm'); if(d.open) return Promise.resolve(false);
 	$('dialog-title').textContent=title; $('dialog-body').replaceChildren(content);
-	$('dialog-accept').textContent=accept || ''; $('dialog-accept').hidden=!accept; $('dialog-accept').disabled=false;
-	const cancel=d.querySelector('[value=cancel]');
-	cancel.textContent=accept ? 'Cancel' : 'Close';
-	cancel.formNoValidate=true;
+	$('dialog-accept').textContent=accept || ''; $('dialog-accept').hidden=!accept; $('dialog-accept').disabled=!accept;
+	d.querySelector('[value=cancel]').textContent=accept ? 'Cancel' : 'Close';
 	d.returnValue='cancel'; return new Promise(resolve => {
 		d.addEventListener('close',() => {const accepted=d.returnValue==='ok'; $('dialog-body').replaceChildren(); resolve(accepted);},{once:true});
 		d.showModal();
@@ -521,11 +519,6 @@ async function confirmProtection(beforeConfig, afterConfig, otherChanges) {
 		accept.disabled=password.value!==inherited.value;
 		const hint=password.value && accept.disabled ? 'The Advanced password did not match.' : '';
 		if(feedback.textContent!==hint) feedback.textContent=hint;
-	});
-	password.addEventListener('keydown',event=>{
-		if(event.key!=='Enter' || event.isComposing) return;
-		event.preventDefault();
-		if(!accept.disabled) accept.click();
 	});
 	const decision=dialog(title,box,action);
 	accept.disabled=true;
@@ -657,9 +650,11 @@ async function reviewRestoredPasswords(target, diff, title, accept, {always=fals
 	if(sharedPasswords.length) {
 		box.append(list(sharedPasswords.map(problem=>classicPasswordProblem(options,problem))));
 		const link=el('a','Advanced options');
-		link.href='/options.html'; link.target='_blank'; link.rel='noopener';
-		const tip=el('p','Without the shared password, the page blocks access without offering password entry. To save this draft, set the password in General settings in ');
-		tip.append(link,', then review the draft against the latest version.'); box.append(tip);
+		link.href='/options.html';
+		const tip=el('p','Without the shared password, the page blocks access without offering password entry. Set the password under General in ');
+		tip.append(link,' (show full options if needed) and save there. Then return to History and ',
+			always ? 'reopen the restore review.' : 'review the draft against the latest version.');
+		box.append(tip);
 	}
 	const blocked=retained && sharedPasswords.length>0;
 	const fields=blocked ? [] : [
@@ -790,7 +785,8 @@ async function start() {
 		if(!await dialog('Discard your unsaved changes?',el('p','This returns the draft to the latest saved version. Saved versions are kept.'),'Discard draft') || !workspace) return;
 		try {await replaceDraft(saved(),workspace.revision); message('Draft discarded.');} catch(e) {visibleError(e);}
 	};
-	$('save').onclick=save; $('confirm').querySelector('button[value=cancel]').formNoValidate=true;
+	$('save').onclick=save;
+	$('confirm').querySelector('button[value=cancel]').onclick=()=>$('confirm').close('cancel');
 	document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault(); if(!$('confirm').open)save();}});
 	if(live) setInterval(()=>refreshLive().catch(visibleError),1000);
 	window.addEventListener('focus',()=>refresh().catch(visibleError)); $('workspace').hidden=false;render();

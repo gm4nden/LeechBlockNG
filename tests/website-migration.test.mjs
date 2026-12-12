@@ -417,6 +417,33 @@ test('redacted password pages require the selected credential unless Close Tab o
   }
 });
 
+test('redacted Website rollback retains the allowance and identity after using a Classic Password Page', () => {
+  const {config} = migration(optionsFor(1,[{sites:'limits.example',limitMins:'20',limitPeriod:'3600',timerId:timerId(1)}]));
+  const saved = bySet(config,1);
+  saved.amount = 15;
+  const backup = exportSettings(config);
+  const passwordSetSpec1 = 'local-credential';
+  const {draft:passwordPage} = classicDraft(config,config.legacy.options,
+    {...config.legacy.options,blockURL1:'password.html?$S&$U',passwordSetSpec1},compileClassic,NOW);
+  assert.equal(bySet(passwordPage,1),undefined);
+  const effective = compileInstalledRules(passwordPage);
+  const classic = bySet(effective,1);
+  assert.equal(classic.id,saved.id);
+  assert.equal(classic.allowPassword,true);
+  assert.equal(effective.sites.find(site=>site.id===classic.members[0]).blockAction,'password');
+
+  const {config:restored} = parseImport(backup,{now:NOW,previous:passwordPage});
+  assert.equal(restored.legacy.options.passwordSetSpec1,passwordSetSpec1);
+  assert.deepEqual(bySet(restored,1),saved);
+  assert.deepEqual(restored.sites,config.sites);
+
+  const {draft,losses} = classicDraft(restored,restored.legacy.options,
+    {...restored.legacy.options,setName1:'Renamed'},compileClassic,NOW);
+  assert.deepEqual(losses,[]);
+  assert.deepEqual(bySet(draft,1),{...saved,name:'Renamed'});
+  assert.equal(draft.legacy.options.passwordSetSpec1,passwordSetSpec1);
+});
+
 test('new format preserves independent settings and all replenishment choices', () => {
   const config = sampleConfig();
   const short = config.rules.find(rule => rule.id === 'yt-short');

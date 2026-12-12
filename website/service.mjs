@@ -392,10 +392,10 @@ export async function connectWebsite(browser,classic) {
   }
   function inspectImport(actor,text,source){
     repo.denyAccess(actor);
-    const missingPasswords=source ? [] : undefined;
+    const missingPasswords=[];
     const base=repo.revision(), plan=parseImport(text,{previous:repo.config(),now:Date.now(),classicSync:source==='classic',effectiveLegacyOptions:classic.effectiveOptions,missingPasswords});
     const preview=previewImport(actor,base,plan.config,plan.notices);
-    if(missingPasswords?.length) {
+    if(missingPasswords.length) {
       previews.get(actor).missingPasswords=missingPasswords;
       preview.missingPasswords=missingPasswords;
     }

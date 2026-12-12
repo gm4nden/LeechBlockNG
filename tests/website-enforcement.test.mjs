@@ -320,6 +320,105 @@ test(`a shared repeat ${completion ? 'paid by '+completion : 'not yet started'} 
   }
 });
 
+for (const restore of ['shared gates','focused background gate','fresh visit','copied gate','changed gate address','changed selector','changed duration','changed focus'])
+test(`a repeat at Continue resumes only on its authenticated gate (${restore})`,async t=>{
+  const config=fixture(), repeat=config.rules.find(r=>r.kind==='repeat');
+  config.rules=[repeat];
+  config.sites[0].basis='open';
+  const background=restore==='focused background gate';
+  if (background) config.sites[0].tabScope='background';
+  Object.assign(repeat,{interval:1,waitSeconds:30,autoStart:false,requireFocus:true,autoContinue:false});
+  const shared=restore==='shared gates', outside='https://outside.invalid/';
+  const api=browserFixture([tab(1,yt,{active:!background}),
+    ...(shared || background ? [tab(2,shared ? other : outside,{active:background})] : [])]);
+  const first=await setup(t,config,api);
+  await first.step(60);
+  if (background) {
+    api.activate(1);
+    await first.flush();
+  }
+  const address=api.tabsById.get(1).url;
+  const sibling=shared && api.tabsById.get(2).url;
+  assert.equal(gate(address).url,yt);
+  assert.equal((await api.gateAction(1,'start')).state,'waiting');
+  if (shared) {
+    await first.step(15);
+    api.focus(false);
+    await first.flush();
+    const canceled=await api.gateAction(2,'status');
+    assert.equal(canceled.state,'click');
+    assert.equal(canceled.waitSeconds,30);
+    api.focus(true);
+    api.activate(2);
+    await first.flush();
+    assert.equal((await api.gateAction(2,'start')).state,'waiting');
+  }
+  first.advance(30);
+  assert.equal((await api.gateAction(1,'status')).state,'continue');
+  const proof=shared && await api.sessions.getTabValue(1,gateSessionKey);
+  if (restore==='fresh visit') await api.gateAction(1,'close');
+  const checkpoint=first.saved.at(-1);
+  const debt=checkpoint.sites.youtube.repeats[repeat.id];
+  assert.equal(debt.due,true);
+  assert.equal(debt.counted,minute);
+  await first.live.stop();
+
+  let id=1;
+  if (restore==='fresh visit' || restore==='copied gate') {
+    if (restore==='copied gate') await api.tabs.remove(1);
+    id=3;
+    api.open(tab(id,restore==='fresh visit' ? yt : address,{active:true}));
+  } else if (restore==='changed gate address') {
+    api.change(id,{url:gateURL+'#'+encodeURIComponent(JSON.stringify({...gate(address),visit:'different'}))});
+  } else if (restore==='changed selector') {
+    config.sites[0].patterns.push('new.example.com');
+  } else if (restore==='changed duration') {
+    repeat.waitSeconds=45;
+  } else if (restore==='changed focus') {
+    repeat.requireFocus=false;
+  }
+
+  const next=await setup(t,config,api,{start:first.clock()+10*minute,checkpoint});
+  const restored=await api.gateAction(id,'status');
+  assert.equal(restored.repeat,true);
+  assert.deepEqual(next.live.checkpoint().sites.youtube.repeats[repeat.id],debt);
+  if (!shared && !background) {
+    assert.equal(restored.state,'click');
+    assert.equal(restored.waitSeconds,repeat.waitSeconds);
+    assert.equal((await api.gateAction(id,'continue')).state,'click');
+    assert.equal(gate(api.tabsById.get(id).url).url,yt);
+    return;
+  }
+
+  assert.equal(api.tabsById.get(id).url,address,'restart must not admit the tab');
+  assert.equal(restored.state,'continue');
+  assert.equal(restored.waitSeconds,0);
+  if (shared) {
+    assert.equal(api.tabsById.get(2).url,sibling);
+    assert.equal((await api.gateAction(2,'status')).state,'continue');
+  }
+  await next.step(30);
+  assert.equal((await api.gateAction(shared ? 2 : id,'continue')).state,'allowed');
+  await next.flush();
+  assert.equal(api.tabsById.get(id).url,yt);
+  assert.deepEqual(next.saved.at(-1).sites.youtube.repeats[repeat.id],{counted:0,due:false});
+  if (!shared) return;
+  assert.equal(api.tabsById.get(2).url,other);
+  await next.step(60);
+  const dueAgain=next.live.checkpoint();
+  assert.equal(dueAgain.sites.youtube.repeats[repeat.id].due,true);
+  await next.live.stop();
+
+  // Even if an old SessionStore value survives, it cannot pay the next debt.
+  await api.tabs.remove(2);
+  api.change(1,{url:address,active:true});
+  await api.sessions.setTabValue(1,gateSessionKey,proof);
+  await setup(t,config,api,{start:next.clock(),checkpoint:dueAgain});
+  const again=await api.gateAction(1,'status');
+  assert.equal(again.state,'click');
+  assert.equal(again.waitSeconds,30);
+});
+
 for (const restore of ['real gate','copied gate','changed gate address','changed selector','no outstanding repeat'])
 test(`a focused background interruption survives restart only with its own pending gate (${restore})`,async t=>{
   const config=fixture(), repeat=config.rules.find(r=>r.kind==='repeat');

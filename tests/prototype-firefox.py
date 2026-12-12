@@ -314,7 +314,7 @@ def walkthrough(browser, url, screenshots):
         return css(f'.preview-gate-{state}').is_displayed()
     test_address('https://example.test/work/report');assert draft_state('allowed')
     test_address('https://example.test/watch');assert draft_state('blocked') and 'grayscale' in text('.preview-gate').lower()
-    assert '→ Blocked' in text('.preview-impact')
+    assert '→ Access filtered' in text('.preview-impact')
     show_preview_detail('rule-details'); assert css('.preview-result:first-child .preview-state-allowed').is_displayed()
     show_preview_detail('timed-access');enter(css('[data-preview-control=timer-minutes]'),'1');preview('timer-override')
     assert draft_state('allowed');preview('advance-1m');assert draft_state('blocked')

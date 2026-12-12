@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {connectWebsite} from '../website/service.mjs';
 import {withCurrentAccess} from '../prototype/workspace.mjs';
 import {makePasswordVerifier} from '../prototype/demo-credentials.mjs';
+import {asLegacyText} from './fixtures/website-legacy.mjs';
 
 const root='moz-extension://draft-test/';
 const initialTime=new Date(2026,11,7,10,5).getTime();
@@ -198,6 +199,21 @@ test('Sync replacements require valid local verifiers and restore both native ch
   assert.equal(restored.config.sites[0].blockPassword,website);
   assert.doesNotMatch(JSON.stringify(restored.versions),/pbkdf2-sha256/);
   assert.deepEqual(await f.browser.storage.sync.get(null),sync);
+});
+
+for(const format of ['txt','json'])
+test(`an Advanced ${format} backup can be restored without the original settings password but cannot disable access control`,async t=>{
+  const f=await setup(t), raw={...backup('Beta'),oa:'1'};
+  const text=format==='txt'?asLegacyText(raw):JSON.stringify(raw);
+  const plan=await f.send(1,'inspect-import',{text});
+  await assert.rejects(f.accept(1,plan),/missing passwords/);
+  const {importId}=await f.send(1,'accept-import',{candidate:plan.candidate,replacements:['local password']});
+  plan.config.legacy.options.password='local password';
+  await f.commit(1,0,plan.config,importId);
+  assert.equal((await f.read(1)),null);
+  const {workspace}=await f.send(1,'unlock',{value:'local password'});
+  assert.equal(workspace.config.legacy.options.sites1,'beta.example');
+  assert.doesNotMatch(await f.send(1,'export'),/local password/);
 });
 
 test('a recovered import keeps deliberate website password removal, unlike a redacted external file',async t=>{

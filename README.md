@@ -34,7 +34,7 @@ Settings backups contain rules, not browsing time. Importing a matching rule kee
 
 Firefox Sync backups are manual. In **General settings → Browser sync**, **Review synced settings** opens the website backup, or the Classic backup if it is the only one. If both exist, use **Review Classic synced settings** to inspect the Classic copy too. **Upload saved settings** replaces only the website backup, never unsaved edits or the settings and counters used by installations still running Classic.
 
-Website backups in Sync omit passwords and access codes. Review keeps matching local credentials. If any are missing, enter replacements to use the backup as a draft, or cancel the comparison to keep your settings. Replacements stay in this profile.
+Website backups omit passwords and access codes unless you select **Include passwords in export** for a file. Sync always omits them. In General settings, **Review import** and **Review synced settings** keep matching local credentials. If any are missing, enter replacements to use the backup as a draft, or cancel to keep your settings. Replacements stay in this profile.
 
 To update a hosted list without changing its URL, open its block set in **Advanced / Classic settings**. Choose **Show Full Options** if needed, then **Show Advanced Options → Download this list again when I save**. If the download fails or editing is locked, the last saved list stays active.
 

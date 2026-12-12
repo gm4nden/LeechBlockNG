@@ -134,6 +134,22 @@ async function presentSync(p,fields) {
   return preview;
 }
 
+for(const generalLocked of [false,true])
+test(`a protected block set ${generalLocked?'also locks':'does not lock'} General when General protection is ${generalLocked?'on':'off'}`,async t=>{
+  clock(t);
+  const p=await launch(t,{numSets:'1',timerId1:timerIds[0],sites1:'limits.example',days1:dayNames,
+    times1:'0000-2400',activeBlock1:true,prevOpts1:true,prevGenOpts1:generalLocked},[]);
+  const change={orp:'updated override password'};
+  if(generalLocked) await assert.rejects(p.classicSave(change),/protect/i);
+  else await p.classicSave(change);
+  await assert.rejects(p.classicSave({setName1:'Renamed',prevOpts1:false}),/protect/i);
+  const options=await p.readOptions();
+  assert.equal(options.orp,generalLocked?'':change.orp);
+  assert.equal(options.prevOpts1,true);
+  await p.visit();
+  assert.equal(outcome(p,1),'blocked');
+});
+
 test('a commit that wakes Firefox arms only the newly navigated matching tab',async t=>{
   clock(t);
   const saved={numSets:'1',sites1:'limits.example',times1:'0000-2400',days1:dayNames,activeBlock1:false};
