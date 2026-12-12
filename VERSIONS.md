@@ -1,4 +1,5 @@
-# Unreleased (private build)
+# Version 2.0.0 (private build)
+* Manage restrictions by website. Combine limits and waits, preview changes before saving, restore earlier settings from History, and schedule when settings can be edited.
 * Website restrictions and advanced block sets now use the same blocker. Classic backups and the advanced settings form remain supported. Updating an existing profile keeps its usage and active lockdowns; importing a settings file does not import usage.
 * Pause playback as soon as a limit redirects a page, even if the destination loads slowly. Keep pending background waits when selecting the interrupted tab.
 * History asks for a replacement password when restoring a deleted Advanced set that needs one. Preview distinguishes pages that spend an allowance from pages that will be blocked.
