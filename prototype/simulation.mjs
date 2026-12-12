@@ -443,10 +443,10 @@ function syncBackgroundWait(site) {
   if (changed) updateActivity(site);
 }
 
-function completeWait(site, time) {
+function completeWait(site, time, onRepeatObligationChange) {
   for (const rule of site.wait.due) if (rule.kind === 'repeat') {
     site.repeats.set(rule.id, 0);
-    site.repeatObligations.delete(rule.id);
+    if (site.repeatObligations.delete(rule.id)) onRepeatObligationChange?.();
   }
   // Completing a repeat can satisfy this visit's entry wait as before, but
   // cannot silently consume an entry gate temporarily deferred by override.
@@ -747,7 +747,7 @@ function canAdmitPassword(site, time) {
   return eligible;
 }
 
-function settle(site, now) {
+function settle(site, now, onRepeatObligationChange) {
   site.overrideApplied = false;
   if (!site.matchedTabCount) {
     site.state = site.tabs.size ? 'allowed' : 'closed';
@@ -772,7 +772,7 @@ function settle(site, now) {
     }
     if (wait.stage === 'click' && (wait.autoStart || wait.startRequested)) startWait(site, now);
     if ((wait.stage === 'continue' || wait.stage === 'waiting' && now >= wait.end) && waitReady(site)) {
-      if (wait.autoContinue) completeWait(site, now);
+      if (wait.autoContinue) completeWait(site, now, onRepeatObligationChange);
       else wait.stage = 'continue';
     }
     if (!blocked && site.wait) site.state = wait.stage;
@@ -1600,11 +1600,11 @@ export function convertCheckpoint(checkpoint, config) {
   return {checkpoint: converted, notices};
 }
 
-export function createEngine(config, {start, startElapsed, seeds = {}, checkpoint, requireGate = false, extensionURL = ''} = {}) {
-  return buildEngine(config, {start, startElapsed, seeds, checkpoint, requireGate, extensionURL});
+export function createEngine(config, {start, startElapsed, seeds = {}, checkpoint, requireGate = false, extensionURL = '', onRepeatObligationChange} = {}) {
+  return buildEngine(config, {start, startElapsed, seeds, checkpoint, requireGate, extensionURL, onRepeatObligationChange});
 }
 
-function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEvent, liveSites, liveLegacyVisits, liveRules, requireGate, extensionURL = '', previewTabs}) {
+function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEvent, liveSites, liveLegacyVisits, liveRules, requireGate, extensionURL = '', previewTabs, onRepeatObligationChange}) {
   config = compileInstalledRules(config);
   const physicalPreview = previewTabs != null;
   const record = onEvent;
@@ -1709,7 +1709,10 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
   }
   let clockOffset = new Date(savedWall).getTimezoneOffset();
   if (checkpoint?.clockOffset !== undefined && checkpoint.clockOffset !== clockOffset) {
-    for (const rule of budgetRules) rule.budget.refreshClock(now);
+    // An eastward move can place the pending boundary before the saved
+    // cursor in the new zone. Only age the old boundary if it actually elapsed.
+    const pendingResetThrough = clockOffset < checkpoint.clockOffset ? initial : null;
+    for (const rule of budgetRules) rule.budget.refreshClock(now, pendingResetThrough);
   }
   function nativeRate(rule, includeFilters = false) {
     const qualifies = site => !site.suspended && (site.state === 'allowed' || includeFilters && site.response?.action === 'filter');
@@ -1817,6 +1820,12 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     return changes;
   }
 
+  function oweRepeat(site, id) {
+    if (site.repeatObligations.has(id)) return;
+    site.repeatObligations.add(id);
+    onRepeatObligationChange?.();
+  }
+
   function settleSites(changes) {
     const earlier = new Set();
     for (const site of orderedSites) {
@@ -1826,7 +1835,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
           changes?.push(`${site.name}: ${label} expired`);
         }
       }
-      for (const rule of site.rules) if (repeatDue(site, rule)) site.repeatObligations.add(rule.id);
+      for (const rule of site.rules) if (repeatDue(site, rule)) oweRepeat(site, rule.id);
       site.lockdownUntil = Math.max(site.localLockdownUntil ?? 0, ...site.rules.filter(r=>r.enabled).map(r=>lockdowns.get(r.id) ?? 0)) || null;
       const globalOverride = site.classicPolicy ? elapsedTime(clock,overrideUsage.until) : nativeOverrideUntil;
       site.overrideUntil = Math.max(site.localOverrideUntil ?? 0,
@@ -1836,7 +1845,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
           visit.navigationRules.delete(site.rules[0].id);
           visit.navigationCandidates.delete(site.rules[0].id);
         }
-      const response = site.classicPolicy ? settleClassic(site,now,earlier) : settle(site, now);
+      const response = site.classicPolicy ? settleClassic(site,now,earlier) : settle(site, now, onRepeatObligationChange);
       if (response) changes?.push(response);
     }
   }
@@ -2299,7 +2308,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
           site.repeats.set(rule.id, counted);
           // Capture the obligation even if a schedule switches off at this
           // exact instant, or a later edit raises the interruption interval.
-          if (counted >= rule.interval * MINUTE) site.repeatObligations.add(rule.id);
+          if (counted >= rule.interval * MINUTE) oweRepeat(site, rule.id);
         }
       }
       now = next;
@@ -2657,7 +2666,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
         if (action.type === 'click') {
           if (shared?.stage === 'click') shared.startRequested = true;
           else if (tab?.legacyWait) startWait(site, now, tab);
-        } else if (shared?.stage === 'continue' && waitReady(site)) completeWait(site, now);
+        } else if (shared?.stage === 'continue' && waitReady(site)) completeWait(site, now, onRepeatObligationChange);
         else if (tab?.legacyWait?.stage === 'continue' && (site.classicPolicy || waitReady(site,tab))) completeLegacyWait(tab,now);
         break;
       }
@@ -2897,7 +2906,7 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     seeds: () => Object.fromEntries(budgetRules.map(rule => [rule.id, rule.budget.seed(now)])),
     reconfigure(nextConfig, convertedCheckpoint = checkpointNow()) {
       if (convertedCheckpoint.time !== wallTime(clock, now) || (convertedCheckpoint.elapsedTime ?? convertedCheckpoint.time) !== now) throw new RangeError('Configuration swap requires current accounting.');
-      return buildEngine(nextConfig, {start: wallTime(clock, now), checkpoint: convertedCheckpoint, liveSites: sites, liveLegacyVisits: legacyVisits, liveRules: rules, requireGate, extensionURL, previewTabs});
+      return buildEngine(nextConfig, {start: wallTime(clock, now), checkpoint: convertedCheckpoint, liveSites: sites, liveLegacyVisits: legacyVisits, liveRules: rules, requireGate, extensionURL, previewTabs, onRepeatObligationChange});
     },
   };
 }

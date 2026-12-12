@@ -14,6 +14,7 @@ var gTimerLayoutFrame = null;
 var gAlert;
 var gMediaRestore;
 var gMediaHold;
+let mediaHoldVersion = 0, mediaPageHidden = false;
 // The background can restart while this document is still open. A token
 // scoped to this content-script instance identifies that document without
 // putting a referrer, URL or page text in extension session storage.
@@ -554,7 +555,8 @@ function releaseMediaHold() {
 }
 
 function pauseWebsiteMedia(message) {
-	if (message.url !== document.URL || (message.documentId && message.documentId !== gWebsiteDocumentId)) return;
+	if (mediaPageHidden || message.url !== document.URL ||
+			(message.documentId && message.documentId !== gWebsiteDocumentId)) return;
 	if (gMediaHold) return gMediaHold.capture;
 	cancelMediaRestore();
 
@@ -613,7 +615,7 @@ function pauseWebsiteMedia(message) {
 	}
 	syncFrames(true);
 	gMediaHold = {
-		capture:{documentId:gWebsiteDocumentId, media:entries},
+		capture:{documentId:gWebsiteDocumentId, holdVersion:++mediaHoldVersion, media:entries},
 		stop:() => { for (const stop of watched.values()) stop(); }
 	};
 	return gMediaHold.capture;
@@ -621,18 +623,41 @@ function pauseWebsiteMedia(message) {
 
 // A child player is not the top-level player of the same kind/index. If the
 // expected embed is missing or its route changed, never substitute a neighbor.
-function findWebsiteMedia(entry, watch) {
+function findWebsiteMedia(target, watch) {
+	const {entry, frames} = target;
 	let doc = document;
-	for (const step of entry.frame ?? []) {
+	for (let i = 0; i < (entry.frame?.length ?? 0); i++) {
+		const step = entry.frame[i];
 		watch?.(doc);
 		const element = doc.querySelectorAll(MEDIA_FRAMES)[step.index];
-		if (!element || element.id !== step.id || (element.getAttribute("name") ?? "") !== step.name) return;
-		const child = element.contentDocument;
-		if (!child || child.URL !== step.url) return;
-		doc = child;
+		const child = element?.contentDocument;
+		if (!child || child.URL !== step.url || element.id !== step.id ||
+			(element.getAttribute("name") ?? "") !== step.name) return frames[i] ? null : undefined;
+		if (frames[i] && frames[i] !== child) return null;
+		frames[i] = doc = child;
 	}
 	watch?.(doc);
 	return doc.querySelectorAll(entry.kind)[entry.index];
+}
+
+function watchWebsiteMediaSource(media) {
+	// Keep source identity in this restore only, never in the gate or history.
+	// currentSrc may be empty until a preload=none player selects a resource.
+	const {src, srcObject} = media;
+	let current = media.currentSrc;
+	const selector = ":scope > source[src]";
+	const sources = src || srcObject ? null : Array.from(media.querySelectorAll(selector), node => node.src);
+	if (!src && !srcObject && !current && !sources.length) return;
+	return () => {
+		const resolved = media.currentSrc;
+		if (media.src !== src || media.srcObject !== srcObject || (current && resolved && current !== resolved)) return false;
+		if (sources) {
+			const nodes = media.querySelectorAll(selector);
+			if (nodes.length !== sources.length || sources.some((url, i) => url !== nodes[i].src)) return false;
+		}
+		current ||= resolved;
+		return true;
+	};
 }
 
 function restoreWebsiteMedia(message) {
@@ -641,93 +666,162 @@ function restoreWebsiteMedia(message) {
 	if (message.url !== document.URL || document.readyState === "loading") return false;
 	releaseMediaHold();
 	cancelMediaRestore();
-	let pending = message.media.filter(entry => entry.playing || entry.seconds > 0);
-	if (!pending.length) return true;
-	let button, timer;
-	const controller = new AbortController();
-	const retry = new Map(), watchers = new Map();
-	let cancelled = false;
-	function showResume() {
-		if (cancelled || button || !document.documentElement) return;
-		button = document.createElement("button");
-		button.type = "button";
-		button.className = "leechblock-resume-media";
-		button.textContent = "Resume playback";
-		button.title = "Resume interrupted playback. If this fails, use the page’s own playback controls.";
-		button.addEventListener("click", () => {
-			const failed = [...retry];
-			attempt();
-			for (const [media, entry] of failed) {
-				if (findWebsiteMedia(entry) === media) play(media, entry, true);
-				else retry.delete(media);
-			}
-			dismissIfDone();
-		});
-		document.documentElement.append(button);
+	const targets = new Set();
+	for (const entry of message.media) {
+		if (entry.playing || entry.seconds > 0) targets.add({entry, frames:entry.frame ? [] : null});
 	}
-	function dismissIfDone() {
-		if (!retry.size && !pending.length && button) {
+	if (!targets.size) return true;
+	let button, routeCheck, waiting = true;
+	const controller = new AbortController();
+	const watchers = new Map();
+	function onRoute() {
+		if (controller.signal.aborted) return false;
+		if (document.URL === message.url) return true;
+		cancelMediaRestore();
+		return false;
+	}
+	function updateButton() {
+		let offer = false, active = false;
+		for (const target of targets) {
+			offer ||= target.retry || (!waiting && !target.media && target.entry.playing);
+			active ||= waiting || !!target.media || target.entry.playing;
+		}
+		if (!active) {
+			cancelMediaRestore();
+		} else if (!offer && button) {
 			button.remove();
 			button = null;
+			clearInterval(routeCheck);
+		} else if (offer && !button && document.documentElement) {
+			button = document.createElement("button");
+			button.type = "button";
+			button.className = "leechblock-resume-media";
+			button.textContent = "Resume playback";
+			button.title = "Resume interrupted playback. If this fails, use the page’s own playback controls.";
+			button.addEventListener("click", event => {
+				if (event.currentTarget === button) attempt(true);
+			}, {signal:controller.signal});
+			document.documentElement.append(button);
+			// Older Firefox doesn't emit an event for pushState. Check only
+			// while a control is visible; every media action checks synchronously.
+			if (!window.navigation) routeCheck = setInterval(refresh, 1000);
 		}
 	}
-	function play(media, entry, fromButton = false) {
-		media.play().then(() => {
-			retry.delete(media);
-			dismissIfDone();
+	function discard(target) {
+		if (target.seek) target.media.removeEventListener("loadedmetadata", target.seek);
+		targets.delete(target);
+	}
+	function complete(target) {
+		if (!target.seek && !target.playing && !target.retry) targets.delete(target);
+	}
+	function getMedia(target, watch) {
+		const media = findWebsiteMedia(target, watch);
+		if (target.media && (media !== target.media || !target.source())) return null;
+		return media;
+	}
+	function stillSelected(target) {
+		if (!onRoute() || !targets.has(target)) return false;
+		if (getMedia(target) === target.media) return true;
+		discard(target);
+		updateButton();
+		return false;
+	}
+	function play(target, fromButton) {
+		target.playing = true;
+		target.media.play().then(() => {
+			if (!stillSelected(target)) return;
+			target.playing = target.retry = false;
+			complete(target);
+			updateButton();
 		}, () => {
-			if (cancelled || findWebsiteMedia(entry) !== media) return;
-			retry.set(media, entry);
-			showResume();
-			if (fromButton) button.textContent = "Use the page’s playback controls";
+			if (!stillSelected(target)) return;
+			target.playing = false;
+			target.retry = true;
+			updateButton();
+			if (fromButton && button) button.textContent = "Use the page’s playback controls";
 		});
 	}
-	function stopWatching() {
-		for (const stop of watchers.values()) stop();
-		watchers.clear();
-		clearTimeout(timer);
-	}
-	function attempt() {
-		if (cancelled || !pending.length) return;
+	function refresh() { attempt(false); }
+	function attempt(fromButton) {
+		if (!onRoute()) return;
 		const seen = new Set();
 		const watch = doc => {
 			seen.add(doc);
-			if (!watchers.has(doc)) watchers.set(doc, watchMediaDocument(doc, attempt, true));
-		};
-		pending = pending.filter(entry => {
-			const media = findWebsiteMedia(entry, watch);
-			if (!media || !(media.currentSrc || media.src || media.srcObject || media.querySelector("source[src]"))) return true;
-			const seek = () => {
-				if (findWebsiteMedia(entry) !== media) return;
-				try { media.currentTime = entry.seconds; } catch { /* Non-seekable streams. */ }
-			};
-			if (media.readyState >= HTMLMediaElement.HAVE_METADATA) seek();
-			else {
-				// A preload=none player won't emit loadedmetadata on its own.
-				media.addEventListener("loadedmetadata", seek, {once:true, signal:controller.signal});
-				media.preload = "metadata";
+			if (watchers.has(doc)) return;
+			const stop = watchMediaDocument(doc, refresh, true);
+			const view = doc.defaultView, navigation = view?.navigation;
+			navigation?.addEventListener("currententrychange", refresh);
+			if (!navigation) {
+				view?.addEventListener("popstate", refresh);
+				view?.addEventListener("hashchange", refresh);
 			}
-			if (entry.playing) play(media, entry);
-			else media.pause();
-			return false;
-		});
+			doc.addEventListener("emptied", refresh, true);
+			doc.addEventListener("loadstart", refresh, true);
+			watchers.set(doc, () => {
+				stop();
+				navigation?.removeEventListener("currententrychange", refresh);
+				if (!navigation) {
+					view?.removeEventListener("popstate", refresh);
+					view?.removeEventListener("hashchange", refresh);
+				}
+				doc.removeEventListener("emptied", refresh, true);
+				doc.removeEventListener("loadstart", refresh, true);
+			});
+		};
+		for (const target of targets) {
+			const media = getMedia(target, watch);
+			if (media === null) {
+				discard(target);
+			} else if (target.media) {
+				if (fromButton && target.retry && !target.playing) play(target, true);
+			} else if (media && (waiting || fromButton)) {
+				const source = watchWebsiteMediaSource(media);
+				if (!source) continue;
+				target.media = media;
+				target.source = source;
+				const seek = () => {
+					try { media.currentTime = target.entry.seconds; } catch { /* Non-seekable streams. */ }
+				};
+				if (media.readyState >= HTMLMediaElement.HAVE_METADATA) seek();
+				else {
+					// A preload=none player won't emit loadedmetadata on its own.
+					target.seek = () => {
+						if (!stillSelected(target)) return;
+						target.seek = null;
+						seek();
+						complete(target);
+						updateButton();
+					};
+					media.addEventListener("loadedmetadata", target.seek, {once:true, signal:controller.signal});
+					media.preload = "metadata";
+				}
+				if (target.entry.playing) play(target, fromButton);
+				else {
+					media.pause();
+					complete(target);
+				}
+			}
+		}
 		for (const [doc, stop] of watchers) if (!seen.has(doc)) {
 			stop();
 			watchers.delete(doc);
 		}
-		if (!pending.length) stopWatching();
+		updateButton();
 	}
-	timer = setTimeout(() => {
-		stopWatching();
-		if (pending.some(entry => entry.playing)) showResume();
+	const timer = setTimeout(() => {
+		waiting = false;
+		refresh();
 	}, 30000);
 	gMediaRestore = () => {
-		cancelled = true;
 		controller.abort();
-		stopWatching();
+		for (const stop of watchers.values()) stop();
+		watchers.clear();
+		targets.clear();
+		clearTimeout(timer);
+		clearInterval(routeCheck);
 		button?.remove();
 	};
-	attempt();
+	refresh();
 	return true;
 }
 
@@ -786,6 +880,11 @@ function handleMessage(message, sender, sendResponse) {
 			sendResponse(pauseWebsiteMedia(message));
 			break;
 
+		case "website-check-media-hold":
+			sendResponse(!!gMediaHold && message.documentId === gWebsiteDocumentId &&
+				message.holdVersion === gMediaHold.capture.holdVersion);
+			break;
+
 		case "website-release-media":
 			if (message.documentId === gWebsiteDocumentId) releaseMediaHold();
 			sendResponse({accepted:true});
@@ -813,6 +912,8 @@ function onBlur(event) {
 }
 
 function onPageHide(event) {
+	if (!event.isTrusted) return;
+	mediaPageHidden = true;
 	releaseMediaHold();
 	cancelMediaRestore();
 	finishTimerDrag(!!(gTimerDrag && gTimerDrag.keyboard));
@@ -839,6 +940,7 @@ notifyLoaded();
 window.addEventListener("focus", onFocus);
 window.addEventListener("blur", onBlur);
 window.addEventListener("pagehide", onPageHide);
+window.addEventListener("pageshow", event => { if (event.isTrusted) mediaPageHidden = false; });
 window.addEventListener("resize", scheduleTimerLayout);
 window.addEventListener("scroll", scheduleTimerLayout);
 document.addEventListener("fullscreenchange", onFullscreenChange);

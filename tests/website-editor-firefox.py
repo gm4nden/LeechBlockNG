@@ -455,6 +455,99 @@ def classic_after_website_import(w):
     print('PASS Classic previews and saves a form edit after a website-only import without losing the imported website.', flush=True)
 
 
+def deleted_advanced(w, folder):
+    w.settings()
+    editor = w.b.current_window_handle
+    raw = json.loads(backup())
+    raw.update(numSets='2', setName2='Beta advanced', sites2='beta.example',
+               times2='0000-2400', days2=127, activeBlock2=True, closeTab2=True)
+    preview(w, json.dumps(raw))
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'), 'Classic fixture was not staged')
+    initial = save(w, 1)
+    deleted = next(rule for rule in initial['rules'] if rule.get('legacySet') == 1)
+    timer = deleted['timer']['id']
+    nav(w, 'Alpha')
+    w.click(f'[data-editor-key="{deleted["id"]}-options"]')
+    w.click(f'[data-editor-detail="{deleted["id"]}-manage"] > summary')
+    w.button('Remove restriction')
+    assert all(rule['id'] != deleted['id'] for rule in save(w, 2)['rules'])
+
+    classic = w.tab(w.root+'options.html')
+    until(lambda:w.css('#deletedSetNotice1').is_displayed(), 'Classic did not explain the deleted set')
+    notice = w.text('#deletedSetNotice1')
+    assert 'no longer blocks' in notice and 'History' in notice
+    assert w.text('#blockSetName1') == 'Alpha allowance (deleted)'
+    assert not w.css('#sites1').is_enabled() and not w.css('#resetOpts1').is_enabled()
+
+    # Classic files have no tombstone metadata; a fresh import must see an
+    # empty row, not a live copy of the deleted rule or its identity.
+    w.click('#tabGeneral a')
+    if w.css('#fullOptsGen').is_displayed():
+        w.click('#fullOptsGen')
+    w.click('#exportPasswords')
+    w.click('#exportOptionsJSON')
+
+    def downloaded():
+        for file in folder.glob('*.json'):
+            if file.stat().st_size:
+                return file, json.loads(file.read_text(encoding='utf-8'))
+
+    file, exported = until(downloaded, 'Classic export was not downloaded')
+    assert exported['numSets'] == '2' and exported['sites2'] == 'beta.example'
+    assert {key:value for key,value in exported.items() if key.endswith('1')} == {'sites1':''}
+    w.click('.ui-dialog[aria-describedby="alertExportSuccess"] .ui-dialog-buttonpane button')
+
+    w.click('#tabBlockSet1 a')
+    w.click('#moveSetR1')
+    assert w.css('#deletedSetNotice2').is_displayed() and not w.css('#sites2').is_enabled()
+    w.click('#tabBlockSet1 a')
+    assert w.css('#sites1').is_enabled() and not w.css('#deletedSetNotice1').is_displayed()
+    fill(w, '#sites1', 'beta.example edited.example')
+    w.click('#saveOptions')
+    until(lambda:w.op('classic-read')['base']==3, 'edit to the other set did not save')
+
+    popup = w.tab(w.root+'add-sites.html')
+    until(lambda:w.css('#addSites').is_enabled() and w.css('#addSites').is_displayed(), 'Add Sites did not open')
+    choices = w.b.find_elements(By.CSS_SELECTOR, '#blockSet option')
+    assert not any(option.text.startswith('Alpha allowance') for option in choices)
+    next(option for option in choices if option.text=='Beta advanced').click()
+    fill(w, '#sites', 'added.example')
+    w.click('#addSites')
+    until(lambda:popup not in w.b.window_handles, 'Add Sites did not save to Beta')
+    w.b.switch_to_window(editor)
+    current = w.settings()['workspace']['config']
+    assert current['legacy']['options']['timerId2'] == timer
+    assert current['legacy']['options']['sites2'] == 'alpha.example'
+    assert current['legacy']['options']['sites1'].split() == ['beta.example', 'edited.example', 'added.example']
+    assert 2 in current['legacy']['converted'] and 2 not in current['legacy']['sets']
+    assert all(rule['id'] != deleted['id'] for rule in current['rules'])
+
+    # Importing a fresh row into the old numbered position must not inherit
+    # a deleted row's UI state. History can still restore the original.
+    w.b.switch_to_window(classic)
+    w.b.navigate(w.root+'options.html')
+    until(lambda:w.css('#setName1').is_displayed(), 'Classic editor did not reload')
+    w.click('#tabBlockSet2 a')
+    assert w.css('#deletedSetNotice2').is_displayed() and not w.css('#sites2').is_enabled()
+    w.click('#tabGeneral a')
+    w.css('#importFile').send_keys(str(file))
+    w.click('#importOptions')
+    imported = '.ui-dialog[aria-describedby="alertImportSuccess"] .ui-dialog-buttonpane button'
+    until(lambda:w.css(imported).is_displayed(), 'Classic backup was not staged')
+    w.click(imported)
+    w.click('#tabBlockSet2 a')
+    assert w.css('#sites2').is_enabled() and not w.css('#deletedSetNotice2').is_displayed()
+    w.b.switch_to_window(editor)
+    nav(w, 'General settings')
+    w.button('History')
+    w.b.find_element(By.XPATH,"//article[.//h3[text()='Version 1']]//button[text()='Restore as draft']").click()
+    w.click('#dialog-accept')
+    restored = save(w, 5)
+    assert any(rule['id'] == deleted['id'] for rule in restored['rules'])
+    print('PASS Deleted Classic sets are read-only, stay deleted when moved, and can be restored through History.', flush=True)
+
+
 def import_draft_cases(w):
     w.settings()
     primary = w.b.current_window_handle
@@ -599,12 +692,60 @@ def challenge_cases(w):
         w.click('#dialog-accept')
         until(lambda: w.text('#settings-access')=='Lock settings' and w.text('#view-title')!='Settings locked', 'active credential did not unlock settings')
 
+    def choose_mode(mode):
+        nav(w, 'Protection')
+        if not w.css('#protection-access').get_property('open'):
+            w.click('#protection-access > summary')
+        w.click(f'#settings-access-mode option[value="{mode}"]')
+
+    def review_challenge(label):
+        revision = w.op('status')['revision']
+        w.click('#save')
+        until(lambda: w.css('#confirm').is_displayed(), 'protection review did not open')
+        details = w.text('#dialog-body')
+        assert f'{label} required' in details and 'This tab will lock when you save' in details
+        assert 'Challenge removed' not in details and 'No challenge' not in details
+        return revision
+
+    def assert_challenge_saved(revision):
+        until(lambda: w.text('#view-title')=='Settings locked' and w.text('#settings-access')=='Unlock settings',
+              'saving a changed challenge did not lock settings')
+        assert w.op('status')['revision']==revision+1
+
+    def use_native_code():
+        choose_mode('code')
+        revision = review_challenge('Random access code')
+        w.click('#dialog-accept')
+        assert_challenge_saved(revision)
+        c, field = prompt('code')
+        assert len(c['code'])==8
+        unlock(field, c['code'])
+
+    def review_advanced_fallback(label):
+        choose_mode('none')
+        assert label in w.text('#protection-access > summary')
+        assert w.css('#settings-access-mode option[value="none"]').get_property('textContent')==label
+        assert 'General → Access Control' in w.text('#protection-access fieldset')
+        revision = review_challenge(label)
+        assert 'General → Access Control' in w.text('#dialog-body')
+        return revision
+
     apply_classic(oa='2', accessCodeImage=True)
     c, field = prompt('code', image=True, paste=True)
     unlock(field, c['code'])
     apply_classic(oa='2', accessCodeImage=False)
     c, field = prompt('code', paste=True)
     unlock(field, c['code'])
+    use_native_code()
+    revision = review_advanced_fallback('Random access code from Advanced settings')
+    assert not w.b.find_elements(By.CSS_SELECTOR, '#dialog-body input')
+    w.click('#dialog-accept')
+    assert_challenge_saved(revision)
+    c, field = prompt('code', paste=True)
+    assert len(c['code'])==32
+    unlock(field, c['code'])
+    print('PASS returning from a Website code to the Advanced code explains and activates the inherited challenge.', flush=True)
+
     fixture_password = 'disposable-example-credential'
     apply_classic(oa='1', password=fixture_password, hpp=True, prevPastePassword=False)
     _, field = prompt('password', hidden=True)
@@ -612,6 +753,32 @@ def challenge_cases(w):
     apply_classic(oa='1', password=fixture_password, hpp=False, prevPastePassword=True)
     _, field = prompt('password', paste=True)
     unlock(field, fixture_password)
+    use_native_code()
+
+    revision = review_advanced_fallback('Password from Advanced settings')
+    proof = w.css('#dialog-body input')
+    assert proof.get_attribute('type')=='password' and proof.get_property('value')==''
+    assert fixture_password not in w.text('#dialog-body')
+    assert w.b.execute_script("return !arguments[0].dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true}))", script_args=[proof])
+    assert not w.css('#dialog-accept').is_enabled()
+    proof.send_keys('wrong-password', Keys.ENTER)
+    assert w.css('#confirm').is_displayed() and not w.css('#dialog-accept').is_enabled()
+    assert 'did not match' in w.text('#dialog-body') and w.op('status')['revision']==revision
+    w.click('#confirm [value="cancel"]')
+    until(lambda: not w.css('#confirm').is_displayed(), 'cancel did not dismiss the password review')
+    assert w.text('#settings-access')=='Lock settings' and w.op('load')['workspace']['config']['protection']['accessMode']=='code'
+
+    assert review_challenge('Password from Advanced settings')==revision
+    proof = w.css('#dialog-body input')
+    assert proof.get_property('value')==''
+    proof.send_keys(fixture_password)
+    assert w.css('#dialog-accept').is_enabled()
+    proof.send_keys(Keys.ENTER)
+    assert_challenge_saved(revision)
+    _, field = prompt('password', paste=True)
+    unlock(field, fixture_password)
+    assert fixture_password not in json.dumps(w.op('load')['workspace']['versions'])
+    print('PASS returning from a Website code to the Advanced password requires masked proof before saving or locking.', flush=True)
 
     replacement = json.loads(backup('Beta', 'beta.example'))
     replacement.update(oa='1', password=fixture_password, hpp=False, prevPastePassword=True)
@@ -645,7 +812,84 @@ def challenge_cases(w):
     until(lambda:w.text('#view-title')=='Settings locked', 'native challenge did not become active')
     _, field = prompt('password', hidden=True)
     unlock(field, native_password)
-    print('PASS active Classic challenge honors image, text, concealment and paste preferences; native password uses its own presentation.', flush=True)
+    revision = review_advanced_fallback('Password from Advanced settings')
+    fill(w, '#dialog-body input', native_password)
+    assert not w.css('#dialog-accept').is_enabled()
+    fill(w, '#dialog-body input', fixture_password)
+    w.click('#dialog-accept')
+    assert_challenge_saved(revision)
+    _, field = prompt('password', paste=True)
+    unlock(field, fixture_password)
+    print('PASS Classic and native passwords retain their presentation; fallback requires the Classic password, not the native one.', flush=True)
+
+
+def sync_password_cases(w):
+    w.settings()
+    original=w.b.current_window_handle
+    salt=b'synthetic-source'
+    digest=hashlib.pbkdf2_hmac('sha256',b'source password',salt,600000)
+    verifier=f'pbkdf2-sha256:600000:{salt.hex()}:{digest.hex()}'
+    site=dict(id='reading',name='Reading',patterns=['reading.example'],exceptions=[],basis='focused',
+              blockAction='password',blockPassword=verifier)
+    rule=dict(id='daily',name='Daily',kind='budget',members=['reading'],schedule=ALL,
+              enabled=True,amount=45,period=1440,method='fixed',offset=0,rollover=False)
+    w.commit(lambda c:c.update(sites=[site],rules=[rule]))
+    w.settings()
+    nav(w,'General settings')
+    w.button('Upload saved settings')
+    assert 'Passwords, access codes' in w.text('#dialog-body')
+    w.click('#dialog-accept')
+    until(lambda:'uploaded' in w.text('#notice'),'protected settings were not uploaded')
+    remote=w.api('return api.storage.sync.get(null);')
+    assert verifier not in json.dumps(remote)
+    w.commit(lambda c:c.update(sites=[],rules=[]))
+    w.settings()
+    nav(w,'General settings')
+    password='#dialog-body input[type="password"]'
+    def review():
+        w.button('Review synced settings')
+        until(lambda:w.css(password).is_displayed() and not w.css('#dialog-accept').get_property('disabled'),
+              'Sync did not offer a replacement')
+        assert 'Reading · replacement website password' in w.text('#dialog-body')
+        assert w.css(password).get_property('value')==''
+    review()
+    w.click('#confirm [value=cancel]')
+    until(lambda:not w.css('#confirm').is_displayed(),'empty replacement prevented cancel')
+    assert not w.op('load')['workspace']['config']['sites']
+    review()
+    w.click('#dialog-accept')
+    assert w.css('#confirm').is_displayed(), 'an omitted password was accepted'
+    fill(w,password,'first replacement')
+    w.click('#dialog-accept')
+    until(lambda:'staged as a draft' in w.text('#notice'),'Sync replacement was not staged')
+    assert not w.op('load')['workspace']['config']['sites']
+    nav(w,'Reading')
+    fill(w,'[data-editor-key$="-amount"]','37')
+    w.tab(w.root+'website/settings.html')
+    w.commit(lambda c:c.update(general={'timerBadge':False}))
+    w.b.switch_to_window(original)
+    until(lambda:'Another version was saved' in w.text('#draft-caption'),'protected import did not see conflicting save')
+    w.b.navigate('about:blank')
+    w.settings()
+    until(lambda:'Recovered your unsaved draft' in w.text('#notice'),'edited import was not retained')
+    w.click('#save')
+    w.button('Use this draft against the latest version')
+    until(lambda:w.css(password).is_displayed(),'rebase stripped the verifier without offering a replacement')
+    assert w.css(password).get_property('value')==''
+    fill(w,password,'local replacement')
+    w.click('#dialog-accept')
+    until(lambda:w.text('#dialog-title')=='Review retained import' and w.css('#confirm').is_displayed(),
+          'protected import could not be reviewed after reopening')
+    w.click('#dialog-accept')
+    until(lambda:'Your edits were kept' in w.text('#notice'),'recovered protected import was not staged')
+    config=save(w,4)
+    assert config['rules'][0]['amount']==37
+    actual=config['sites'][0]['blockPassword']
+    _,iterations,salt,digest=actual.split(':')
+    assert hashlib.pbkdf2_hmac('sha256',b'local replacement',bytes.fromhex(salt),int(iterations)).hex()==digest
+    assert actual not in json.dumps(w.op('load')['workspace']['versions'])
+    assert remote==w.api('return api.storage.sync.get(null);')
+    print('PASS Sync omits credentials; cancel, replacement and edited-import recovery after a concurrent save keep the new password local.',flush=True)
 
 
 def transfer_cases(w):
@@ -930,15 +1174,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firefox', required=True)
     cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'classic-after-import': classic_after_website_import, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files, 'advanced-preview': advanced_preview, 'history-preview': history_preview, 'history-password': history_password}
+    cases['sync-password']=sync_password_cases
+    cases['deleted-advanced']=deleted_advanced
     parser.add_argument('--case', choices=[*cases, 'both', 'all'], default='all')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         xpi = Path(temp)/'website.xpi'
         package(xpi)
         for case in (cases if args.case=='all' else ['editor', 'challenge'] if args.case=='both' else [args.case]):
-            downloads = Path(temp)/'downloads'
+            downloads = Path(temp)/f'{case}-downloads'
             prefs = {}
-            if case=='password-files':
+            if case in ('password-files', 'deleted-advanced'):
                 downloads.mkdir()
                 prefs = {'browser.download.folderList':2, 'browser.download.dir':str(downloads), 'browser.download.useDownloadDir':True,
                          'browser.download.alwaysOpenPanel':False, 'browser.helperApps.neverAsk.saveToDisk':'application/json,text/plain'}
@@ -950,7 +1196,7 @@ def main():
                 w.install(xpi)
                 if case=='recovery':
                     cases[case](w, xpi)
-                elif case=='password-files':
+                elif case in ('password-files', 'deleted-advanced'):
                     cases[case](w, downloads)
                 else:
                     cases[case](w)

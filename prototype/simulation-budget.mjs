@@ -117,13 +117,24 @@ export class Budget {
     return time == null ? null : time + (this.calendar?.offset ?? 0);
   }
 
-  refreshClock(time) {
+  refreshClock(time, pendingResetThrough = null) {
     time = this.calendarTime(time);
     if (this.method === 'fixed') {
       if (this.rule.legacyPeriod) this.rebaseLegacy(time);
-      else this.reset = nextFixedReset(this.rule, time);
+      else {
+        const reset = nextFixedReset(this.rule, time);
+        if (pendingResetThrough != null && this.reset != null && reset != null &&
+            this.reset <= pendingResetThrough && this.reset < reset) this.refillFixed();
+        this.reset = reset;
+      }
     }
     if (this.method === 'scheduled') this.grant = nextGrant(this.grants, time);
+  }
+
+  refillFixed(unusedPeriod = false) {
+    this.carry = this.rule.rollover ? unusedPeriod ? this.capacity : Math.max(0, this.capacity - this.spent) : 0;
+    this.spent = 0;
+    this.seedNote = null;
   }
 
   rebaseLegacy(time) {
@@ -428,9 +439,7 @@ export class Budget {
       if (this.rule.legacyPeriod) {
         if (this.rebaseLegacy(wall)) events.push('fixed reset');
       } else {
-        this.carry = this.rule.rollover ? Math.max(0, this.capacity - this.spent) : 0;
-        this.spent = 0;
-        this.seedNote = null;
+        this.refillFixed();
         this.reset = nextFixedReset(this.rule, wall);
         events.push('fixed reset');
       }
@@ -483,11 +492,7 @@ export class Budget {
         return;
       }
       const following = this.rule.rollover ? nextFixedReset(this.rule, this.reset) : null;
-      this.carry = this.rule.rollover
-        ? following != null && following <= target ? this.capacity : Math.max(0, this.capacity - this.spent)
-        : 0;
-      this.spent = 0;
-      this.seedNote = null;
+      this.refillFixed(following != null && following <= target);
       this.reset = nextFixedReset(this.rule, target);
     } else if (this.method === 'scheduled') {
       if (this.grant && this.grant.time <= target) {

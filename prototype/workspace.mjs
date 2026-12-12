@@ -84,9 +84,10 @@ function classicReachable(openings, closed) {
 		return cursor < end;
 	});
 }
-export function protectionErrors(p, {config,legacyOptions=config?.legacy?.options,closedPeriods} = {}) {
+export function protectionErrors(p, {config,legacyOptions=config?.legacy?.options,closedPeriods,missingPasswords} = {}) {
 	if (!['none','code','password'].includes(p.accessMode ?? 'none')) return ['Choose a settings access method.'];
-	if (p.accessMode === 'password' && !isPasswordVerifier(p.accessPassword)) return ['Set a sample settings password before saving.'];
+	if (p.accessMode === 'password' && p.accessPassword === undefined && missingPasswords) missingPasswords.push({kind:'settings'});
+	else if (p.accessMode === 'password' && !isPasswordVerifier(p.accessPassword)) return ['Set a sample settings password before saving.'];
 	try {
 		const openings = ranges(p.windows);
 		if (!openings.length && p.enabled) return ['Add a reachable editing window before enabling protection.'];
@@ -228,6 +229,26 @@ export function missingClassicPasswords(options, previous) {
 export function classicPasswordProblem(options, {set,kind}) {
 	return `“${classicSetName(options[`setName${set}`],set)}” is missing its ${kind} password.`;
 }
+// Only the review that identified the omissions chooses which fields can be
+// filled. Native settings use salted verifiers; Advanced uses its own format.
+export function withReplacementPasswords(config, missing, values) {
+	if (!Array.isArray(values) || values.length !== missing.length) throw Error('Enter all the missing passwords before using these settings.');
+	let {protection,sites,legacy}=config;
+	for (const [i,{kind,id,key}] of missing.entries()) {
+		const value=values[i];
+		if (typeof value!=='string' || !value) throw Error('Enter all the missing passwords before using these settings.');
+		if (kind==='settings') protection={...protection,accessPassword:value};
+		else if (kind==='website') {
+			if (sites===config.sites) sites=sites.slice();
+			const index=sites.findIndex(site=>site.id===id);
+			sites[index]={...sites[index],blockPassword:value};
+		} else {
+			if (legacy===config.legacy) legacy={...legacy,options:{...legacy.options}};
+			legacy.options[key]=value;
+		}
+	}
+	return {...config,protection,sites,...(legacy && {legacy})};
+}
 // With no access source this is a history snapshot. With a source it restores
 // settings without restoring the settings challenge or a retired site password.
 export function withCurrentAccess(config, active) {
@@ -269,6 +290,12 @@ export function newWorkspace(config) {
 export const current = workspace => workspace.config;
 export function settingsKey(p) {
 	return !p.accessMode || p.accessMode === 'none' ? null : p.accessMode === 'password' ? `password:${p.accessPassword}` : 'code';
+}
+export const advancedSettingsChallengeHelp = 'To change or turn off this challenge, go to Classic advanced settings → General → Access Control.';
+export function advancedSettingsChallenge(options) {
+	if (options?.oa === '1' && options.password) return {mode:'password',label:'Password from Advanced settings',value:options.password};
+	if (+options?.oa > 1) return {mode:'code',label:'Random access code from Advanced settings',value:options.oa};
+	return null;
 }
 export function changeLockReason(config, second, diff, {unlockedWith = null, lockedRuleIds} = {}) {
 	if (!diff.length) return '';

@@ -4,12 +4,12 @@ import {renderPreview} from './preview.mjs';
 import {savedBlockingRuleIds} from './editor-locks.mjs';
 import {matchingEditor} from './matching-editor.mjs';
 import {compileInstalledRules} from './installed-rules.mjs';
-import {passwordProofs,randomAccessCode} from './demo-credentials.mjs';
+import {makePasswordVerifier,passwordProofs,randomAccessCode} from './demo-credentials.mjs';
 import {renderReview} from './review.mjs';
 import {renderProtection,list} from './protection.mjs';
 import {scheduleLabel} from './schedule-labels.mjs';
 import {element as el,button} from './controls.mjs';
-import {DAYS,SURFACES,initialClock,clockTime,dayNumber,timeValue,windowState,shared,changes,changeLockReason,settingsKey,protectionErrors,current,openStore,nextVersion,withCurrentAccess,classicSetName,missingClassicPasswords,classicPasswordProblem} from './workspace.mjs';
+import {DAYS,SURFACES,initialClock,clockTime,dayNumber,timeValue,windowState,shared,changes,changeLockReason,settingsKey,advancedSettingsChallenge,advancedSettingsChallengeHelp,protectionErrors,current,openStore,nextVersion,withCurrentAccess,classicSetName,missingClassicPasswords,classicPasswordProblem,withReplacementPasswords} from './workspace.mjs';
 
 const $ = id => document.getElementById(id);
 const draftKey = 'leechblock-preview:draft:v1';
@@ -306,6 +306,29 @@ async function reloadPreviewSnapshot() {
 	try {if(await executeLive('load')) message('Usage snapshot updated. Nothing was applied.');}
 	catch(e) {visibleError(e);}
 }
+function replacementFields(box,config,missing) {
+	const inputs=missing.map(({kind,id,key})=>{
+		let label;
+		if(kind==='website') label=`${config.sites.find(site=>site.id===id).name} · replacement website password`;
+		else if(kind==='settings') label='New settings password';
+		else {
+			const options=config.legacy.options;
+			const shared={password:'Advanced access control password',orp:'Advanced override password',orcode:'Advanced override code'};
+			const set=key.slice('passwordSetSpec'.length);
+			label=shared[key] ?? `${classicSetName(options['setName'+set],set)} · replacement set password`;
+		}
+		const input=field(box,label,'');
+		input.type='password'; input.autocomplete='new-password';
+		return input;
+	});
+	return async()=>{
+		const values=inputs.map(input=>{const value=input.value; input.value=''; return value;});
+		for(const [i,{kind}] of missing.entries()) {
+			if(kind!=='advanced') values[i]=await makePasswordVerifier(values[i]);
+		}
+		return values;
+	};
+}
 async function reviewImport(op,fields,title,retained=false) {
 	if(importReviewing || locked('general') || !workspace || liveBusy || saving || preparingSave) return;
 	importReviewing=true;
@@ -316,9 +339,14 @@ async function reviewImport(op,fields,title,retained=false) {
 		const preview=await request(op,fields);
 		({candidate}=preview);
 		if(!unchanged()) throw Error('Settings or draft changed during import. Review the import again.');
-		const {config,notices}=preview, diff=changes(saved(),config), box=el('div');
-		box.append(el('p',retained ? 'Review your edited import against the saved settings. Your draft edits will be kept; nothing is saved yet.' : 'Review how this file differs from the saved settings. Applying it replaces your current draft; nothing is saved yet.'));
+		const {config,notices,missingPasswords}=preview, diff=changes(saved(),config), box=el('div');
+		box.append(el('p',retained ? 'Review your edited import against the saved settings. Your draft edits will be kept; nothing is saved yet.' : 'Review how the backup differs from the saved settings. Applying it replaces your current draft; nothing is saved yet.'));
 		if(preview.syncSource) box.append(el('p',preview.syncSource==='classic'?'Source: Classic Sync backup.':'Source: website settings backup.'));
+		let readPasswords;
+		if(missingPasswords) {
+			box.append(el('p','This backup omits passwords or codes that aren’t saved here. Enter replacements to use it, or cancel to keep your current settings.'));
+			readPasswords=replacementFields(box,config,missingPasswords);
+		}
 		if(notices.length) box.append(list(notices.map(compatibilityNotice)));
 		box.append(diff.length ? list(diff.map(d=>d.text)) : el('p','No changes from the saved settings.'));
 		const decision=dialog(title,box,retained?'Keep edited draft':'Use as draft');
@@ -332,9 +360,11 @@ async function reviewImport(op,fields,title,retained=false) {
 		if(!unchanged() || locked('general')) throw Error('Settings or editing permissions changed. Review the import again.');
 		const reason=lockReason(importDiff(diff)); if(reason) throw Error(reason);
 		await withStableDraft(async()=>{
-			liveImportApproval=await request('accept-import',{candidate});
+			const replacements=await readPasswords?.();
+			liveImportApproval=await request('accept-import',{candidate,replacements});
 			accepted=true; importId=liveImportApproval.importId;
-			draft=structuredClone(config); base=revision; remember(); render();
+			draft=missingPasswords ? withReplacementPasswords(config,missingPasswords,replacements) : config;
+			base=revision; remember(); render();
 		});
 		message(retained?'Import comparison acknowledged. Your edits were kept; review and save explicitly.':'Settings staged as a draft. Review and save explicitly.');
 	} catch(e) {
@@ -387,7 +417,7 @@ function renderGeneral(root,effective) {
 	const syncWrite=button('Upload saved settings',async()=>{
 		const revision=workspace?.revision;
 		try {
-			if(!await dialog('Upload saved settings to browser sync?',el('p','This replaces the website settings backup with this saved version. The Classic backup and its counters are kept. Unsaved edits are not included.'),'Upload saved settings')) return;
+			if(!await dialog('Upload saved settings to browser sync?',el('p','This replaces the website settings backup with your saved settings. Passwords, access codes and unsaved edits are not included. Other profiles may need replacement passwords. The Classic backup and its counters are kept.'),'Upload saved settings')) return;
 			if(!workspace || workspace.revision!==revision || locked('general')) throw Error('Settings or editing permissions changed. Review sync again.');
 			await request('sync-write',{base:revision}); message('Saved settings uploaded to browser sync.');
 		} catch(e) {visibleError(e);}
@@ -418,17 +448,23 @@ function dialog(title,content,accept) {
 	const d=$('confirm'); if(d.open) return Promise.resolve(false);
 	$('dialog-title').textContent=title; $('dialog-body').replaceChildren(content);
 	$('dialog-accept').textContent=accept || ''; $('dialog-accept').hidden=!accept; $('dialog-accept').disabled=false;
-	d.querySelector('[value=cancel]').textContent=accept ? 'Cancel' : 'Close';
+	const cancel=d.querySelector('[value=cancel]');
+	cancel.textContent=accept ? 'Cancel' : 'Close';
+	cancel.formNoValidate=true;
 	d.returnValue='cancel'; return new Promise(resolve => {
 		d.addEventListener('close',() => {const accepted=d.returnValue==='ok'; $('dialog-body').replaceChildren(); resolve(accepted);},{once:true});
 		d.showModal();
 	});
 }
-function confirmProtection(before, after, otherChanges) {
+async function confirmProtection(beforeConfig, afterConfig, otherChanges) {
+	const before=beforeConfig.protection, after=afterConfig.protection;
 	const toggled=before.enabled!==after.enabled, state=windowState(after,clock);
 	const added=after.surfaces.filter(s=>!before.surfaces.includes(s)), removed=before.surfaces.filter(s=>!after.surfaces.includes(s));
 	const locksNow=!state.open && (windowState(before,clock).open || added.length>0);
-	const key=settingsKey(after), challengeChanged=key!==settingsKey(before);
+	const beforeKey=settingsKey(before), key=settingsKey(after);
+	const beforeInherited=live && !beforeKey ? advancedSettingsChallenge(beforeConfig.legacy?.options) : null;
+	const inherited=live && !key ? advancedSettingsChallenge(afterConfig.legacy?.options) : null;
+	const challengeChanged=key!==beforeKey || inherited?.mode!==beforeInherited?.mode || inherited?.value!==beforeInherited?.value;
 	const box=el('div',undefined,'protection-confirm'), facts=el('dl');
 	const fact=(label,value)=>facts.append(el('dt',label),el('dd',value));
 	// Compare individual windows as a multiset: reordering is not an edit.
@@ -443,7 +479,7 @@ function confirmProtection(before, after, otherChanges) {
 	const windowsChanged=facts.childElementCount>0;
 	if(added.length) fact('Added to protection',added.map(s=>SURFACES[s]).join(', '));
 	if(removed.length) fact('Removed from protection',removed.map(s=>SURFACES[s]).join(', '));
-	if(challengeChanged) fact('Settings access',!key?'Challenge removed':after.accessMode==='code'?'Random access code required':'New settings password required');
+	if(challengeChanged) fact('Settings access',inherited?`${inherited.label} required`:!key?'Challenge removed':after.accessMode==='code'?'Random access code required':'New settings password required');
 
 	let title='Save protection changes?', action='Save changes';
 	if(toggled) {
@@ -462,7 +498,8 @@ function confirmProtection(before, after, otherChanges) {
 			?'Your editing windows stay saved, but won’t restrict when you can change settings. This schedule doesn’t change website blocking.'
 			:'Editing windows will no longer restrict when you can change settings. This schedule doesn’t change website blocking.'));
 	}
-	if(challengeChanged && key) box.append(el('p','This tab will lock when you save. Complete the new challenge to edit again.'));
+	if(challengeChanged && (key || inherited)) box.append(el('p','This tab will lock when you save. Complete this challenge to edit again.'));
+	if(inherited) box.append(el('p',advancedSettingsChallengeHelp,'setting-help'));
 	if(after.enabled || after.surfaces.some(s=>s.startsWith('about:'))) {
 		box.append(el('p',after.enabled?'Outside the editing windows, the following settings and Firefox pages will be locked:':'The current protection selection is disabled. These settings and Firefox pages would be locked if protection were enabled:'),
 			list(after.surfaces.map(s=>SURFACES[s])));
@@ -471,7 +508,29 @@ function confirmProtection(before, after, otherChanges) {
 	if(facts.children.length) box.append(facts);
 	else if(!toggled) box.append(el('p','Only the order or formatting changed. Your protection works the same way.'));
 	if(otherChanges) box.append(el('small',`This also saves ${otherChanges} other ${otherChanges===1?'change':'changes'} in your draft.`));
-	return dialog(title,box,action);
+	if(!challengeChanged || inherited?.mode!=='password') return dialog(title,box,action);
+
+	box.append(el('p','Enter the current Advanced password before saving so you can unlock settings again.'));
+	const password=field(box,'Current Advanced password',''), feedback=el('p',undefined,'field-error'), accept=$('dialog-accept');
+	password.required=false; password.type='password'; password.autocomplete='off'; password.spellcheck=false;
+	feedback.id='advanced-password-feedback'; feedback.setAttribute('role','status');
+	password.setAttribute('aria-describedby',feedback.id);
+	box.append(feedback);
+	if(afterConfig.legacy.options.prevPastePassword) password.addEventListener('paste',event=>event.preventDefault());
+	password.addEventListener('input',()=>{
+		accept.disabled=password.value!==inherited.value;
+		const hint=password.value && accept.disabled ? 'The Advanced password did not match.' : '';
+		if(feedback.textContent!==hint) feedback.textContent=hint;
+	});
+	password.addEventListener('keydown',event=>{
+		if(event.key!=='Enter' || event.isComposing) return;
+		event.preventDefault();
+		if(!accept.disabled) accept.click();
+	});
+	const decision=dialog(title,box,action);
+	accept.disabled=true;
+	try { return await decision; }
+	finally { password.value=''; }
 }
 async function toggleAccess() {
 	if (live) {
@@ -590,7 +649,8 @@ async function addGroup() {
 }
 async function reviewRestoredPasswords(target, diff, title, accept, {always=false, retained=false}={}) {
 	const options=target.legacy?.options, missing=missingClassicPasswords(options,saved().legacy?.options);
-	if(!always && !missing.length) return target;
+	const websites=target.sites.filter(site=>site.blockAction==='password' && !site.blockPassword);
+	if(!always && !missing.length && !websites.length) return target;
 	const box=el('div');
 	box.append(list(diff.map(d=>d.text)));
 	const sharedPasswords=missing.filter(({kind})=>kind!=='set');
@@ -602,20 +662,14 @@ async function reviewRestoredPasswords(target, diff, title, accept, {always=fals
 		tip.append(link,', then review the draft against the latest version.'); box.append(tip);
 	}
 	const blocked=retained && sharedPasswords.length>0;
-	const sets=blocked?[]:missing.filter(({kind})=>kind==='set');
-	if(sets.length) box.append(el('p','Enter replacement passwords for these Advanced block sets. Their passwords are not available in the saved version.'));
-	const fields=sets.map(({set,key})=>{
-		const input=field(box,`${classicSetName(options['setName'+set],set)} · replacement set password`,'');
-		input.type='password'; input.autocomplete='new-password';
-		return {key,input};
-	});
-	const accepted=await dialog(title,box,blocked?null:accept);
-	const values=fields.map(({input})=>{const value=input.value; input.value=''; return value;});
-	if(!accepted || values.some(value=>!value)) return null;
-	if(!fields.length) return target;
-	const updated={...options};
-	fields.forEach(({key},i)=>{updated[key]=values[i];});
-	return {...target,legacy:{...target.legacy,options:updated}};
+	const fields=blocked ? [] : [
+		...missing.filter(({kind})=>kind==='set').map(({key})=>({kind:'advanced',key})),
+		...websites.map(({id})=>({kind:'website',id})),
+	];
+	if(fields.length) box.append(el('p','Enter replacement passwords for rules that have no password in the saved version.'));
+	const readPasswords=replacementFields(box,target,fields);
+	if(!await dialog(title,box,blocked?null:accept)) return null;
+	return fields.length ? withReplacementPasswords(target,fields,await readPasswords()) : target;
 }
 function renderHistory(root) {
 	const info=el('details',undefined,'context-note'); info.append(el('summary','What does History keep?'),el('p','Restore keeps the current settings challenge and existing website passwords. Versions do not store passwords, usage, visited URLs or clock changes. A restored Advanced password page may require a replacement set password or a shared password configured in Advanced options. Nothing changes until you save.')); root.append(info);
@@ -637,7 +691,7 @@ function renderHistory(root) {
 		});
 		acknowledge.disabled=!!importId && !!lockReason(importDiff(diff));
 		card.append(el('h3',`Review draft against version ${revision}`));
-		if(conflict) card.append(el('p','This keeps the current settings challenge and saved passwords. Review will ask for missing set passwords. Re-enter other intended password changes afterward.'));
+		if(conflict) card.append(el('p','This keeps the current settings challenge and saved passwords. Review will ask for missing website or set passwords. Re-enter other intended password changes afterward.'));
 		if(importId) card.append(el('p','Review this retained import to approve it for the current version without losing your edits.'));
 		card.append(list(diff.map(d=>d.text)),acknowledge); root.append(card);
 	}
@@ -678,7 +732,7 @@ async function save() {
 		refreshRuleLocks();
 		const reason=draftLockReason(diff); if(reason) throw Error(`${reason} Your draft is retained.`);
 		const others=diff.reduce((count,d)=>count+Number(!d.surfaces.includes('protection')),0);
-		if(others!==diff.length && !await confirmProtection(saved().protection,proposed.protection,others)) return;
+		if(others!==diff.length && !await confirmProtection(saved(),proposed,others)) return;
 		let allowLossy=false;
 		if(live) {
 			if(!workspace || expected!==workspace.revision || changes(proposed,draft).length) throw Error('Settings changed during review. Review your draft again.');

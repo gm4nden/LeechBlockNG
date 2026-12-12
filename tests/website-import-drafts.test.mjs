@@ -163,6 +163,43 @@ test('after leaving settings a recovered draft is inspected from scratch and nee
   assert.equal(result.workspace.config.legacy.options.sites1,'beta.example');
 });
 
+test('Sync replacements require valid local verifiers and restore both native challenges without exporting them',async t=>{
+  const f=await setup(t), {config}=await f.read(1);
+  const retired=await makePasswordVerifier('original');
+  Object.assign(config.sites[0],{blockAction:'password',blockPassword:retired});
+  Object.assign(config.protection,{accessMode:'password',accessPassword:retired});
+  await f.commit(1,0,config);
+  await f.send(1,'unlock',{value:'original'});
+  await f.send(1,'sync-write',{base:1});
+  const sync=await f.browser.storage.sync.get(null);
+  assert.ok(!JSON.stringify(sync).includes(retired));
+  const local=await f.read(1);
+  delete local.config.protection.accessMode;
+  delete local.config.protection.accessPassword;
+  local.config.sites[0].blockAction='block';
+  delete local.config.sites[0].blockPassword;
+  await f.commit(1,1,local.config);
+  const plan=await f.send(2,'sync-read');
+  await f.send(2,'sync-presented',{candidate:plan.candidate});
+  const accept=replacements=>f.send(2,'accept-import',{candidate:plan.candidate,replacements});
+  const settings=await makePasswordVerifier('local settings'), website=await makePasswordVerifier('local website');
+  const values=plan.missingPasswords.map(field=>field.kind==='settings'?settings:website);
+  await assert.rejects(accept(values.map(()=>'')),/missing passwords/);
+  await assert.rejects(accept(values.map(()=>'plaintext')),/Invalid protection settings/);
+  await assert.rejects(accept(values.map(v=>v===website?'plaintext':v)),/password admission/);
+  assert.deepEqual((await f.read(2)).config,local.config);
+  const approved=await accept(values);
+  assert.equal((await f.read(2)).revision,2);
+  plan.config.protection.accessPassword=settings;
+  plan.config.sites[0].blockPassword=website;
+  await f.commit(2,2,plan.config,approved.importId);
+  await assert.rejects(f.send(2,'unlock',{value:'original'}),/challenge did not match/);
+  const restored=(await f.send(2,'unlock',{value:'local settings'})).workspace;
+  assert.equal(restored.config.sites[0].blockPassword,website);
+  assert.doesNotMatch(JSON.stringify(restored.versions),/pbkdf2-sha256/);
+  assert.deepEqual(await f.browser.storage.sync.get(null),sync);
+});
+
 test('a recovered import keeps deliberate website password removal, unlike a redacted external file',async t=>{
   const f=await setup(t), original=await f.read(1);
   const verifier=await makePasswordVerifier('example website password');

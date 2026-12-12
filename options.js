@@ -4,6 +4,7 @@
 
 const DEFAULT_OPTIONS_FILE = "LeechBlockOptions-#.txt";
 const DEFAULT_JSON_FILE = "LeechBlockOptions-#.json";
+const DERIVED_SET_OPTIONS = ["blockRE", "allowRE", "referRE", "keywordRE"];
 
 const SUB_OPTIONS = {
 	"applyFilter" : [ "filterName", "filterMute", "filterCustom" ],
@@ -22,7 +23,7 @@ var gIsAndroid = false;
 var gFormHTML;
 var gBlockTabHTML, gBlockSetHTML;
 var gNumSets, gNumSetsMin;
-var gSetDisabled;
+var gSetLocked;
 var gSetOrdering, gSetReordered;
 var gTabIndex = 0;
 var gSimplified = false;
@@ -30,25 +31,33 @@ var gClockTimeOpts;
 var gWebsiteBase;
 var gAuthoredOptions = {};
 var gLegacyZeroLimits = new Map();
+var gDeletedTimerIds = new Set();
+var gDeletedRows = new Map();
 var gSavingOptions = false;
 
 // Initialize form (with specified number of block sets)
 //
-function initForm(numSets) {
-	//log("initForm: " + numSets);
-
+function initForm(options) {
 	// Reset form to original HTML
 	$("#form").html(gFormHTML);
 
-	gNumSets = +numSets;
+	gNumSets = +options.numSets;
 	gNumSetsMin = 1;
 
-	// All sets enabled and in order at initialization
-	gSetDisabled = [];
+	// Keep deleted rows read-only by identity, not by their position.
+	gDeletedRows.clear();
+	gSetLocked = [];
 	gSetOrdering = [];
 	for (let set = 1; set <= gNumSets; set++) {
-		gSetDisabled[set] = false;
+		gSetLocked[set] = false;
 		gSetOrdering[set] = set;
+		const timerId = options[`timerId${set}`].toLowerCase();
+		if (gDeletedTimerIds.has(timerId)) {
+			const row = {};
+			for (const name in PER_SET_OPTIONS) row[name] = options[name + set];
+			for (const name of DERIVED_SET_OPTIONS) row[name] = options[name + set];
+			gDeletedRows.set(timerId, row);
+		}
 	}
 	gSetReordered = false;
 
@@ -236,7 +245,7 @@ function initBlockSetTabs() {
 			let low = Math.min(source, target);
 			let high = Math.max(source, target);
 			for (let set = low; set <= high; set++) {
-				if (gSetDisabled[set]) return;
+				if (gSetLocked[set]) return;
 			}
 			let direction = Math.sign(target - source);
 			for (let set = source; set != target; set += direction) {
@@ -294,7 +303,7 @@ function initBlockSetTabs() {
 }
 
 function canDuplicateSet(set) {
-	return set >= 1 && set <= gNumSets && !gSetDisabled[set]
+	return set >= 1 && set <= gNumSets && !gSetLocked[set] && !deletedRow(set)
 			&& !getElement("numSets").disabled && gNumSets < MAX_SETS;
 }
 
@@ -303,7 +312,7 @@ function duplicateSet(source) {
 
 	let target = ++gNumSets;
 	appendBlockSet(target);
-	gSetDisabled[target] = false;
+	gSetLocked[target] = false;
 	// Zero denotes a new set, not another reference to the source's counters.
 	gSetOrdering[target] = 0;
 	gSetReordered = true;
@@ -342,7 +351,7 @@ function duplicateSet(source) {
 function canDeleteSet(set) {
 	return set >= 1 && set <= gNumSets && gNumSets > 1
 			&& !getElement("numSets").disabled
-			&& !gSetDisabled.slice(set, gNumSets + 1).some(Boolean);
+			&& !gSetLocked.slice(set, gNumSets + 1).some(Boolean);
 }
 
 function deleteSet(set) {
@@ -385,8 +394,7 @@ function swapSets(set1, set2) {
 	updateBlockSetName(set2, $(`#setName${set2}`).val());
 	for (let set of [set1, set2]) {
 		updatePasswordPageOptions(set);
-		updateSubOptions(set);
-		if (gIsAndroid) disableNonAndroidOptions(set);
+		updateSetOptionsState(set);
 	}
 	$(`#showAdvOpts${set1}`).css("display", "initial");
 	$(`#showAdvOpts${set2}`).css("display", "initial");
@@ -416,7 +424,12 @@ function showSimplifiedOptions(simplify) {
 // Update block set name on tab
 //
 function updateBlockSetName(set, name) {
-	getElement(`blockSetName${set}`).innerText = name ? name : `Block Set ${set}`;
+	const label = name || `Block Set ${set}`;
+	getElement(`blockSetName${set}`).innerText = deletedRow(set) ? `${label} (deleted)` : label;
+}
+
+function deletedRow(set) {
+	return gDeletedRows.get(getElement(`timerId${set}`).value.toLowerCase());
 }
 
 // Update show/hide password page options
@@ -434,6 +447,7 @@ function saveOptions(event) {
 
 	// Check format for text fields in block sets
 	for (let set = 1; set <= gNumSets; set++) {
+		if (deletedRow(set)) continue;
 		// Get field values
 		let times = $(`#times${set}`).val();
 		let limitMins = $(`#limitMins${set}`).val();
@@ -618,6 +632,11 @@ function saveOptions(event) {
 	let needHistoryPerm = false;
 	const refreshIds = [];
 	for (let set = 1; set <= gNumSets; set++) {
+		const archived = deletedRow(set);
+		if (archived) {
+			for (const name in archived) options[name + set] = archived[name];
+			continue;
+		}
 		for (let name in PER_SET_OPTIONS) {
 			let type = PER_SET_OPTIONS[name].type;
 			let id = PER_SET_OPTIONS[name].id;
@@ -664,7 +683,7 @@ function saveOptions(event) {
 				let def = PER_SET_OPTIONS[name].def;
 				options[`${name}${set}`] = Array.isArray(def) ? def.slice() : def;
 			}
-			for (let name of ["blockRE", "allowRE", "referRE", "keywordRE"]) {
+			for (const name of DERIVED_SET_OPTIONS) {
 				options[`${name}${set}`] = "";
 			}
 		}
@@ -733,7 +752,7 @@ function retrieveOptions() {
 		notice.textContent=error.message+" "; link.href=browser.runtime.getURL("website/settings.html");link.textContent="Open website settings";notice.append(link);document.body.prepend(notice);
 	});
 
-	function onGot({ options, lockedSets, generalLocked, activeLockdownSets }) {
+	function onGot({ options, lockedSets, generalLocked, activeLockdownSets, deletedTimerIds }) {
 		cleanOptions(options);
 		gLegacyZeroLimits.clear();
 		for (let set = 1; set <= +options.numSets; set++) {
@@ -742,7 +761,8 @@ function retrieveOptions() {
 		}
 
 		// Initialize form
-		initForm(options["numSets"]);
+		gDeletedTimerIds = new Set(deletedTimerIds);
+		initForm(options);
 
 		setTheme(options["theme"]);
 
@@ -756,14 +776,11 @@ function retrieveOptions() {
 		}
 
 		const activeLockdowns = new Set(activeLockdownSets);
-		for (let set = 1; set <= gNumSets; set++) {
-			getElement(`cancelLockdown${set}`).disabled = !activeLockdowns.has(set);
-		}
 		for (const set of lockedSets) {
 			gNumSetsMin = Math.max(gNumSetsMin, set);
-			disableSetOptions(set, true);
-			disableImportOptions();
+			gSetLocked[set] = true;
 		}
+		if (lockedSets.length) disableImportOptions();
 		if (generalLocked) disableGeneralOptions();
 
 		// Per-set options
@@ -796,12 +813,8 @@ function retrieveOptions() {
 			// Update show/hide password page options
 			updatePasswordPageOptions(set);
 
-			// Update enabled/disabled state of sub-options
-			updateSubOptions(set);
-
-			if (gIsAndroid) {
-				disableNonAndroidOptions(set);
-			}
+			updateSetOptionsState(set);
+			getElement(`cancelLockdown${set}`).disabled = gSetLocked[set] || !!deletedRow(set) || !activeLockdowns.has(set);
 		}
 
 		// General options
@@ -851,8 +864,13 @@ function showClockOffsetTime() {
 function compileExportOptions(passwords) {
 	let options = {};
 
-	// Per-set options
+	// Classic backups cannot mark a row as deleted. Leave it empty rather
+	// than exporting it as a restriction that a fresh import would enforce.
 	for (let set = 1; set <= gNumSets; set++) {
+		if (deletedRow(set)) {
+			options[`sites${set}`] = "";
+			continue;
+		}
 		for (let name in PER_SET_OPTIONS) {
 			if (!passwords && name.startsWith("passwordSetSpec")) continue;
 			let type = PER_SET_OPTIONS[name].type;
@@ -921,7 +939,7 @@ function applyImportOptions(options) {
 	// Classic defaults. This also handles an empty synchronized archive.
 	cleanOptions(options);
 	// Initialize form
-	initForm(options["numSets"]);
+	initForm(options);
 
 	// Per-set options
 	for (let set = 1; set <= gNumSets; set++) {
@@ -961,12 +979,7 @@ function applyImportOptions(options) {
 		// Update show/hide password page options
 		updatePasswordPageOptions(set);
 
-		// Update enabled/disabled state of sub-options
-		updateSubOptions(set);
-
-		if (gIsAndroid) {
-			disableNonAndroidOptions(set);
-		}
+		updateSetOptionsState(set);
 	}
 
 	// General options
@@ -1076,15 +1089,9 @@ function openDiagnostics() {
 // Swap options for two block sets
 //
 function swapSetOptions(set1, set2) {
-	// Swap disabled state
-	let cl_disabled1 = getElement(`cancelLockdown${set1}`).disabled;
-	let cl_disabled2 = getElement(`cancelLockdown${set2}`).disabled;
-	let disabled1 = gSetDisabled[set1];
-	let disabled2 = gSetDisabled[set2];
-	disableSetOptions(set1, disabled2);
-	disableSetOptions(set2, disabled1);
-	getElement(`cancelLockdown${set1}`).disabled = cl_disabled2;
-	getElement(`cancelLockdown${set2}`).disabled = cl_disabled1;
+	// Move controls whose state does not come from per-set options.
+	const cancel1 = getElement(`cancelLockdown${set1}`), cancel2 = getElement(`cancelLockdown${set2}`);
+	[cancel1.disabled, cancel2.disabled] = [cancel2.disabled, cancel1.disabled];
 	const refresh1 = getElement(`refreshHosted${set1}`), refresh2 = getElement(`refreshHosted${set2}`);
 	[refresh1.checked, refresh2.checked] = [refresh2.checked, refresh1.checked];
 
@@ -1160,9 +1167,11 @@ function resetSetOptions(set) {
 	updatePasswordPageOptions(set);
 }
 
-// Disable (or re-enable) options for block set
-//
-function disableSetOptions(set, disabled) {
+function updateSetOptionsState(set) {
+	const deleted = !!deletedRow(set);
+	getElement(`deletedSetNotice${set}`).hidden = !deleted;
+	const disabled = gSetLocked[set] || deleted;
+
 	// Disable per-set options
 	for (let name in PER_SET_OPTIONS) {
 		let type = PER_SET_OPTIONS[name].type;
@@ -1181,17 +1190,18 @@ function disableSetOptions(set, disabled) {
 	let items = [
 		"resetOpts",
 		"allDay",
-		"defaultPage", "delayingPage", "blankPage",
+		"defaultPage", "delayingPage", "passwordPage", "blankPage",
 		"clearRegExpBlock", "genRegExpBlock",
 		"clearRegExpAllow", "genRegExpAllow",
 		"clearRegExpKeyword", "genRegExpKeyword",
-		"cancelLockdown", "refreshHosted"
+		"refreshHosted"
 	];
 	for (let item of items) {
 		getElement(`${item}${set}`).disabled = disabled;
 	}
 
-	gSetDisabled[set] = disabled;
+	updateSubOptions(set);
+	if (gIsAndroid && !deleted) disableNonAndroidOptions(set);
 }
 
 // Disable general options
@@ -1254,15 +1264,15 @@ function disableNonAndroidOptions(set) {
 function updateMoveSetButtons() {
 	for (let set = 1; set <= gNumSets; set++) {
 		// Move-left button
-		let msl_disabled = (set == 1 || gSetDisabled[set] || gSetDisabled[set - 1]);
+		let msl_disabled = (set == 1 || gSetLocked[set] || gSetLocked[set - 1]);
 		getElement(`moveSetL${set}`).disabled = msl_disabled;
 		// Move-right button
-		let msr_disabled = (set == gNumSets || gSetDisabled[set] || gSetDisabled[set + 1]);
+		let msr_disabled = (set == gNumSets || gSetLocked[set] || gSetLocked[set + 1]);
 		getElement(`moveSetR${set}`).disabled = msr_disabled;
 		let tab = getElement(`tabBlockSet${set}`);
-		tab.classList.toggle("block-set-locked", gSetDisabled[set]);
+		tab.classList.toggle("block-set-locked", gSetLocked[set]);
 		let link = tab.querySelector("a");
-		link.title = gSetDisabled[set] ? "This block set is locked."
+		link.title = gSetLocked[set] ? "This block set is locked."
 				: "Drag to reorder. Right-click for set actions.";
 		link.setAttribute("aria-haspopup", "menu");
 		link.setAttribute("aria-controls", "blockSetMenu");

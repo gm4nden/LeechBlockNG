@@ -259,6 +259,67 @@ test('a browser restart preserves a pending repeat and each redirected tab’s t
   assert.deepEqual(balances(next.live),[25,165]);
 });
 
+for (const completion of [null,'heartbeat','status'])
+test(`a shared repeat ${completion ? 'paid by '+completion : 'not yet started'} survives a prompt restart`,async t=>{
+  const config=fixture(), repeat=config.rules.find(r=>r.kind==='repeat');
+  config.classicGeneral={saveSecs:'60'};
+  config.rules=[repeat];
+  Object.assign(repeat,{interval:1,waitSeconds:30,autoStart:false,requireFocus:false,autoContinue:true});
+  const api=browserFixture([tab(1,yt),tab(2,other)]);
+  const first=await setup(t,config,api);
+
+  // Start playback between checkpoints so the interruption lands five seconds
+  // after the last periodic write, not on another scheduled save.
+  await first.step(5);
+  api.change(2,{audible:true});
+  await first.flush();
+  await first.step(55);
+  assert.equal(first.saved.at(-1)?.time,first.clock());
+  const before=first.saved.length;
+  await first.step(4);
+  assert.equal(api.tabsById.get(2).url,other);
+  assert.equal(first.saved.length,before);
+  await first.step(1);
+  assert.equal(gate(api.tabsById.get(1).url).url,yt);
+  assert.equal(gate(api.tabsById.get(2).url).url,other);
+  assert.equal(first.saved.length,before+1);
+
+  if (completion) {
+    api.activate(2);
+    await first.flush();
+    assert.equal((await api.gateAction(2,'start')).state,'waiting');
+    api.focus(false);
+    await first.flush();
+    const started=first.saved.length;
+    await first.step(10);
+    await first.step(19);
+    assert.equal((await api.gateAction(1,'status')).waitSeconds,1);
+    assert.equal(first.saved.length,started);
+    if (completion==='status') {
+      first.advance(1);
+      assert.equal((await api.gateAction(2,'status')).state,'allowed');
+    } else await first.step(1);
+    assert.equal(api.tabsById.get(1).url,yt);
+    assert.equal(api.tabsById.get(2).url,other);
+    assert.equal(first.saved.length,started+1);
+  }
+
+  const checkpoint=first.saved.at(-1);
+  await first.live.stop();
+  await setup(t,config,api,{start:first.clock()+1000,checkpoint});
+  if (completion) {
+    assert.equal(api.tabsById.get(1).url,yt);
+    assert.equal(api.tabsById.get(2).url,other);
+  } else {
+    for (const id of [1,2]) {
+      const status=await api.gateAction(id,'status');
+      assert.equal(status.state,'click');
+      assert.equal(status.repeat,true);
+      assert.equal(status.waitSeconds,30);
+    }
+  }
+});
+
 for (const restore of ['real gate','copied gate','changed gate address','changed selector','no outstanding repeat'])
 test(`a focused background interruption survives restart only with its own pending gate (${restore})`,async t=>{
   const config=fixture(), repeat=config.rules.find(r=>r.kind==='repeat');

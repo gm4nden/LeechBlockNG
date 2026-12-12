@@ -63,6 +63,12 @@
 			"run_at": "document_start"
 		},
 		{
+			"matches": ["<all_urls>"],
+			"js": ["child-media.js"],
+			"all_frames": true,
+			"run_at": "document_start"
+		},
+		{
 			"matches": ["*://*/*lb-custom*"],
 			"js": ["blocked.js"]
 		}

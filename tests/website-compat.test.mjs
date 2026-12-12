@@ -197,7 +197,7 @@ test('restoring a raw Classic Sync credential with literal backslash-n permits t
   assert.equal(unlocked.workspace.config.legacy.options.password,password);
 });
 
-test('failed inspection of a redacted website backup cannot authorize replacement or invalidate an already inspected Classic version',async t=>{
+test('an incomplete or unpresented comparison cannot authorize replacement or invalidate an already inspected Classic version',async t=>{
   clock(t);
   const synced={},source=await launch(t,profile({oa:'1',password:'source-password'}),[],synced);
   await editorOp(source,'unlock',{value:'source-password'});
@@ -206,7 +206,12 @@ test('failed inspection of a redacted website backup cannot authorize replacemen
   const dest=await launch(t,{numSets:'1',sites1:'existing.example',times1:'0000-2400'},[],synced);
   assert.equal((await presentSync(dest,{source:'classic'})).syncSource,'classic');
   const backup=structuredClone(synced);
-  await assert.rejects(editorOp(dest,'sync-read'),/access credential/);
+  const part=Object.keys(synced).find(key=>key.startsWith('websiteSyncPart'));
+  delete synced[part];
+  await assert.rejects(editorOp(dest,'sync-read'),/incomplete/);
+  synced[part]=backup[part];
+  const unseen=await editorOp(dest,'sync-read');
+  await assert.rejects(editorOp(dest,'accept-import',{candidate:unseen.candidate}),/missing passwords/);
   await assert.rejects(editorOp(dest,'sync-write',{base:dest.api.repo.revision()}),/Review/);
   assert.deepEqual(synced,backup);
   // A source which can read the backup replaces it with a valid, unprotected
@@ -218,6 +223,53 @@ test('failed inspection of a redacted website backup cannot authorize replacemen
   assert.equal((await presentSync(dest)).syncSource,'website');
   await editorOp(dest,'sync-write',{base:dest.api.repo.revision()});
   assert.equal(synced.sites1,'valid-classic.example');
+});
+
+test('a new Sync profile supplies missing shared and per-set credentials once, without changing the backup or the active settings before Save',async t=>{
+  clock(t);
+  const synced={},source=await launch(t,profile({
+    oa:'1',password:'old-access',ora:'9',orp:'old-override',
+    blockURL1:'password.html?$S&$U',passwordRequire1:'2',
+    blockURL2:'password.html?$S&$U',passwordRequire2:'0',passwordSetSpec2:'old-local',
+  }),[],synced);
+  await editorOp(source,'unlock',{value:'old-access'});
+  await editorOp(source,'sync-write',{base:source.api.repo.revision()});
+  const backup=structuredClone(synced);
+  assert.doesNotMatch(JSON.stringify(backup),/old-access|old-override|old-local/);
+  const dest=await launch(t,{},[],synced), plan=await presentSync(dest);
+  const replacements={password:'new-access',orp:'new-override',passwordSetSpec2:'new-local'};
+  const keys=plan.missingPasswords.map(field=>field.key);
+  assert.deepEqual(keys.slice().sort(),Object.keys(replacements).sort());
+  const values=keys.map(key=>replacements[key]);
+  const approve=replacements=>editorOp(dest,'accept-import',{candidate:plan.candidate,replacements});
+  await assert.rejects(approve(values.map((v,i)=>i?v:'')),/missing passwords/);
+  assert.equal(dest.api.repo.revision(),0);
+  const {importId,base}=await approve(values);
+  assert.equal(dest.api.repo.revision(),0);
+  const draft=plan.config;
+  await assert.rejects(editorOp(dest,'commit',{base,draft,importId}),/Review changed classic/);
+  Object.assign(draft.legacy.options,replacements);
+  await editorOp(dest,'commit',{base,draft,importId});
+  await assert.rejects(editorOp(dest,'unlock',{value:'old-access'}),/challenge did not match/);
+  const {workspace}=await editorOp(dest,'unlock',{value:'new-access'});
+  assert.equal(workspace.config.legacy.options.orp,'new-override');
+  assert.equal(workspace.config.legacy.options.passwordSetSpec2,'new-local');
+  assert.doesNotMatch(JSON.stringify(workspace.versions),/new-access|new-override|new-local/);
+  assert.deepEqual(synced,backup);
+});
+
+test('canceling a presented redacted comparison permits replacing that backup without staging it',async t=>{
+  clock(t);
+  const synced={},source=await launch(t,profile({ora:'8',orcode:'private-code'}),[],synced);
+  await editorOp(source,'sync-write',{base:source.api.repo.revision()});
+  const dest=await launch(t,{numSets:'1',sites1:'new.example',times1:'0000-2400'},[],synced);
+  const plan=await presentSync(dest);
+  assert.equal(plan.missingPasswords[0].key,'orcode');
+  await editorOp(dest,'cancel-import',{candidate:plan.candidate});
+  await editorOp(dest,'sync-write',{base:dest.api.repo.revision()});
+  const updated=await presentSync(source);
+  assert.equal(updated.config.legacy.options.sites1,'new.example');
+  assert.equal(updated.config.legacy.options.ora,'0');
 });
 
 test('a redacted import with local credentials preserves both settings and override challenges',async t=>{
@@ -374,10 +426,10 @@ test('Add Sites and archived Statistics distinguish blank labels and target only
   const saved=profile({setName1:' ',setName2:' \t ',sites1:'first.example',sites2:'second.example',closeTab1:true,closeTab2:true});
   const p=await launch(t,saved,[]);
   const menu=await p.send({type:'website-targets'},'add-sites.html');
-  assert.deepEqual(menu.targets.filter(item=>item.id.startsWith('classic:')),[
-    {id:'classic:1',name:'Block Set 1'},{id:'classic:2',name:'Block Set 2'},
+  assert.deepEqual(menu.targets.filter(item=>item.id.startsWith('classic/')),[
+    {id:`classic/${timerIds[0]}`,name:'Block Set 1'},{id:`classic/${timerIds[1]}`,name:'Block Set 2'},
   ]);
-  await p.send({type:'add-sites',set:'classic:2',sites:'added.example',base:menu.base},'add-sites.html');
+  await p.send({type:'add-sites',set:`classic/${timerIds[1]}`,sites:'added.example',base:menu.base},'add-sites.html');
   const options=await p.readOptions();
   assert.equal(options.sites1,'first.example');
   assert.equal(options.sites2,'second.example added.example');
@@ -388,6 +440,37 @@ test('Add Sites and archived Statistics distinguish blank labels and target only
   assert.deepEqual([first.total,second.total],[1200,900]);
   await p.send({type:'restart',id:second.id},'stats.html');
   assert.deepEqual(Array.from(await archived(),row=>row.total),[1200,0]);
+});
+
+test('Add Sites rejects a deleted timer and follows a live Classic target after a reorder',async t=>{
+  clock(t);
+  const p=await launch(t,{
+    numSets:'2',timerId1:timerIds[0],timerId2:timerIds[1],sites1:'deleted.example',sites2:'live.example',
+    limitMins1:'5',limitPeriod1:'3600',activeBlock1:true,days1:dayNames,
+    times2:'0000-2400',closeTab2:true,activeBlock2:true,days2:dayNames,
+  },[]);
+  const current=p.api.repo.config();
+  assert.ok(current.rules.some(rule=>rule.id===ruleId(1)));
+  await editorOp(p,'commit',{base:p.api.repo.revision(),draft:{...current,rules:current.rules.filter(rule=>rule.id!==ruleId(1))}});
+  const menu=await p.send({type:'website-targets'},'add-sites.html');
+  const dead=`classic/${timerIds[0]}`, live=`classic/${timerIds[1]}`;
+  assert.deepEqual(menu.targets.filter(target=>target.id.startsWith('classic/')).map(target=>target.id),[live]);
+  await assert.rejects(p.send({type:'add-sites',set:dead,sites:'discarded.example',base:menu.base},'add-sites.html'),/Choose an existing/);
+
+  const before=await p.readOptions();
+  const reordered=Object.fromEntries(Object.entries(before).flatMap(([key,value])=>/[12]$/.test(key) ?
+    [[key.slice(0,-1)+(key.endsWith('1')?'2':'1'),value]] : []));
+  await p.classicSave(reordered);
+  const message={type:'add-sites',set:live,sites:'added.example'};
+  await assert.rejects(p.send({...message,base:menu.base},'add-sites.html'),/Settings changed/);
+  // Context-menu commands are resolved against the current saved version.
+  await p.api.addTargets(null,live,'added.example');
+  const options=await p.readOptions();
+  assert.equal(options.timerId1,timerIds[1]);
+  assert.equal(options.sites1,'live.example added.example');
+  assert.equal(options.timerId2,timerIds[0]);
+  assert.equal(options.sites2,'deleted.example');
+  assert.ok(!p.api.repo.config().rules.some(rule=>rule.id===ruleId(1)));
 });
 
 test('an installed History commit allows a missing set password to be replaced but no other Advanced edit',async t=>{

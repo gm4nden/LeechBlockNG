@@ -69,22 +69,38 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
         for name,data in sources.items(): xpi.writestr(name,data)
 
 
-def player_page():
-    # A local, seekable track in a video element. No codec tools, network or
-    # HTTP range support needed. Like the reported player, it preloads nothing.
+def player_track():
     track=io.BytesIO()
     with wave.open(track,'wb') as wav:
         wav.setparams((1,1,8000,0,'NONE','not compressed'))
         wav.writeframes((bytes([132])*8+bytes([124])*8)*30000)
+    return track.getvalue()
+
+
+def player_page(track):
+    # A local, seekable track in a video element. No codec tools, network or
+    # HTTP range support needed. Like the reported player, it preloads nothing.
     return (b'<!doctype html><title>Local player</title><video id="sample" preload="none" controls src="data:audio/wav;base64,'
-            +base64.b64encode(track.getvalue())+b'"></video><button id="play" onclick="sample.play()">Play sample</button>')
+            +base64.b64encode(track)+b'"></video><button id="play" onclick="sample.play()">Play sample</button>')
 
 
 class Media(BaseHTTPRequestHandler):
-    page=player_page()
+    track=player_track()
+    page=player_page(track)
     reader_delays={}
     navigation_requests=[]
+    resume_delays={}
     def do_GET(self):
+        if delay:=self.resume_delays.get(self.path):
+            requested,release=delay
+            requested.set();release.wait(20)
+            try:
+                self.send_response(200);self.send_header('Content-Type','audio/wav')
+                self.send_header('Content-Length',str(len(self.track)));self.end_headers()
+                self.wfile.write(self.track)
+            except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
+                pass  # Replacing the source cancels this browser request.
+            return
         if self.path.startswith('/navigation/'):
             self.navigation_requests.append(self.path)
             if self.path in ('/navigation/redirect','/navigation/cross'):
@@ -100,6 +116,9 @@ class Media(BaseHTTPRequestHandler):
             if self.path=='/navigation/player':
                 data+=b'<iframe id="decoy" src="/navigation/embedded"></iframe>'
             data+=b'<iframe id="player" src="/navigation/embedded"></iframe>'
+        elif self.path in ('/navigation/capped-cross','/navigation/allowed-cross'):
+            src=f'http://localhost:{self.server.server_port}/navigation/embedded'
+            data=f'<!doctype html><title>Third-party player</title><iframe id="player" src="{src}" width="460" height="240"></iframe>'.encode()
         elif self.path=='/navigation/lb-custom':
             data=b'<!doctype html><title>Local break</title><span id="lbBlockedSet">Break</span><span id="lbBlockedURL"></span>'
         elif self.path=='/review-reader':
@@ -178,6 +197,90 @@ class Walk:
         until(checked,f'tab {id}: expected protected={expected}')
 
 
+def resume_route(w,port):
+    w.settings()
+    base=f'http://127.0.0.1:{port}/resume-route/'
+    handoff='''
+      const tab=(await api.tabs.query({})).find(tab=>tab.url===args[0]);
+      return api.tabs.sendMessage(tab.id,{type:'website-resume-media',url:tab.url,
+        media:[{kind:'video',index:0,seconds:13,playing:args[1]}]},{frameId:0});
+    '''
+    button='.leechblock-resume-media'
+    def accept(url,handle,playing):
+        w.edit()
+        assert w.api(handoff,url,playing)=={'accepted':True}
+        w.b.switch_to_window(handle)
+    def script(source,*args):
+        return w.b.execute_script("const sample=document.getElementById('sample');"+source,script_args=list(args))
+    def metadata():
+        until(lambda:script('return document.body.dataset.metadataSeen;'),'the local player did not load metadata')
+    def paused_position():
+        return script('return [sample.paused,sample.currentTime];')
+
+    for change in ('route','source'):
+        url=base+change
+        handle=w.tab(url)
+        path='/resume-route/wait-'+change
+        requested,release=Event(),Event()
+        Media.resume_delays[path]=(requested,release)
+        try:
+            script('''
+              sample.dataset.nextSource=sample.src;
+              sample.src=arguments[0];
+              sample.addEventListener('loadedmetadata',()=>document.body.dataset.metadataSeen='yes',{once:true});
+            ''',path)
+            accept(url,handle,playing=change=='source')
+            assert requested.wait(8),'handoff did not trigger the deferred metadata request'
+            if change=='route':
+                # The same element and source can survive a route change.
+                script("history.pushState({},'',arguments[0]);",base+'next')
+                release.set()
+            else:
+                until(lambda:w.css(button).is_displayed(),'blocked autoplay did not offer a retry')
+                script('''
+                  const oldResume=document.querySelector(arguments[0]);
+                  document.querySelector('#play').onclick=()=>oldResume.click();
+                  sample.src=sample.dataset.nextSource;
+                ''',button)
+            metadata()
+            assert paused_position()==[True,0],change
+            assert not w.b.find_elements(By.CSS_SELECTOR,button),change
+            if change=='source':
+                # Genuine user activation would allow the retained control to
+                # play the replacement if its old click handler still worked.
+                w.click('#play')
+                assert paused_position()==[True,0],change
+        finally:
+            release.set()
+            Media.resume_delays.pop(path)
+            w.b.close()
+            w.edit()
+
+    for moved in (False,True):
+        url=base+('empty' if moved else 'lazy')
+        handle=w.tab(url)
+        script('document.body.dataset.source=sample.src; sample.remove();')
+        accept(url,handle,playing=moved)
+        script('''
+          if(arguments[0]) history.pushState({},'',arguments[1]);
+          const player=document.createElement('video');
+          player.id='sample';
+          player.preload='metadata';
+          player.src=document.body.dataset.source;
+          player.addEventListener('loadedmetadata',()=>document.body.dataset.metadataSeen='yes',{once:true});
+          document.body.prepend(player);
+        ''',moved,base+'new-player')
+        metadata()
+        if moved:
+            assert paused_position()==[True,0]
+        else:
+            until(lambda:paused_position()==[True,13],'the lazy paused player did not restore')
+        assert not w.b.find_elements(By.CSS_SELECTOR,button),moved
+        w.b.close()
+        w.edit()
+    print('PASS obsolete route and source handoffs neither seek nor play the next player; a lazy paused player still restores.',flush=True)
+
+
 def navigation(w,port):
     w.settings()
     prefix=w.root+'website/gate.html#'
@@ -234,11 +337,11 @@ def navigation(w,port):
     w.edit()
     print('PASS focused background-only wait, one slow return request, and playback restored in the same-origin frame.',flush=True)
 
-    def cap(c):
-        audio=site('capped',blockAction='redirect',redirectUrl=base+'break')
+    def cap(c,path='capped'):
+        audio=site(path,blockAction='redirect',redirectUrl=base+'break')
         audio['basis']='audio'
         c['sites']=[audio]
-        c['rules']=[rule('capped','budget',amount=0.1,method='fixed',period=120,offset=0,rollover=False)]
+        c['rules']=[rule(path,'budget',amount=0.1,method='fixed',period=120,offset=0,rollover=False)]
     w.commit(cap)
     capped_handle=w.tab(base+'capped')
     play_embed()
@@ -317,6 +420,60 @@ def navigation(w,port):
         w.reach(CLOCK+timedelta(seconds=100))
         assert gated()
     print('PASS a refused redirect returns to a stable Firefox gate for the original page.',flush=True)
+
+    w.commit(lambda c:cap(c,'capped-cross'))
+    cross_handle=w.tab(base+'capped-cross')
+    assert w.b.execute_script('return document.querySelector("#player").contentDocument === null;')
+    def in_cross_player(script):
+        w.b.switch_to_frame(w.css('#player'))
+        try: return w.b.execute_script('const media=document.querySelector("video");'+script)
+        finally: w.b.switch_to_frame()
+    play_embed()
+    in_cross_player('''media.addEventListener("pause", () => {
+      media.play().catch(() => {});
+      media.dataset.rapidRestart = String(!media.paused);
+    }, {once:true});''')
+    w.edit()
+    cross_tab=until(lambda:next((t['id'] for t in w.physical() if t['url']==base+'capped-cross' and t['audible']),None),
+                    'third-party audio never started')
+    requested,release=Event(),Event()
+    replacing,resume=Event(),Event()
+    Media.reader_delays['/navigation/break']=(requested,release)
+    Media.reader_delays['/navigation/allowed-cross']=(replacing,resume)
+    try:
+        for seconds in (104,108): w.reach(CLOCK+timedelta(seconds=seconds))
+        assert requested.wait(8),'the capped third-party player did not redirect'
+        w.b.switch_to_window(cross_handle)
+        until(lambda:in_cross_player('return media.dataset.rapidRestart === "true" && media.paused;'),
+              'the third-party player was not held through a rapid restart')
+        w.b.execute_script('document.querySelector("#player").src += "?replacement";')
+        until(lambda:in_cross_player('return location.search === "?replacement" && !!media;'),
+              'the replacement third-party frame did not load')
+        w.edit()
+        w.api('await api.tabs.update(args[0],{url:args[1]});',cross_tab,base+'allowed-cross')
+        assert replacing.wait(8),'the third-party tab did not start its replacement navigation'
+        w.b.switch_to_window(cross_handle)
+        in_cross_player('''document.querySelector("#play").onclick = () => {
+          media.play().catch(() => {});
+          media.dataset.attempt = String(!media.paused);
+        };''')
+        play_embed()
+        until(lambda:in_cross_player('return media.dataset.attempt === "true" && media.paused;'),
+              'the replacement frame could play in the still-capped outgoing document')
+    finally:
+        resume.set();release.set()
+        Media.reader_delays.pop('/navigation/break')
+        Media.reader_delays.pop('/navigation/allowed-cross')
+    w.edit()
+    until(lambda:any(t['id']==cross_tab and t['url']==base+'allowed-cross' for t in w.physical()),
+          'the replacement for the third-party tab did not commit')
+    w.b.switch_to_window(cross_handle)
+    until(lambda:in_cross_player('return media.paused;'),'the replacement page inherited old playback')
+    play_embed()
+    until(lambda:in_cross_player('return !media.paused && media.currentTime > 0;'),
+          'the replacement page inherited the old hold')
+    w.edit()
+    print('PASS a capped third-party player and its replacement frame stay paused only on the outgoing document.',flush=True)
 
 
 def fresh(w,port):
@@ -735,7 +892,7 @@ def upgrade(w,old,new,unmanaged,port,managed):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','gates','shared-wait','navigation','both','all'],default='all');args=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','gates','shared-wait','navigation','resume-route','both','all'],default='all');args=p.parse_args()
     with tempfile.TemporaryDirectory() as temp,ThreadingHTTPServer(('127.0.0.1',0),Media) as server,ExitStack() as cleanup:
         Thread(target=server.serve_forever,daemon=True).start();cleanup.callback(server.shutdown);new=Path(temp)/'website.xpi';old=Path(temp)/'classic.xpi';package(new)
         if args.case in ('all','both','upgrade'):
@@ -743,8 +900,8 @@ def main():
             managed={'setName4':'Administrator managed schedule','sites4':f'127.0.0.1:{port}/administrator','blockRE4':rf'^http://127\.0\.0\.1:{port}/administrator(?:[/?#]|$)','times4':'0000-2400','days4':[True]*7,'activeBlock4':True,'timerId4':'44444444-4444-4444-8444-444444444444'}
             upgrade_build=Path(temp)/'website-upgrade.xpi'
             package(old,args.baseline,managed=managed);package(upgrade_build,managed=managed)
-        for case in {'both':['fresh','upgrade'],'all':['fresh','upgrade','gates','shared-wait','navigation']}.get(args.case,[args.case]):
-            prefs={'media.autoplay.default':5,'media.autoplay.blocking_policy':1} if case=='fresh' else {}
+        for case in {'both':['fresh','upgrade'],'all':['fresh','upgrade','gates','shared-wait','navigation','resume-route']}.get(args.case,[args.case]):
+            prefs={'media.autoplay.default':5,'media.autoplay.blocking_policy':1} if case in ('fresh','resume-route') else {}
             browser=Marionette(bin=args.firefox,port=0,headless=True,app_args=['--remote-allow-system-access'],prefs=prefs,gecko_log='-')
             try:
                 print('Firefox',browser.start_session()['browserVersion'],case,flush=True);browser.set_window_rect(width=1280,height=960);w=Walk(browser,args.screenshots)
@@ -752,6 +909,7 @@ def main():
                 elif case=='gates':w.install(new);w.settings();gates(w,server.server_port)
                 elif case=='shared-wait':shared_wait(w,server.server_port,new)
                 elif case=='navigation':w.install(new);navigation(w,server.server_port)
+                elif case=='resume-route':w.install(new);resume_route(w,server.server_port)
                 else:upgrade(w,old,upgrade_build,new,server.server_port,managed)
             finally:
                 browser.cleanup()

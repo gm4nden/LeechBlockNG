@@ -46,7 +46,7 @@ const validRedirect = value => {
   try { return Boolean(new URL(value).hostname); } catch { return false; }
 };
 
-export function siteErrors(site) {
+export function siteErrors(site, missingPasswords) {
   const errors = [];
   if (!nonempty(site.name)) errors.push('Enter a website name.');
   if (!Object.hasOwn(bases, site.basis)) errors.push('Choose a usage basis.');
@@ -58,7 +58,8 @@ export function siteErrors(site) {
     ['filter', filterChoices, 'Choose a supported page filter.'],
   ]) if (site[key] !== undefined && !choiceLabel(choices, site[key])) errors.push(message);
   if ((site.blockAction === 'redirect' || site.redirectUrl !== undefined) && !validRedirect(site.redirectUrl)) errors.push('Enter a valid HTTP(S) redirect URL.');
-  if ((site.blockAction === 'password' || site.blockPassword !== undefined) && !isPasswordVerifier(site.blockPassword)) errors.push('Set a password for password admission.');
+  if (site.blockAction === 'password' && site.blockPassword === undefined && missingPasswords) missingPasswords.push({kind:'website',id:site.id});
+  else if ((site.blockAction === 'password' || site.blockPassword !== undefined) && !isPasswordVerifier(site.blockPassword)) errors.push('Set a password for password admission.');
   if (site.mute !== undefined && typeof site.mute !== 'boolean') errors.push('Choose whether filtered pages are muted.');
   if (site.warningSeconds !== undefined && !intIn(site.warningSeconds, 0, MAX_SECONDS)) errors.push(`Advance warning: enter a whole number from 0 to ${MAX_SECONDS} seconds.`);
   return errors;
@@ -143,14 +144,14 @@ function ruleErrors(config, rule) {
   return errors;
 }
 
-export function validateRules(config) {
+export function validateRules(config, missingPasswords) {
   const errors = [];
   const siteIds = new Set();
   const ruleIds = new Set();
   for (const site of config.sites) {
     if (!nonempty(site.id) || siteIds.has(site.id)) errors.push('Each website must have its own stable ID.');
     siteIds.add(site.id);
-    for (const error of siteErrors(site)) errors.push(`${site.name || site.id || 'Website'}: ${error}`);
+    for (const error of siteErrors(site,missingPasswords)) errors.push(`${site.name || site.id || 'Website'}: ${error}`);
   }
   for (const rule of config.rules) {
     if (!nonempty(rule.id) || ruleIds.has(rule.id)) errors.push('Each restriction must have its own stable ID.');

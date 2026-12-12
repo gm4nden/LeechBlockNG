@@ -171,7 +171,7 @@ function priorSet(options, set, previous, used, exact, namedOnly) {
   }
   return null;
 }
-function normalizeLegacy(input, source, previous, notices) {
+function normalizeLegacy(input, source, previous, notices, missingPasswords) {
   if (!record(input)) error('Legacy settings must be an object.');
   const prior = previousConfig(previous)?.legacy?.options;
   const options = {};
@@ -193,13 +193,17 @@ function normalizeLegacy(input, source, previous, notices) {
   const accessOnly = source === 'normalized' && Object.keys(options).every(key => classicAccessFields.includes(key));
   // Preserve local defaults for unused credentials, but do not treat a
   // blank default as a replacement for an omitted, required credential.
-  const missingCredential = key => !own(input,key) && !options[key];
+  const requireCredential = (key, reason) => {
+    if (own(input,key) || options[key]) return;
+    if (!missingPasswords) error(reason);
+    if (!missingPasswords.some(field => field.key === key)) missingPasswords.push({kind:'advanced',key});
+  };
   if (source !== 'profile') {
     if (prior) for (const key of ['password', 'orp', 'orcode']) if (!own(options,key) && own(prior,key)) options[key] = prior[key];
-    if ((options.oa === '1' || options.ora === '1') && missingCredential('password') ||
-      options.ora === '9' && missingCredential('orp') || options.ora === '8' && missingCredential('orcode')) {
-      error('This import requires a legacy access credential. Import over the current configuration or use an export that explicitly includes passwords.');
-    }
+    const reason = 'This import requires a legacy access credential. Import over the current configuration or use an export that explicitly includes passwords.';
+    if (options.oa === '1' || options.ora === '1') requireCredential('password',reason);
+    if (options.ora === '9') requireCredential('orp',reason);
+    if (options.ora === '8') requireCredential('orcode',reason);
   }
   // Restoring a fresh-install version can retain current access without
   // restoring Classic block sets. Do not manufacture six numbered slots.
@@ -256,7 +260,7 @@ function normalizeLegacy(input, source, previous, notices) {
         /^(?:\w+\/)?password\.html\?\$S&\$U$/.test(options[`blockURL${set}`] ?? '')) {
       const mode = options[`passwordRequire${set}`] ?? '0';
       const key = mode === '1' ? 'orp' : mode === '2' ? 'password' : `passwordSetSpec${set}`;
-      if (missingCredential(key)) error(`Block set ${set} requires a credential omitted from the settings export. Import over its current identity or include passwords explicitly.`);
+      requireCredential(key,`Block set ${set} requires a credential omitted from the settings export. Import over its current identity or include passwords explicitly.`);
     }
     if (own(options, `prevExts${set}`)) {
       options[`prevAddons${set}`] = options[`prevExts${set}`];
@@ -704,11 +708,11 @@ export function migrateLegacy(input, {source='profile',now=Date.now(),previous}=
   return projectLegacy(input,{source,now,previous});
 }
 
-function projectLegacy(input, {source,now,previous,restored}, savedNativeSets, partition, savedConvertedSets = savedNativeSets) {
+function projectLegacy(input, {source,now,previous,restored,missingPasswords}, savedNativeSets, partition, savedConvertedSets = savedNativeSets) {
   if (source === 'options' || source === 'import') source = 'options-only';
   if (!['profile','options-only','classic-sync','normalized'].includes(source) || !Number.isFinite(now)) error('Invalid migration source or time.');
   const notices = [];
-  const options = normalizeLegacy(input,source,previous,notices);
+  const options = normalizeLegacy(input,source,previous,notices,missingPasswords);
   const config = initialConfig();
   const reasons = {}, candidates = [], meaningful = [], inferred = [], deleted = [];
   const physical = source === 'profile' ? {...options,oret:input.oret} : null;
@@ -1033,7 +1037,13 @@ function validateArchive(legacy, rules) {
 }
 
 /** Validate a complete settings candidate without reading or writing storage. */
-export function validateConfig(config, {allowUnreachable=false,effectiveLegacyOptions=cfg=>cfg.legacy?.options}={}) {
+export function validateConfig(config, options) {
+  return checkConfig(config,options);
+}
+
+// Only a Sync comparison may defer credentials absent from the backup.
+// The completed candidate must pass normal validation before import approval.
+function checkConfig(config, {allowUnreachable=false,effectiveLegacyOptions=cfg=>cfg.legacy?.options}={}, missingPasswords) {
   if (!validKeys(config,'sites rules protection legacy general') || !Array.isArray(config.sites) || !Array.isArray(config.rules) || !record(config.protection) ||
     config.sites.some(site => !record(site)) || config.rules.some(rule => !record(rule))) error('Invalid website settings structure.');
   const protection = config.protection;
@@ -1069,18 +1079,16 @@ export function validateConfig(config, {allowUnreachable=false,effectiveLegacyOp
       timerIds.add(timer.id.toLowerCase());
     }
   }
-  let problems;
-  try { problems = [...protectionErrors(protection),...validateRules(config)]; }
-  catch { error('Invalid rule, website or schedule structure.'); }
-  if (problems.length) error(problems.join('\n'));
   if (config.legacy !== undefined) {
     validateArchive(config.legacy,config.rules);
   }
   else if (config.rules.some(rule => own(rule,'legacySet'))) error('Migrated rules require legacy identity metadata.');
-  if (!allowUnreachable && protection.enabled && protection.surfaces.includes('protection')) {
-    const errors=protectionErrors(protection,{config,legacyOptions:effectiveLegacyOptions(config)});
-    if(errors.length) error(errors.join('\n'));
-  }
+  const access = !allowUnreachable && protection.enabled && protection.surfaces.includes('protection')
+    ? {config,legacyOptions:effectiveLegacyOptions(config),missingPasswords} : {missingPasswords};
+  let problems;
+  try { problems = [...protectionErrors(protection,access),...validateRules(config,missingPasswords)]; }
+  catch { error('Invalid rule, website or schedule structure.'); }
+  if (problems.length) error(problems.join('\n'));
   return config;
 }
 
@@ -1144,7 +1152,7 @@ function restoredPartition(projected, imported) {
 }
 
 /** Versioned configuration imports are candidates, not commits or usage snapshots. */
-export function parseImport(text, {previous,now=Date.now(),classicOnly=false,classicSync=false,effectiveLegacyOptions}={}) {
+export function parseImport(text, {previous,now=Date.now(),classicOnly=false,classicSync=false,effectiveLegacyOptions,missingPasswords}={}) {
   if (typeof text !== 'string' || !text.trim()) error('Choose a nonempty settings file.');
   const trimmed = text.trim().replace(/^\uFEFF/,'');
   let payload;
@@ -1152,7 +1160,7 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false,cla
     try { payload = JSON.parse(trimmed); } catch { error('Settings JSON is corrupt.'); }
     if (!record(payload)) error('Settings JSON must contain an object.');
   } else return migrateLegacy(readTextOptions(text.replace(/^\uFEFF/,'')),{source:'options-only',previous,now});
-  if (!own(payload,'format') && !own(payload,'version')) return migrateLegacy(payload,{source:classicSync?'classic-sync':'options-only',previous,now});
+  if (!own(payload,'format') && !own(payload,'version')) return projectLegacy(payload,{source:classicSync?'classic-sync':'options-only',previous,now,missingPasswords});
   if (classicOnly) error('Open website settings to import a website settings file.');
   if (payload.format !== FORMAT || payload.version !== VERSION) error('Unsupported website settings format or version.');
   const config = clone(payload.config);
@@ -1163,7 +1171,7 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false,cla
   if (config.legacy !== undefined) {
     if (!record(config.legacy) || !record(config.legacy.options) || !Array.isArray(config.legacy.converted)) error('Invalid legacy compatibility metadata.');
     if (config.legacy.partition !== undefined) validatePartition(config.legacy.partition);
-    const original = migrateLegacy(config.legacy.options,{source:'normalized',previous,now});
+    const original = projectLegacy(config.legacy.options,{source:'normalized',previous,now,missingPasswords});
     const eligible = new Set(original.config.legacy.converted);
     const converted = new Set(config.legacy.converted);
     const active = new Set(config.rules.filter(rule => own(rule,'legacySet')).map(rule => rule.legacySet));
@@ -1173,7 +1181,7 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false,cla
     // deleted native rule) compete for their website scopes. Deleting a
     // singleton may have removed the reason those groups were originally
     // split; use the saved partition rather than recombining the scopes.
-    const saved = projectLegacy(original.config.legacy.options,{source:'normalized',now,restored:config},active,config.legacy.partition,converted).config;
+    const saved = projectLegacy(original.config.legacy.options,{source:'normalized',now,restored:config,missingPasswords},active,config.legacy.partition,converted).config;
     const retained = new Set(saved.legacy.converted);
     const count = Number(original.config.legacy.options.numSets || 0);
     if (converted.size !== config.legacy.converted.length || [...converted].some(set =>
@@ -1202,7 +1210,7 @@ export function parseImport(text, {previous,now=Date.now(),classicOnly=false,cla
       ...(config.legacy.partition !== undefined || partition.length ? {partition} : {})};
     for (const set of legacySets) notices.push(`Block set ${set}: ${reasons[set]}`);
   } else if (config.rules.some(rule => own(rule,'legacySet'))) error('Migrated rules require legacy identity metadata.');
-  validateConfig(config,{effectiveLegacyOptions});
+  checkConfig(config,{effectiveLegacyOptions},missingPasswords);
   return {config,seeds:{},notices,legacySets};
 }
 

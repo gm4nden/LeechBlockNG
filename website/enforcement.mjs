@@ -150,7 +150,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   const emptyTabTitles = new Set(['New Tab']);
   let config, engine, schedule, ruleMap, nativeSites = [], referrerSites = [], keywordSites = [], enabledSiteIds, legacyEntrySites = new Set(), focusWindow = null, lastFocusedWindow = null;
   let redirectPolicies = new Map();
-  let accountedAt, lastSample, running = false, interval, queue = Promise.resolve(), effectsChanged = false, gateCheckpointPending = false;
+  let accountedAt, lastSample, running = false, interval, queue = Promise.resolve(), effectsChanged = false, checkpointPending = false;
   let scanEvery = 1000, saveEvery = 10000, lastScanAt = -Infinity, lastSaveAt = -Infinity;
   let overrideIcon = false;
   let lastSnapshot = {}, owned = new Set(), protectionLabel = '';
@@ -682,13 +682,16 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     accountedAt = sample.wall;
     lastSample = sample;
   }
-  function save(force = false) {
-    if (!engine || !force && !gateCheckpointPending && lastSample.monotonic-lastSaveAt < saveEvery) return;
-    gateCheckpointPending = false;
+  function persistCheckpoint() {
+    checkpointPending = false;
     lastSaveAt = lastSample.monotonic;
+    return Promise.resolve(persist(engine.checkpoint()));
+  }
+  function save(force = false) {
+    if (!engine || !force && !checkpointPending && lastSample.monotonic-lastSaveAt < saveEvery) return;
     // Parent serializes durable writes. Never await the configuration store from
     // its own configure callback (which may be called inside a commit).
-    try { Promise.resolve(persist(engine.checkpoint())).catch(onError); }
+    try { persistCheckpoint().catch(onError); }
     catch (error) { onError(error); }
   }
   async function send(id, message) {
@@ -1293,21 +1296,61 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     tab.gateProof = {target:matchingURL(target),...payload};
     // Persist the associated repeat debit or completion on this turn, not
     // at some later periodic checkpoint after the gate has been changed.
-    if ((before?.length || after?.length) && JSON.stringify(before) !== JSON.stringify(after)) gateCheckpointPending = true;
+    if ((before?.length || after?.length) && JSON.stringify(before) !== JSON.stringify(after)) checkpointPending = true;
     if (await writeSession(tab,gateSessionKey,payload)) tab.savedGateProof = payload;
+  }
+  async function sendChildMediaHold(tabId, frameId, holdVersion, hold) {
+    try { await browser.tabs.sendMessage(tabId,{type:'website-child-media-hold',holdVersion,hold},{frameId}); }
+    catch { /* The child may have left or not allow a content script. */ }
+  }
+  async function pauseChildPlayback(tab, hold, childId) {
+    const active = () => tab.mediaHold === hold && !hold.releasing;
+    if (!active()) return;
+    let frames;
+    try { frames = await browser.webNavigation.getAllFrames({tabId:tab.id}); }
+    catch { return; }
+    const matches = ({frameId}) => frameId > 0 && (childId == null || childId === frameId);
+    if (!frames?.some(matches) || !active()) return;
+    // Take the frame snapshot first, then authenticate the exact live hold
+    // in the current top document. Child frame IDs belong to that document's
+    // tree, not to a subsequent top document at the same address.
+    const {documentId,holdVersion} = hold;
+    const current = await send(tab.id,{type:'website-check-media-hold',documentId,holdVersion});
+    if (current !== true || !active()) return;
+    const pending = [];
+    for (const frame of frames) if (matches(frame)) {
+      hold.children.add(frame.frameId);
+      pending.push(sendChildMediaHold(tab.id,frame.frameId,holdVersion,true));
+    }
+    await Promise.all(pending);
+  }
+  function childMediaReady(message, sender) {
+    if (message?.type !== 'website-child-media-ready' ||
+        sender.id !== browser.runtime.id || !(sender.frameId > 0)) return;
+    const tab = records.get(sender.tab?.id), hold = tab?.mediaHold;
+    if (hold?.children) return pauseChildPlayback(tab,hold,sender.frameId);
   }
   async function pausePlayback(tab) {
     if (tab.gate) return tab.gate.media;
     if (!scriptablePage(tab.url)) return [];
     const {url,documentId} = tab;
-    if (tab.mediaHold?.url === url && (!documentId || tab.mediaHold.documentId === documentId))
+    if (tab.mediaHold?.url === url && !tab.mediaHold.releasing &&
+        (!documentId || tab.mediaHold.documentId === documentId))
       return tab.mediaHold.media;
     const held = await send(tab.id,{type:'website-pause-media',url,...(documentId ? {documentId} : {})});
     const captured = cleanMedia(held?.media);
     // A second restriction can win before a gate's return has initialized
     // the player. In that case its pending handoff is still the last capture.
     const media = captured.length ? captured : tab.resume?.url === url ? tab.resume.media : captured;
-    if (typeof held?.documentId === 'string') tab.mediaHold = {url,documentId:held.documentId,media};
+    if (typeof held?.documentId === 'string') {
+      const hold = tab.mediaHold = {url,documentId:held.documentId,media};
+      if (held.holdVersion > 0 && browser.webNavigation?.getAllFrames) {
+        hold.holdVersion = held.holdVersion;
+        hold.children = new Set();
+        if (!listeners.some(([,fn]) => fn === childMediaReady)) listener(browser.runtime.onMessage,childMediaReady);
+        await pauseChildPlayback(tab,hold);
+      }
+    }
     return media;
   }
   async function gateTab(tab, state, historyAdded = false) {
@@ -1372,9 +1415,13 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   async function handleResume(tab) {
     if (tab.gate) return;
     if (tab.mediaHold) {
-      const {documentId} = tab.mediaHold;
-      if (!scriptablePage(tab.url) || (await send(tab.id,{type:'website-release-media',documentId}))?.accepted)
+      const hold = tab.mediaHold;
+      hold.releasing = true;
+      if (!scriptablePage(tab.url) || (await send(tab.id,{type:'website-release-media',documentId:hold.documentId}))?.accepted) {
         tab.mediaHold = null;
+        if (hold.children) await Promise.all(Array.from(hold.children,frameId =>
+          sendChildMediaHold(tab.id,frameId,hold.holdVersion,false)));
+      }
     }
     if (tab.departure || tab.resume?.url !== tab.url) return;
     const response = await send(tab.id, {type:'website-resume-media', ...tab.resume});
@@ -2264,7 +2311,9 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       android = platform === 'android';
       accountedAt = sample.wall;
       lastSample = sample;
-      engine = createEngine(effective,{start:accountedAt,checkpoint,seeds,requireGate:true,extensionURL:browser.runtime.getURL('')});
+      engine = createEngine(effective,{start:accountedAt,checkpoint,seeds,requireGate:true,extensionURL:browser.runtime.getURL(''),
+        // Repeat debt belongs to the site, even when it has no tab session proof.
+        onRepeatObligationChange:()=>{ checkpointPending = true; }});
     }
     config = effective;
     requiresDocumentFocus = android && (config.classicGeneral ?? config.legacy?.options)?.useDocFocus === true;
@@ -2324,8 +2373,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       const desired = await evaluate(sample,undefined,true,true,false);
       const result = await operation(sample,desired);
       await evaluate(sample,undefined,false,false,false);
-      lastSaveAt = sample.monotonic;
-      return {result,durable:Promise.resolve(persist(engine.checkpoint()))};
+      return {result,durable:persistCheckpoint()};
     }).then(async ({result,durable}) => {await durable;return result;});
   }
 

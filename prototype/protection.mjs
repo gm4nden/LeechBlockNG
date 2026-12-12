@@ -1,4 +1,4 @@
-import {SURFACES, protectionErrors, windowState} from './workspace.mjs';
+import {SURFACES, protectionErrors, windowState, advancedSettingsChallenge, advancedSettingsChallengeHelp} from './workspace.mjs';
 import {element, button, switchTrack} from './controls.mjs';
 import {createWindowPlanner} from './window-planner.mjs';
 import {makePasswordVerifier} from './demo-credentials.mjs';
@@ -41,9 +41,11 @@ export function renderProtection(root, {draft,clock,savedWindow,locked,changed,l
 	surfaces.body.append(choices,element('p',live?'Selected Firefox management pages will be restricted when Firefox permits it. This cannot make an extension uninstall-proof.':'Simulation only. This preview cannot block Firefox pages or prevent uninstalling an extension.','setting-help'));
 
 	const access=detail('protection-access','Unlock settings with',locked || !!recoveryReason);
+	const inherited=live ? advancedSettingsChallenge(draft.legacy?.options) : null;
+	const inheritedHelp=inherited && element('p',advancedSettingsChallengeHelp,'setting-help');
 	const modeLabel=element('label','Settings challenge','ed-field'), select=element('select'), wrapper=element('span');
 	wrapper.dataset.slot='native-select-wrapper'; select.id='settings-access-mode'; wrapper.append(select); modeLabel.append(wrapper);
-	for (const [value,label] of [['none','No challenge'],['code','Random access code'],['password',live?'Settings password':'Sample password']]) {
+	for (const [value,label] of [['none',inherited?.label ?? 'No challenge'],['code','Random access code'],['password',live?'Settings password':'Sample password']]) {
 		const opt=element('option',label); opt.value=value; select.append(opt);
 	}
 	select.value=p.accessMode ?? 'none';
@@ -71,10 +73,12 @@ export function renderProtection(root, {draft,clock,savedWindow,locked,changed,l
 		passwordRow.hidden=select.value!=='password'; password.value=''; feedback.textContent=''; update();
 	});
 	access.body.append(modeLabel,element('p',live?'A challenge adds a step before viewing or editing settings. Passing it never opens a closed editing window.':'A challenge adds a step before editing. It never opens a closed editing window. Use a sample password, not a real one. Reloading or moving the editing clock locks settings again.','ed-hint'),passwordRow,feedback);
+	if(inheritedHelp) access.body.insertBefore(inheritedHelp,passwordRow);
 
 	let closedPeriods, policyError='';
 	function summarize() {
 		access.value.textContent=select.selectedOptions[0].textContent;
+		if(inheritedHelp) inheritedHelp.hidden=select.value!=='none';
 		const selected=Object.keys(SURFACES).filter(key=>p.surfaces.includes(key));
 		surfaces.value.textContent=selected.length===Object.keys(SURFACES).length ? 'All settings (including browser pages)' :
 			selected.map(key=>SURFACES[key]).join(', ') || 'None';

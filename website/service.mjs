@@ -1,4 +1,4 @@
-import {changes,withCurrentAccess,classicClosedPeriods,classicSetName,missingClassicPasswords} from '../prototype/workspace.mjs';
+import {changes,withCurrentAccess,classicClosedPeriods,classicSetName,missingClassicPasswords,withReplacementPasswords} from '../prototype/workspace.mjs';
 import {migrateLegacy,parseImport,exportSettings,validateConfig,validateClassicZeroLimits} from './migration.mjs';
 import {createRepository} from './repository.mjs';
 import {createSyncTransfer} from './sync.mjs';
@@ -392,8 +392,14 @@ export async function connectWebsite(browser,classic) {
   }
   function inspectImport(actor,text,source){
     repo.denyAccess(actor);
-    const base=repo.revision(), plan=parseImport(text,{previous:repo.config(),now:Date.now(),classicSync:source==='classic',effectiveLegacyOptions:classic.effectiveOptions});
-    return previewImport(actor,base,plan.config,plan.notices);
+    const missingPasswords=source ? [] : undefined;
+    const base=repo.revision(), plan=parseImport(text,{previous:repo.config(),now:Date.now(),classicSync:source==='classic',effectiveLegacyOptions:classic.effectiveOptions,missingPasswords});
+    const preview=previewImport(actor,base,plan.config,plan.notices);
+    if(missingPasswords?.length) {
+      previews.get(actor).missingPasswords=missingPasswords;
+      preview.missingPasswords=missingPasswords;
+    }
+    return preview;
   }
   function reviewRetainedImport(actor,importId,base,draft) {
     repo.denyAccess(actor);
@@ -427,11 +433,17 @@ export async function connectWebsite(browser,classic) {
     if(!matches) throw Error('Review changed classic settings through Import or the advanced editor.');
     return previewImport(actor,base,draft,plan.notices,importId);
   }
-  function acceptImport(actor,candidate) {
+  function acceptImport(actor,candidate,replacements) {
     const plan=previews.get(actor);
     if(!plan || plan.candidate!==candidate || plan.base!==repo.revision() ||
        plan.retainedId && imported.get(actor)?.candidate!==plan.retainedId) throw Error('The import preview is no longer current. Review the import again.');
-    repo.authorize(actor,[{entity:'general',surfaces:['general']},...changes(repo.config(),plan.config)]);
+    let config=plan.config;
+    if(plan.missingPasswords) {
+      config=withReplacementPasswords(config,plan.missingPasswords,replacements);
+      validateConfig(config,{effectiveLegacyOptions:classic.effectiveOptions});
+    }
+    repo.authorize(actor,[{entity:'general',surfaces:['general']},...changes(repo.config(),config)]);
+    plan.config=config;
     plan.approved=true; imported.set(actor,plan); previews.delete(actor);
     return {importId:candidate,base:plan.base};
   }
@@ -491,22 +503,28 @@ export async function connectWebsite(browser,classic) {
     const {draft,notices}=plan;
     return repo.commit({actor,base,draft,notices,allowLossy});
   }
+  // A menu can outlive a reorder. Use the timer identity instead of the
+  // slot number; "/" separates these targets from authored website IDs.
+  const classicTarget=(legacy,n)=>'classic/'+legacy.options['timerId'+n].toLowerCase();
   function menuTargets() {
-    const c=repo.config(),raw=c.legacy?.options ?? {};
-    return [...c.sites.map(s=>({id:s.id,name:s.name})),...(c.legacy?.sets ?? []).map(n=>({id:'classic:'+n,name:classicSetName(raw['setName'+n],n)}))];
+    const {sites,legacy}=repo.config();
+    return [...sites.map(s=>({id:s.id,name:s.name})),...(legacy?.sets ?? []).map(n=>({id:classicTarget(legacy,n),name:classicSetName(legacy.options['setName'+n],n)}))];
   }
   function targets(actor) {
     repo.denyAccess(actor);
     return {base:repo.revision(),targets:menuTargets()};
   }
   async function addTargets(actor,target,text,base=repo.revision()) {
-    const list=targets(actor).targets;
-    if(!list.some(t=>t.id===target)) throw Error('Choose an existing website or classic set.');
+    repo.denyAccess(actor);
+    if(base!==repo.revision()) throw Error('Settings changed. Choose a current Add Sites target.');
+    const current=repo.config(),legacy=current.legacy;
+    const n=(legacy?.sets ?? []).find(n=>classicTarget(legacy,n)===target);
+    if(n===undefined && !current.sites.some(site=>site.id===target)) throw Error('Choose an existing website or classic set.');
     const tokens=String(text).trim().split(/\s+/).filter(Boolean);
     if(!tokens.length || tokens.some(t=>/^[+#~>]/.test(t))) throw Error('Enter domains or addresses; edit exceptions and keywords in settings.');
-    const current=repo.config(),unique=xs=>Array.from(new Set([...xs,...tokens]));
-    if(target.startsWith('classic:')) {
-      const n=+target.slice(8),raw=classic.options();
+    const unique=xs=>Array.from(new Set([...xs,...tokens]));
+    if(n!==undefined) {
+      const raw=classic.options();
       raw['sites'+n]=unique(raw['sites'+n].split(/\s+/).filter(Boolean)).join(' ');classic.compile(raw,n);
       await classicSave(actor,base,raw);
     } else {
@@ -524,17 +542,20 @@ export async function connectWebsite(browser,classic) {
     if(msg.op==='statistics' && page===root+'stats.html') return live.statisticsView();
     if(msg.op==='classic-read' && page===advanced) {
       repo.denyAccess(actor);
-      const now=Date.now(),options=classic.options(),policy=classic.policy?.(repo.config(),now);
+      const current=repo.config(),now=Date.now(),options=classic.options(),policy=classic.policy?.(current,now);
       const cutoff=now/1000+Number(options.clockOffset || 0)*60,activeLockdownSets=[];
+      const owners=new Set(current.rules.map(rule=>rule.legacySet));
+      const deletedTimerIds=(current.legacy?.converted ?? []).filter(n=>!owners.has(n))
+        .map(n=>current.legacy.options['timerId'+n].toLowerCase());
       for(let n=1;n<=+options.numSets;n++) if(options['timedata'+n]?.[4]>cutoff) activeLockdownSets.push(n);
       const authoredOptions={};
       if(classic.authoredOptions && Object.keys(classic.managedOptions ?? {}).length) {
-        const saved=classic.authoredOptions(repo.config());
+        const saved=classic.authoredOptions(current);
         for(const [key,value] of Object.entries(options)) {
           if(!/^(?:timedata\d+|oret|orlps|orlc|sync|autoExportSync)$/.test(key) && !same(value,saved[key])) authoredOptions[key]=saved[key] ?? null;
         }
       }
-      return {base:repo.revision(),options,authoredOptions,lockedSets:[...policy?.lockedSets ?? []],generalLocked:!!policy?.generalLocked,activeLockdownSets};
+      return {base:repo.revision(),options,authoredOptions,lockedSets:[...policy?.lockedSets ?? []],generalLocked:!!policy?.generalLocked,activeLockdownSets,deletedTimerIds};
     }
     if((msg.op==='classic-save' || msg.op==='classic-plan') && page===advanced) return classicSave(actor,msg.base,msg.options,{inspect:msg.op==='classic-plan',allowLossy:msg.allowLossy===true,refreshHosted:true,refreshIds:msg.refreshIds});
     if(msg.op==='classic-import' && page===advanced) {
@@ -550,7 +571,7 @@ export async function connectWebsite(browser,classic) {
       case 'lock':lock(actor);return repo.status(actor,true);
       case 'inspect-import':return inspectImport(actor,msg.text);
       case 'review-retained-import':return reviewRetainedImport(actor,msg.importId,msg.base,msg.draft);
-      case 'accept-import':return acceptImport(actor,msg.candidate);
+      case 'accept-import':return acceptImport(actor,msg.candidate,msg.replacements);
       case 'cancel-import':if(previews.get(actor)?.candidate===msg.candidate) previews.delete(actor);return;
       case 'discard-import':
         if(!msg.importId) return;

@@ -188,6 +188,29 @@ function nextAccess(site) {
   return `${pageAccess} ${unfiltered}`;
 }
 
+function zeroAllowanceText(site, row, config) {
+  if (site.passwordGranted || site.overrideApplied) return 'No time stored, but an access grant permits this visit.';
+  const limiting = limitingBudgets(site);
+  for (const budget of limiting) {
+    const rule = config.rules.find(rule => rule.id === budget.id);
+    const policy = rule.classicPolicy;
+    if (!policy) continue;
+    const profile = row.sites[rule.members[0]];
+    // The Classic rule can bind for settings protection even when it does not
+    // interrupt this document. Use the replayed tab, not just the policy.
+    if (!profile.protectionBindings.some(binding => binding.id === budget.id)) continue;
+    const tab = mainTab(profile);
+    if (tab.admitted) return 'No time stored, but completing the wait permits this visit.';
+    if (tab.checkAt != null) return 'No time stored. The post-load grace period is delaying this limit’s blocking check.';
+    if (!policy.activeBlock) return 'No time stored. The current page can stay open because this limit is checked on navigation, not continuously.';
+    if (policy.general.processActiveTabs && !(tab.browserActive ?? tab.active ?? tab.focused))
+      return 'No time stored. Blocking checks for this limit only run on the active tab.';
+  }
+  if (limiting.some(rule => rule.method === 'rolling' && rule.spent === rule.capacity && rule.nextTime === row.time))
+    return 'No time stored, but earlier use is dropping out of the rolling limit now.';
+  return null;
+}
+
 function limitText(site) {
   if (site.state === 'closed' && site.response?.action !== 'close') return 'No simulated page is open.';
   if (site.bindings.length) {
@@ -423,7 +446,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     }
     return item;
   }
-  function resultCard(title, site, now, config, timers) {
+  function resultCard(title, site, row, config, timers) {
     const card = el('section', 'card stack preview-result');
     card.append(el('h3', '', title));
     if (!site) {
@@ -431,17 +454,14 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       if (timers) card.append(el('p', 'preview-binding', timers));
       return card;
     }
+    const now = row.time;
     card.append(el('span', `preview-state preview-state-${site.state}`, stateText(site)));
     if (site.remainingMinutes != null || !site.accounting.length)
       card.append(el('div', 'preview-amount', duration(site.remainingMinutes)), el('p', 'muted', 'Time left in active allowances'));
     accountingDetails(card,site,now,config);
     if (site.state === 'allowed' && site.remainingMinutes === 0) {
-      const explanation = site.passwordGranted || site.overrideApplied
-        ? 'No time stored, but an access grant permits this visit.'
-        : previewRules(config,site,siteId).some(rule => rule.kind === 'budget' && ['and', 'or'].includes(rule.combine))
-          ? 'No time stored. Access can continue until the blocking schedule applies, or while time returns as it is used.'
-          : 'No time stored, but access can continue because earlier use stops counting as new time is used.';
-      card.append(el('p', 'muted', explanation));
+      const explanation = zeroAllowanceText(site,row,config);
+      if (explanation) card.append(el('p', 'muted', explanation));
     }
     card.append(el('strong', 'preview-reason', limitText(site)));
     const contextTab = mainTab(site);
@@ -477,7 +497,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   const page = el('div', 'preview-page stack');
   const picker = el('div', 'preview-scenario-bar');
   const comparison = el('div', 'preview-comparison');
-  comparison.append(resultCard('Saved rules', previous, savedRun?.end, saved, savedTimers), resultCard('Draft rules', current, currentRun.end, draft, draftTimers));
+  comparison.append(resultCard('Saved rules', previous, savedRow, saved, savedTimers), resultCard('Draft rules', current, draftRow, draft, draftTimers));
   const assumptions=el('details','context-note');
   assumptions.append(el('summary','','How to read the comparison'),el('p','','Both versions replay the same visit. The time left reflects time limits, not entry waits or scheduled blocks. Predictions assume no further counted use and unchanged tab activity. The usage clock moves only when you advance it, independently of editing windows.'));
   if(live && snapshotMode) assumptions.append(el('p','','Starting balances and pending interruption accounting are copied from the saved engine snapshot. The simulation never changes real usage, tabs, settings or editing windows.'));
@@ -612,15 +632,11 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   }
   const limiting = limitingBudgets(current);
   const impact = draftImpact(previous, current, limiting);
-  const waitingForAccess = ['click','waiting','continue'].includes(current.state);
   const balance = el('div', 'preview-balance');
   if (current.remainingMinutes != null) {
-    const subject = ['audio','focused-audio'].includes(draftSite.basis) ? 'playback' : 'counted use';
-    const available = !current.overrideApplied && !current.passwordGranted && current.remainingMinutes > 0;
-    const headline = waitingForAccess && available
-      ? `${current.gate === 'repeat' ? 'After the interruption' : 'After entry'}: up to ${duration(current.remainingMinutes)} of ${subject}`
-      : `Current allowance: ${duration(current.remainingMinutes)}`;
-    balance.append(el('h3', '', headline));
+    balance.append(el('h3', '', `Current allowance: ${duration(current.remainingMinutes)}`));
+    if (['click','waiting','continue'].includes(current.state))
+      balance.append(el('p', 'muted', 'This balance may change before the page opens.'));
     if (limiting.length && !impact.length) {
       const names = limiting.map(rule => rule.name).join(' and ');
       const other = current.budgets.reduce((next, rule) => rule.active && !sameBalance(rule.balance, current.remainingMinutes) && (!next || rule.balance < next.balance) ? rule : next, null);

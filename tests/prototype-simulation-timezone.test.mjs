@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {simulate} from '../prototype/simulation.mjs';
+import {createEngine, simulate} from '../prototype/simulation.mjs';
 
 // Isolated node:test file; all fixtures use a controlled local timezone.
 process.env.TZ = 'America/New_York';
@@ -54,4 +54,41 @@ test('S3: calendar-week limit resets Sunday local midnight', () => {
   assert.equal(result.timeline[1].sites.yt.nextTime, time('2026-12-13T00:00-05:00'));
   assert.equal(result.sites.yt.state, 'allowed');
   assert.equal(result.sites.yt.budgets[0].balance, 40);
+});
+
+for (const [direction, from, to] of [
+  ['eastward', 'America/Chicago', 'America/New_York'],
+  ['westward', 'America/New_York', 'America/Chicago'],
+]) test(`restoring ${direction} ages a pending local reset only once`, () => {
+  const previousTZ = process.env.TZ;
+  try {
+    const daily = {...fixed(1440), amount: 30, rollover: true};
+    const weekly = {...daily, id: 'week', period: 10080};
+    const cfg = {sites: [site], rules: [daily, weekly]};
+    process.env.TZ = from;
+    const engine = createEngine(cfg, {start: time('2026-12-12T23:00')});
+    engine.apply(open);
+    const savedAt = time('2026-12-12T23:30');
+    engine.advanceTo(savedAt);
+    assert.equal(engine.snapshot().yt.state, 'blocked');
+    const checkpoint = engine.checkpoint();
+
+    process.env.TZ = to;
+    const restore = start => {
+      const restored = createEngine(cfg, {checkpoint, start});
+      restored.apply(open);
+      return restored.snapshot().yt;
+    };
+    assert.equal(restore(savedAt - 15 * 60_000).state, 'blocked');
+    const morning = restore(time('2026-12-13T09:00'));
+    assert.equal(morning.state, 'allowed');
+    assert.deepEqual(morning.budgets.map(({balance, nextTime}) => [balance, nextTime]), [
+      [30, time('2026-12-14T00:00')],
+      [30, time('2026-12-20T00:00')],
+    ]);
+    const followingDay = restore(time('2026-12-14T09:00'));
+    assert.deepEqual(followingDay.budgets.map(({balance}) => balance), [60, 30]);
+  } finally {
+    process.env.TZ = previousTZ;
+  }
 });

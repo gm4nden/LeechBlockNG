@@ -146,7 +146,7 @@ def walkthrough(browser, url, screenshots):
     assert 'Short-term limit: 5 min → 15 min left' in text('.preview-impact')
     assert 'Available allowance: 5 min → 15 min' in text('.preview-impact')
     scenario('three')
-    assert '60-second entry wait' in text('.preview-gate-title') and 'After entry: up to 3 min of playback' in text('.preview-balance')
+    assert '60-second entry wait' in text('.preview-gate-title') and text('.preview-balance h3') == 'Current allowance: 3 min'
     assert 'Short-term limit: 5 min → 15 min left' in text('.preview-impact')
     assert 'stays at 3 min. Daily limit sets that limit' in text('.preview-impact')
     assert not css('.preview-comparison').is_displayed()
@@ -727,6 +727,27 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
           const checkpoint=engine.checkpoint();
           mount('converted','converted',draft,saved,capturedAt,{checkpoint,projection:convertCheckpoint(checkpoint,draft)});
 
+          const beforeReset=new Date(2026,11,7,13,59,30).getTime();
+          const hourly=id=>rule(id,always,{name:'Hourly limit',kind:'budget',method:'fixed',amount:15,period:60,offset:0});
+          const entry=(id,seconds,auto)=>({...rule(id,always,{kind:'entry',seconds,autoStart:auto,autoContinue:auto}),id:id+'-entry'});
+          const auto={sites:[site('reset-wait','block')],rules:[hourly('reset-wait'),entry('reset-wait',60,true)]};
+          mount('reset-wait','reset-wait',auto,auto,beforeReset,{seeds:{'reset-wait-rule':{spent:14}}});
+          const linked={sites:[site('linked-wait','block'),site('linked-peer','block')],
+            rules:[hourly('linked-wait'),entry('linked-wait',20,false),rule('linked-peer',always,{
+              name:'Shared limit',kind:'budget',method:'fixed',amount:10,period:60,offset:1,members:['linked-wait','linked-peer'],
+            })]};
+          mount('linked-wait','linked-wait',linked,linked,beforeReset,{seeds:{'linked-wait-rule':{spent:14},'linked-peer-rule':{spent:8}}});
+
+          const navigation=compileInstalledRules({sites:[],rules:[],legacy:{sets:[1],options:{
+            numSets:'1',timerId1:'88888888-8888-4888-8888-000000000007',setName1:'Classic hourly limit',
+            sites1:'example.test',days1:Array(7).fill(true),activeBlock1:false,limitMins1:'15',limitPeriod1:'3600',waitSecs1:'30',
+          }}});
+          mount('classic-navigation',navigation.sites[0].id,navigation);
+          const rolling={sites:[site('rolling-zero','block')],rules:[{...hourly('rolling-zero'),method:'rolling'}]};
+          mount('rolling-zero','rolling-zero',rolling,rolling,capturedAt,{seeds:{'rolling-zero-rule':{history:[
+            {start:capturedAt-60*60000,end:capturedAt-45*60000},
+          ]}}});
+
           const exempt={...site('excepted','block'),exceptions:['example.test/free/*']};
           const block=rule('excepted',always);
           const allowance={...rule('excepted',always,{kind:'budget',method:'fixed',amount:10,period:60}),
@@ -813,6 +834,52 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
         field.send_keys(str(seconds))
         control(root,'step-submit').click()
     if presentation:
+        def allowance(root):
+            return text(f'#{root} .preview-balance h3')
+        def gate_title(root):
+            return text(f'#{root} .preview-gate-title')
+        def comparison(root):
+            open_detail(root,'rule-details')
+            return text(f'#{root} .preview-comparison')
+
+        root='reset-wait'
+        assert '60 seconds left' in gate_title(root) and allowance(root)=='Current allowance: 1 min'
+        control(root,'finish-wait').click()
+        assert 'Access allowed' in gate_title(root) and allowance(root)=='Current allowance: 15 min'
+
+        root='linked-wait'
+        assert 'Start the 20-second entry wait' in gate_title(root) and allowance(root)=='Current allowance: 1 min'
+        advance_seconds(root,30)
+        assert 'Start the 20-second entry wait' in gate_title(root) and allowance(root)=='Current allowance: 2 min'
+        assert 'Shared limit has the least time left: 2 min. Hourly limit has 15 min left.' in text(f'#{root} .preview-balance')
+        control(root,'start-wait').click()
+        assert '20 seconds left' in gate_title(root) and allowance(root)=='Current allowance: 2 min'
+        control(root,'finish-wait').click()
+        assert 'The wait is over' in gate_title(root) and allowance(root)=='Current allowance: 2 min'
+        advance_seconds(root,40)
+        assert 'The wait is over' in gate_title(root) and allowance(root)=='Current allowance: 10 min'
+        control(root,'continue').click()
+        assert 'Access allowed' in gate_title(root) and allowance(root)=='Current allowance: 10 min'
+
+        root='classic-navigation'
+        control(root,'advance-15m').click()
+        assert 'Access allowed' in gate_title(root) and allowance(root)=='Current allowance: 0 min'
+        details=comparison(root)
+        assert details.count('this limit is checked on navigation, not continuously')==2 and 'earlier use' not in details, details
+        test_page(root,'https://example.test/new-page')
+        assert 'Access allowed' in gate_title(root) and allowance(root)=='Current allowance: 0 min'
+        details=comparison(root)
+        assert details.count('post-load grace period is delaying')==2 and 'earlier use' not in details, details
+        advance_seconds(root,30)
+        assert 'is blocked by Classic hourly limit' in gate_title(root)
+        details=comparison(root)
+        assert 'grace period is delaying' not in details and 'checked on navigation' not in details, details
+
+        root='rolling-zero'
+        assert 'Access allowed' in gate_title(root) and allowance(root)=='Current allowance: 0 min'
+        details=comparison(root)
+        assert details.count('earlier use is dropping out of the rolling limit now')==2, details
+
         open_detail('converted','rule-details')
         draft_budget='#converted .preview-comparison > section:last-child .preview-budget'
         assert '0 min left' in text(draft_budget)
@@ -938,7 +1005,7 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
             assert resets==expected, (len(resets),resets[-1:])
             earlier.click()
             assert later.is_enabled()
-        print('PASS Preview presentation: real reset, page scope, return waits, lockdown, manual file return and bounded timelines.')
+        print('PASS Preview presentation: current allowances through waits and resets, Classic navigation and grace, rolling availability, page scope, return waits, lockdown, manual file return and bounded timelines.')
         return
     page_return, filter_end = local_time(30), local_time(50)
     assert page_return in text('#predictions .preview-gate')
