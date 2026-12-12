@@ -200,6 +200,31 @@ function legacyOptions(sets,general={}) {
 }
 const classicDelay = {blockURL:'delayed.html?$S&$U',delaySecs:'5',delayFirst:true,delayFirstMode:'0',delayAutoLoad:true,delayCancel:false};
 
+for (const [mode,key] of [['1','orp'],['2','password']]) test(`changing the Advanced ${key} revokes an open tab's password admission`,async t=>{
+  const settings=migrateLegacy(legacyOptions([{sites:'media.example',blockURL:'password.html?$S&$U',passwordRequire:mode,
+    delayAllowMins:''}],{[key]:'first'}),{source:'profile',now:start}).config;
+  const p=await liveFixture(t,settings,[tab(1,watch)]);
+  await p.gateAction(1,'password',{password:'first'});
+  await p.flush();
+  assert.equal(p.url(1),watch);
+  const renamed=structuredClone(settings);
+  renamed.legacy.options.setName1='Changed';
+  await p.commit(renamed);
+  assert.equal(p.url(1),watch);
+  const changed=structuredClone(renamed);
+  changed.legacy.options[key]='second';
+  await p.commit(changed);
+  assertGateTarget(p.url(1),watch);
+  await p.gateAction(1,'password',{password:'second'});
+  await p.flush();
+  assert.equal(p.url(1),watch);
+  const cleared=structuredClone(changed);
+  cleared.legacy.options[key]='';
+  await p.commit(cleared);
+  assertGateTarget(p.url(1),watch);
+  assert.equal((await p.gateAction(1,'status')).password,false);
+});
+
 function delayConfig(...targets) {
   const partition=targets.length>1 ? targets.map(sites=>({sites,disable:true})) : [];
   return migrateLegacy(legacyOptions([...partition,{sites:targets.join(' '),...classicDelay}]),{source:'profile',now:start}).config;

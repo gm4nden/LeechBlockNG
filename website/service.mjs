@@ -1,4 +1,4 @@
-import {changes,withCurrentAccess,classicClosedPeriods,classicSetName,missingClassicSetPasswords} from '../prototype/workspace.mjs';
+import {changes,withCurrentAccess,classicClosedPeriods,classicSetName,missingClassicPasswords} from '../prototype/workspace.mjs';
 import {migrateLegacy,parseImport,exportSettings,validateConfig,validateClassicZeroLimits} from './migration.mjs';
 import {createRepository} from './repository.mjs';
 import {createSyncTransfer} from './sync.mjs';
@@ -7,6 +7,57 @@ import {compileSchedule,DAY,MINUTE} from '../prototype/simulation-time.mjs';
 import {compileInstalledRules} from '../prototype/installed-rules.mjs';
 
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+// History and conflict review may supply replacements for missing set
+// passwords, but cannot change the settings challenge or the reviewed archive.
+function sameArchiveWithReplacementPasswords(expected, submitted, current) {
+  if(same(expected,submitted)) return true;
+  if(!expected || !submitted?.options) return false;
+  const replacements=missingClassicPasswords(expected.options,current?.options).filter(({kind,key})=>
+    kind==='set' && typeof submitted.options[key]==='string' && submitted.options[key]);
+  if(!replacements.length) return false;
+  const options={...submitted.options};
+  for(const {key} of replacements) {
+    if(Object.hasOwn(expected.options,key)) options[key]=expected.options[key];
+    else delete options[key];
+  }
+  return same(expected,{...submitted,options});
+}
+// Advanced stores one weekday mask for all hours. Website settings can
+// independently change the hours, including giving each day its own bands.
+function mergeSchedule(prior,projected,installed,merged,hoursChanged,losses) {
+  const before=prior.schedule, after=projected.schedule, current=installed.schedule;
+  const days=after[0].days, daysChanged=!same(before[0].days,days);
+  if(hoursChanged===daysChanged || same(before,current)) return;
+  if(hoursChanged) {
+    // Empty hours and explicit all-day blocks project to the same interval.
+    // Keep the Website weekday selection, even when the encoded hours match.
+    const selected=current.length ? [...new Set(current.flatMap(w=>w.days))].sort() : [0,1,2,3,4,5,6];
+    merged.schedule=after.map(w=>({...w,days:selected}));
+    return;
+  }
+  if(!current.length) {
+    // Keep the allowance, without turning the entire day into a hard block.
+    merged.combine='and';
+    merged.schedule=[{days,start:'00:00',end:'24:00'}];
+    return;
+  }
+  const retained=current.map(w=>({...w,days:w.days.filter(d=>days.includes(d))})).filter(w=>w.days.length);
+  if(days.every(d=>current.some(w=>w.days.includes(d)))) {
+    merged.schedule=retained;
+    return;
+  }
+  const patterns=new Map();
+  for(const {days,start,end} of retained.length ? retained : current) for(const d of days) {
+    if(!patterns.has(d)) patterns.set(d,[]);
+    patterns.get(d).push({start,end});
+  }
+  const [hours,...others]=patterns.values();
+  if(others.some(pattern=>!same(hours,pattern))) {
+    losses.push(`${installed.name}: Website hours vary by day. Saving will replace them with the days and hours shown in Advanced settings. Cancel to choose hours for the new days in Website settings.`);
+    return;
+  }
+  merged.schedule=hours.map(w=>({...w,days}));
+}
 // A classic edit must not reset already edited website rules just because the
 // classic projection still contains their original defaults. Reconcile by ID
 // and only copy fields actually changed in that editor.
@@ -52,7 +103,12 @@ function mergeClassic(before,after,current,losses) {
     const remaining=current[k].filter(item=>next.has(item.id) || (k==='rules'?!item.legacySet:!old.has(item.id) || referenced(item.id))).map(item=>{
       if(!next.has(item.id)) return item;
       if(k==='sites' && (!old.has(item.id) || !after.rules.some(r=>r.members.includes(item.id)) && referenced(item.id))) return item;
-      return merge(old.get(item.id),next.get(item.id),item);
+      const prior=old.get(item.id), projected=next.get(item.id), merged=merge(prior,projected,item);
+      if(k==='rules' && prior && merged!==item) {
+        const hoursChanged=before.legacy.options['times'+prior.legacySet]!==after.legacy.options['times'+projected.legacySet];
+        mergeSchedule(prior,projected,item,merged,hoursChanged,losses);
+      }
+      return merged;
     }).filter(item=>{
       if(k!=='rules' || item.members.length) return true;
       removed.add(item.id);
@@ -363,10 +419,12 @@ export async function connectWebsite(browser,classic) {
       }
       return previewImport(actor,base,checked.config,checked.notices);
     }
-    // History rebases credentials onto current access, but may not introduce
-    // any other changes to the archive that was originally inspected.
-    const config=base===plan.base?plan.config:withCurrentAccess(plan.config,repo.config());
-    if(!same(config.legacy,draft.legacy)) throw Error('Review changed classic settings through Import or the advanced editor.');
+    // A conflict uses current access. Allow replacement passwords only where
+    // that rebase leaves a password page without a credential.
+    const latest=repo.config(), rebasing=base!==plan.base;
+    const reviewed=rebasing?withCurrentAccess(plan.config,latest).legacy:plan.config.legacy;
+    const matches=rebasing?sameArchiveWithReplacementPasswords(reviewed,draft.legacy,latest.legacy):same(reviewed,draft.legacy);
+    if(!matches) throw Error('Review changed classic settings through Import or the advanced editor.');
     return previewImport(actor,base,draft,plan.notices,importId);
   }
   function acceptImport(actor,candidate) {
@@ -502,7 +560,7 @@ export async function connectWebsite(browser,classic) {
       case 'protection-closed-periods': {
         repo.denyAccess(actor);
         const options=classic.effectiveOptions ? classic.effectiveOptions({legacy:{options:msg.options}}) : msg.options;
-        return options ? classicClosedPeriods(options) : [];
+        return options ? classicClosedPeriods(options,{legacy:{converted:msg.converted},rules:msg.rules}) : [];
       }
       case 'inspect-conversion':return repo.inspect(actor,msg.draft,msg.checkpoint);
       case 'export':repo.denyAccess(actor);return exportSettings(repo.config(),{includePasswords:msg.includePasswords===true});
@@ -531,22 +589,8 @@ export async function connectWebsite(browser,classic) {
         }
         if(!same(repo.config().legacy,msg.draft.legacy) && !inspected) {
           const history=repo.status(actor,true).workspace?.versions ?? [], submitted=msg.draft.legacy;
-          const matches=history.some(v=>{
-            const restored=withCurrentAccess(v.config,repo.config()).legacy;
-            if(same(restored,submitted)) return true;
-            if(!restored || !submitted?.options) return false;
-            const sets=missingClassicSetPasswords(restored.options);
-            if(!sets.length) return false;
-            // Only missing set passwords may differ from the History draft.
-            const options={...submitted.options};
-            for(const set of sets) {
-              const key='passwordSetSpec'+set;
-              if(typeof options[key]!=='string' || !options[key]) return false;
-              if(Object.hasOwn(restored.options,key)) options[key]=restored.options[key];
-              else delete options[key];
-            }
-            return same(restored,{...submitted,options});
-          });
+          const latest=repo.config();
+          const matches=history.some(v=>sameArchiveWithReplacementPasswords(withCurrentAccess(v.config,latest).legacy,submitted,latest.legacy));
           if(!matches) throw Error('Review changed classic settings through Import or the advanced editor.');
         }
         const notices=inspected?plan.notices:undefined;

@@ -9,7 +9,7 @@ import {renderReview} from './review.mjs';
 import {renderProtection,list} from './protection.mjs';
 import {scheduleLabel} from './schedule-labels.mjs';
 import {element as el,button} from './controls.mjs';
-import {DAYS,SURFACES,initialClock,clockTime,dayNumber,timeValue,windowState,shared,changes,changeLockReason,settingsKey,protectionErrors,current,openStore,nextVersion,withCurrentAccess,classicSetName,missingClassicSetPasswords} from './workspace.mjs';
+import {DAYS,SURFACES,initialClock,clockTime,dayNumber,timeValue,windowState,shared,changes,changeLockReason,settingsKey,protectionErrors,current,openStore,nextVersion,withCurrentAccess,classicSetName,missingClassicPasswords,classicPasswordProblem} from './workspace.mjs';
 
 const $ = id => document.getElementById(id);
 const draftKey = 'leechblock-preview:draft:v1';
@@ -170,7 +170,9 @@ function render() {
 			}).catch(error=>{if(pane.isConnected) pane.replaceChildren(el('p',`Could not prepare the usage comparison: ${error.message}`),button('Retry comparison',render));});
 		} else show(root,liveSnapshot);
 	} else if (type==='protection') updateViewClock=renderProtection(root,{draft,clock,savedWindow,savedProtection:saved().protection,locked:locked('protection'),changed,live,isCurrent,pendingCredential,recoveryReason:liveProtectionRecovery,
-		loadClosedPeriods:live?options=>request('protection-closed-periods',{options}):undefined});
+		loadClosedPeriods:live?({legacy,rules})=>request('protection-closed-periods',{
+			options:legacy?.options,converted:legacy?.converted,rules:rules.filter(rule=>rule.legacySet)
+		}):undefined});
 	else {
 		updateViewClock=renderEditor(root,{draft,siteId:['site','advanced'].includes(type)?id:null,groupId:type==='group'?id:null,locked:locked(type==='site'?'sites':'groups'),lockedSite:type==='site' && siteLocked(id),lockedRuleIds,changed,isCurrent,pendingCredential,minuteOfDay:Math.floor(clock%86400/60),dayOfWeek:dayNumber(clock),openGroup:gid => navigate('group',gid),live,snapshot:liveSnapshot,savedConfig:live?saved():undefined,refreshSnapshot:live ? reloadPreviewSnapshot : undefined,
 			effective,savedEffective,advancedOnly:type==='advanced',advancedSites:associatedSites(draft,effective,id),savedAdvancedSites:associatedSites(saved(),savedEffective,id),
@@ -586,21 +588,56 @@ async function addGroup() {
 	const rule={id:crypto.randomUUID(),name:name.value.trim(),shared:true,members,kind:'budget',enabled:true,schedule:[{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],amount:240,period:1440,method:'fixed',offset:0,rollover:false,earn:1,away:3,awayBasis:'left',grants:[]};
 	draft.rules.push(rule); changed(); navigate('group',rule.id);
 }
+async function reviewRestoredPasswords(target, diff, title, accept, {always=false, retained=false}={}) {
+	const options=target.legacy?.options, missing=missingClassicPasswords(options,saved().legacy?.options);
+	if(!always && !missing.length) return target;
+	const box=el('div');
+	box.append(list(diff.map(d=>d.text)));
+	const sharedPasswords=missing.filter(({kind})=>kind!=='set');
+	if(sharedPasswords.length) {
+		box.append(list(sharedPasswords.map(problem=>classicPasswordProblem(options,problem))));
+		const link=el('a','Advanced options');
+		link.href='/options.html'; link.target='_blank'; link.rel='noopener';
+		const tip=el('p','Without the shared password, the page blocks access without offering password entry. To save this draft, set the password in General settings in ');
+		tip.append(link,', then review the draft against the latest version.'); box.append(tip);
+	}
+	const blocked=retained && sharedPasswords.length>0;
+	const sets=blocked?[]:missing.filter(({kind})=>kind==='set');
+	if(sets.length) box.append(el('p','Enter replacement passwords for these Advanced block sets. Their passwords are not available in the saved version.'));
+	const fields=sets.map(({set,key})=>{
+		const input=field(box,`${classicSetName(options['setName'+set],set)} · replacement set password`,'');
+		input.type='password'; input.autocomplete='new-password';
+		return {key,input};
+	});
+	const accepted=await dialog(title,box,blocked?null:accept);
+	const values=fields.map(({input})=>{const value=input.value; input.value=''; return value;});
+	if(!accepted || values.some(value=>!value)) return null;
+	if(!fields.length) return target;
+	const updated={...options};
+	fields.forEach(({key},i)=>{updated[key]=values[i];});
+	return {...target,legacy:{...target.legacy,options:updated}};
+}
 function renderHistory(root) {
-	const info=el('details',undefined,'context-note'); info.append(el('summary','What does History keep?'),el('p','Restore keeps the current settings challenge and existing website passwords. Versions do not store passwords, usage, visited URLs or clock changes. A restored Advanced password page may need a replacement set password. Nothing changes until you save.')); root.append(info);
+	const info=el('details',undefined,'context-note'); info.append(el('summary','What does History keep?'),el('p','Restore keeps the current settings challenge and existing website passwords. Versions do not store passwords, usage, visited URLs or clock changes. A restored Advanced password page may require a replacement set password or a shared password configured in Advanced options. Nothing changes until you save.')); root.append(info);
 	if (base !== workspace.revision || needsImportReview()) {
-		const revision=workspace.revision, conflict=base!==revision;
+		const revision=workspace.revision, conflict=base!==revision, original=draft, retainedId=importId;
 		const rebased=conflict?withCurrentAccess(draft,saved()):draft, card=el('section',undefined,'card'), diff=changes(saved(),rebased);
 		const acknowledge=button(conflict?'Use this draft against the latest version':'Review retained import',async()=>{
-			if(importId) {
-				await reviewImport('review-retained-import',{importId,base:revision,draft:rebased},'Review retained import',true);
+			if($('confirm').open || saving || preparingSave || liveBusy || importReviewing) return;
+			const reviewed=await reviewRestoredPasswords(rebased,diff,`Review draft against version ${revision}`,'Keep draft',{retained:!!retainedId});
+			if(!reviewed) return;
+			if(!workspace || workspace.revision!==revision || draft!==original || importId!==retainedId) {
+				message('Settings or draft changed during review. Compare the current draft again.',true); return;
+			}
+			if(retainedId) {
+				await reviewImport('review-retained-import',{importId:retainedId,base:revision,draft:reviewed},'Review retained import',true);
 			} else {
-				draft=structuredClone(rebased); base=revision; remember(); render(); message('Comparison acknowledged. Review and save the draft explicitly.');
+				draft=structuredClone(reviewed); base=revision; remember(); render(); message('Comparison acknowledged. Review and save the draft explicitly.');
 			}
 		});
 		acknowledge.disabled=!!importId && !!lockReason(importDiff(diff));
 		card.append(el('h3',`Review draft against version ${revision}`));
-		if(conflict) card.append(el('p','The current settings challenge and passwords will be kept. Re-enter any intended password change after review.'));
+		if(conflict) card.append(el('p','This keeps the current settings challenge and saved passwords. Review will ask for missing set passwords. Re-enter other intended password changes afterward.'));
 		if(importId) card.append(el('p','Review this retained import to approve it for the current version without losing your edits.'));
 		card.append(list(diff.map(d=>d.text)),acknowledge); root.append(card);
 	}
@@ -611,21 +648,10 @@ function renderHistory(root) {
 		card.append(head,list(v.summary));
 		const info=el('details'), summary=el('summary','Compare with this draft'); info.append(summary, diff.length ? list(diff.map(d => d.text)) : el('p','Matches the draft.')); card.append(info);
 		const restore=button('Restore as draft',async () => {
-			const box=el('div'), options=target.legacy?.options, missing=missingClassicSetPasswords(options);
-			box.append(list(diff.map(d => d.text)));
-			if(missing.length) box.append(el('p','Enter replacement passwords for the restored Advanced block sets. History does not have their passwords.'));
-			const inputs=missing.map(set=>{
-				const input=field(box,`${classicSetName(options['setName'+set],set)} · replacement set password`,'');
-				input.type='password'; input.autocomplete='new-password';
-				return input;
-			});
-			const accepted=await dialog(`Restore version ${v.revision} as a draft?`,box,'Restore draft');
-			const values=inputs.map(input=>{const value=input.value; input.value=''; return value;});
-			if(!accepted || values.some(value=>!value)) return;
+			const restored=await reviewRestoredPasswords(target,diff,`Restore version ${v.revision} as a draft?`,'Restore draft',{always:true});
+			if(!restored) return;
 			if(!workspace || workspace.revision!==revision) {message('A newer version was saved or settings are locked. Review the restore again.',true);return;}
 			const reason=lockReason(diff); if(reason) {message(`Restore is locked. ${reason}`,true); return;}
-			const restored=missing.length ? structuredClone(target) : target;
-			for(let i=0;i<missing.length;i++) restored.legacy.options['passwordSetSpec'+missing[i]]=values[i];
 			try {await replaceDraft(restored,revision); message('Version staged as a draft. Nothing changes until you save.');} catch(e) {visibleError(e);}
 		}); restore.disabled=!diff.length || !!lockReason(diff); card.append(restore); root.append(card);
 	}
@@ -648,7 +674,7 @@ async function save() {
 	const proposed=structuredClone(draft), expected=base;
 	preparingSave=true; updateStatus();
 	try {
-		const issues=[...protectionErrors(proposed.protection,live?undefined:{legacyOptions:proposed.legacy?.options}),...validateRules(proposed)]; if(issues.length) throw Error(issues.join('\n'));
+		const issues=[...protectionErrors(proposed.protection,live?undefined:{config:proposed}),...validateRules(proposed)]; if(issues.length) throw Error(issues.join('\n'));
 		refreshRuleLocks();
 		const reason=draftLockReason(diff); if(reason) throw Error(`${reason} Your draft is retained.`);
 		const others=diff.reduce((count,d)=>count+Number(!d.surfaces.includes('protection')),0);

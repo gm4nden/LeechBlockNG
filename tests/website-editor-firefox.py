@@ -166,12 +166,26 @@ def history_preview(w):
 
 def history_password(w):
     w.settings()
+    primary=w.b.current_window_handle
+    amount='[data-editor-key$="-amount"]'
+    password='#dialog-body input[type="password"]'
+
+    def restore(revision):
+        nav(w,'General settings')
+        w.button('History')
+        w.b.find_element(By.XPATH,f"//article[.//h3[text()='Version {revision}']]//button[text()='Restore as draft']").click()
+
+    def keep_against_latest():
+        until(lambda:'Another version was saved' in w.text('#draft-caption'),'concurrent save did not leave a draft conflict')
+        w.click('#save')
+        w.button('Use this draft against the latest version')
+
     with ThreadingHTTPServer(('127.0.0.1',0),helpers['Media']) as server:
         Thread(target=server.serve_forever,daemon=True).start()
         try:
             host=f'127.0.0.1:{server.server_port}'
             url=f'http://{host}/history-password'
-            first={'numSets':'1','sites1':'retained.example','timerId1':'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}
+            first={**json.loads(backup('Retained','retained.example')),'timerId1':'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}
             raw={**first,'numSets':'2','setName2':'Protected reading',
                  'sites2':host+'/history-password','times2':'0000-2400','days2':127,
                  'activeBlock2':True,'blockURL2':'password.html?$S&$U','passwordSetSpec2':'old-reading-password'}
@@ -183,14 +197,11 @@ def history_password(w):
             w.b.close()
             w.edit()
             w.settings()
-            nav(w,'General settings')
-            w.button('History')
-            w.b.find_element(By.XPATH,"//article[.//h3[text()='Version 1']]//button[text()='Restore as draft']").click()
+            restore(1)
             w.click('#dialog-accept')
             assert w.css('#confirm').is_displayed(), 'History staged a protected set without a replacement'
             assert 'Protected reading' in w.text('#dialog-body')
-            replacement='replacement-reading-password'
-            fill(w,'#dialog-body input[type="password"]',replacement)
+            fill(w,password,'first-draft-password')
             w.click('#dialog-accept')
             until(lambda:'staged as a draft' in w.text('#notice'),'replacement did not stage a History draft')
             assert w.op('status')['revision']==2
@@ -198,8 +209,21 @@ def history_password(w):
             assert w.b.get_url()==url, 'staging the History draft installed the missing set'
             w.b.close()
             w.edit()
-            w.click('#save')
-            until(lambda:'Saved version 3' in w.text('#notice'),'History replacement did not save')
+            nav(w,'Retained')
+            fill(w,amount,'37')
+            second=w.tab(w.root+'website/settings.html')
+            w.commit(lambda c: next(r for r in c['rules'] if r['kind']=='budget')['timer'].update(size='2'))
+            w.b.switch_to_window(primary)
+            keep_against_latest()
+            assert 'Protected reading' in w.text('#dialog-body')
+            assert w.css(password).get_property('value')=='', 'conflict review should not reuse a discarded credential'
+            replacement='replacement-reading-password'
+            fill(w,password,replacement)
+            w.click('#dialog-accept')
+            until(lambda:'Comparison acknowledged' in w.text('#notice'),'replacement did not rebase the History draft')
+            assert w.op('status')['revision']==3
+            config=save(w,4)
+            assert next(r for r in config['rules'] if r['kind']=='budget')['amount']==37
             w.tab(url)
             until(lambda:w.b.get_url().startswith(w.root+'website/gate.html#'),'saved replacement did not protect the restored site')
             until(lambda:w.css('#password-input').is_displayed(),'restored gate did not ask for a password')
@@ -208,9 +232,67 @@ def history_password(w):
             fill(w,'#password-input',replacement)
             w.click('#password button')
             until(lambda:w.b.get_url()==url,'replacement password did not grant access')
+            w.b.close()
+            w.b.switch_to_window(primary)
+
+            # Stage a different protected set and edit it before a conflict.
+            imported={**raw,'timerId2':'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+                      'setName2':'Imported reading','sites2':host+'/import-password'}
+            preview(w,json.dumps(imported))
+            w.click('#dialog-accept')
+            until(lambda:'staged as a draft' in w.text('#notice'),'protected import was not staged')
+            nav(w,'Retained')
+            fill(w,amount,'42')
+            w.b.switch_to_window(second)
+            w.commit(lambda c: next(r for r in c['rules'] if r['kind']=='budget')['timer'].update(size='3'))
+            w.b.switch_to_window(primary)
+            keep_against_latest()
+            assert 'Imported reading' in w.text('#dialog-body')
+            fill(w,password,'replacement-import-password')
+            w.click('#dialog-accept')
+            until(lambda:w.text('#dialog-title')=='Review retained import' and w.css('#confirm').is_displayed(),
+                  'replacement did not reach the retained import comparison')
+            w.click('#dialog-accept')
+            until(lambda:'Your edits were kept' in w.text('#notice'),'protected import was not re-approved')
+            config=save(w,6)
+            assert next(r for r in config['rules'] if r['kind']=='budget')['amount']==42
+            assert config['legacy']['options']['passwordSetSpec2']=='replacement-import-password'
+
+            # Restoring a shared-password page must not recover the old global secret.
+            shared={**raw,'setName2':'Shared reading','timerId2':'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+                    'passwordRequire2':'1','passwordSetSpec2':'','orp':'retired-override-password'}
+            imported=w.op('inspect-import',text=json.dumps(shared))
+            approved=w.op('accept-import',candidate=imported['candidate'])
+            w.op('commit',base=approved['base'],importId=approved['importId'],draft=imported['config'])
+            w.tab(w.root+'options.html')
+            w.op('classic-save',base=7,options={**first,'orp':''},allowLossy=True)
+            w.b.close()
+            w.b.switch_to_window(primary)
+            w.settings()
+            restore(7)
+            assert 'Shared reading' in w.text('#dialog-body') and 'missing its override password' in w.text('#dialog-body')
+            w.click('#dialog-accept')
+            until(lambda:'staged as a draft' in w.text('#notice'),'shared-password restore was not staged')
+            w.click('#save')
+            until(lambda:'missing its override password' in w.text('#notice'),'restore saved without its shared password')
+            assert w.op('status')['revision']==8
+            w.tab(w.root+'options.html')
+            w.op('classic-save',base=8,options={**first,'orp':'new-override-password'},allowLossy=True)
+            w.b.close()
+            w.b.switch_to_window(primary)
+            keep_against_latest()
+            until(lambda:'Comparison acknowledged' in w.text('#notice'),'configured password did not rebase the restore')
+            config=save(w,10)
+            assert config['legacy']['options']['orp']=='new-override-password'
+            w.tab(url)
+            until(lambda:w.b.get_url().startswith(w.root+'website/gate.html#'),'restored shared password page did not protect the site')
+            until(lambda:w.css('#password-input').is_displayed(),'restored gate did not offer the new shared password')
+            fill(w,'#password-input','new-override-password')
+            w.click('#password button')
+            until(lambda:w.b.get_url()==url,'new override password did not grant access')
         finally:
             server.shutdown()
-    print('PASS History requires a replacement for the deleted password gate and only activates it on Save.',flush=True)
+    print('PASS History and retained imports recover missing set passwords after rebase; History warns and rejects saving without a shared password.',flush=True)
 
 
 def editor_cases(w):

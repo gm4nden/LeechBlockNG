@@ -35,22 +35,38 @@ function ranges(windows) {
 		return out;
 	}, []);
 }
-export function classicClosedPeriods(options) {
-	const {getMinPeriods} = globalThis.LeechBlockLegacy;
+export function classicClosedPeriods(options, config) {
+	const {getMinPeriods, isLegacyZeroLimit} = globalThis.LeechBlockLegacy;
 	const closed = [], shift = (Number(options.clockOffset || 0) % 10080) * 60;
+	function close(day, start, end) {
+		const a = ((day * DAY + start - shift) % WEEK + WEEK) % WEEK;
+		const b = a + end - start + (end < start ? DAY : 0);
+		closed.push([a,b]);
+		if (b > WEEK) closed.push([a-WEEK,b-WEEK]);
+	}
 	function add(periods, days) {
 		for (const {start,end} of getMinPeriods(periods)) for (let d = 0; d < 7; d++) {
-			if (days && !days[d]) continue;
-			const a = ((d * DAY + start * 60 - shift) % WEEK + WEEK) % WEEK, b = a + (end - start) * 60;
-			closed.push([a,b]);
-			if (b > WEEK) closed.push([a-WEEK,b-WEEK]);
+			if (!days || days[d]) close(d,start*60,end*60);
 		}
 	}
 	add(options.apt);
+	// Converted slots keep the General lock flag but no longer run the
+	// archived schedule. Deleted, disabled and delay-only rules don't lock.
+	const converted = new Set(config?.legacy?.converted);
+	if (converted.size) for (const rule of config.rules) {
+		const n = rule.legacySet;
+		if (!converted.has(n) || n > Number(options.numSets) || !options[`prevGenOpts${n}`] || !rule.enabled) continue;
+		if (rule.kind !== 'block' && !(rule.kind === 'budget' && rule.combine === 'or')) continue;
+		for (const {days,start,end} of rule.schedule) for (const d of days) close(d,timeValue(start),timeValue(end,true));
+	}
 	for (let n = 1; n <= Number(options.numSets); n++) {
 		// Only General protection also locks the native Protection surface.
-		// Conjunctive allowance locks depend on future usage, not the schedule alone.
-		if (!options[`disable${n}`] && options[`prevGenOpts${n}`] && !options[`conjMode${n}`]) add(options[`times${n}`],options[`days${n}`]);
+		if (converted.has(n) || options[`disable${n}`] || !options[`prevGenOpts${n}`]) continue;
+		// Positive allowances depend on future use. A historical zero allowance
+		// is exhausted on every selected day, even without any browsing.
+		const zero = isLegacyZeroLimit(options[`limitMins${n}`]) && Number(options[`limitPeriod${n}`]) > 0;
+		const and = options[`conjMode${n}`];
+		if (!and || zero) add(zero && !and ? '0000-2400' : options[`times${n}`],options[`days${n}`]);
 	}
 	return closed.sort((a,b) => a[0] - b[0]);
 }
@@ -68,13 +84,13 @@ function classicReachable(openings, closed) {
 		return cursor < end;
 	});
 }
-export function protectionErrors(p, {legacyOptions,closedPeriods} = {}) {
+export function protectionErrors(p, {config,legacyOptions=config?.legacy?.options,closedPeriods} = {}) {
 	if (!['none','code','password'].includes(p.accessMode ?? 'none')) return ['Choose a settings access method.'];
 	if (p.accessMode === 'password' && !isPasswordVerifier(p.accessPassword)) return ['Set a sample settings password before saving.'];
 	try {
 		const openings = ranges(p.windows);
 		if (!openings.length && p.enabled) return ['Add a reachable editing window before enabling protection.'];
-		if (p.enabled && p.surfaces.includes('protection') && (closedPeriods || legacyOptions) && !classicReachable(openings,closedPeriods ?? classicClosedPeriods(legacyOptions)))
+		if (p.enabled && p.surfaces.includes('protection') && (closedPeriods || legacyOptions) && !classicReachable(openings,closedPeriods ?? classicClosedPeriods(legacyOptions,config)))
 			return ['Add an editing window outside Classic access prevention and scheduled Classic General locks before protecting Protection itself.'];
 	} catch (e) { return [e.message]; }
 	if (p.enabled && !p.surfaces.length) return ['Choose at least one surface to protect, or disable protection.'];
@@ -191,15 +207,26 @@ export function changes(old, draft) {
 }
 export const classicAccessFields = ['oa','ora','password','orp','orcode','hpp','prevPastePassword','accessCodeImage'];
 export const classicSetName = (name, set) => name?.trim() ? name : `Block Set ${set}`;
-export function missingClassicSetPasswords(options) {
-	const sets = [];
+export function missingClassicPasswords(options, previous) {
+	const missing = [];
 	for (let set = 1; set <= Number(options?.numSets); set++) {
+		if (options[`closeTab${set}`] || options[`applyFilter${set}`] ||
+			!/^(?:\w+\/)?password\.html\?\$S&\$U$/.test(options[`blockURL${set}`])) continue;
 		const mode = options[`passwordRequire${set}`];
-		if (!options[`closeTab${set}`] && !options[`applyFilter${set}`] && mode !== '1' && mode !== '2' &&
-			!options[`passwordSetSpec${set}`] &&
-			/^(?:\w+\/)?password\.html\?\$S&\$U$/.test(options[`blockURL${set}`])) sets.push(set);
+		const [kind,key] = mode === '1' ? ['override','orp'] : mode === '2' ? ['access control','password'] : ['set',`passwordSetSpec${set}`];
+		if (!options[key]) missing.push({set,key,kind});
 	}
-	return sets;
+	if (!previous || !missing.length) return missing;
+	// A profile may already have a fail-closed password page. Do not prevent
+	// unrelated saves or slot moves, but require a credential for a new page,
+	// a changed password source, or a re-enabled restriction.
+	const prior = missingClassicPasswords(previous);
+	return missing.filter(({set,kind}) => !prior.some(old =>
+		old.kind === kind && previous[`timerId${old.set}`].toLowerCase() === options[`timerId${set}`].toLowerCase() &&
+		(!previous[`disable${old.set}`] || options[`disable${set}`])));
+}
+export function classicPasswordProblem(options, {set,kind}) {
+	return `“${classicSetName(options[`setName${set}`],set)}” is missing its ${kind} password.`;
 }
 // With no access source this is a history snapshot. With a source it restores
 // settings without restoring the settings challenge or a retired site password.

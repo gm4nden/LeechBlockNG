@@ -62,6 +62,54 @@ function nativeUsage(config,time,focused) {
   return engine.snapshot()[site].budgets[0].spent*60;
 }
 
+test('Advanced day and hour edits preserve the other half of an installed Website schedule',()=>{
+  const config=profile({times1:'0800-1200',limitMins1:'',limitPeriod1:''});
+  config.rules[0].schedule=[interval([0,1,2,3,4,5,6],'09:00','17:00')];
+  const old=config.legacy.options;
+  const {draft,losses}=classicDraft(config,old,{...old,days1:days(1,2,3,4,5,6)},compile,now);
+  assert.deepEqual(losses,[]);
+  const site=draft.sites[0].id;
+  for(const [day,hour,state] of [[1,15,'blocked'],[0,15,'allowed'],[1,8,'allowed']]) {
+    const engine=createEngine(draft,{start:at(day,hour)});
+    engine.apply({type:'open',site,url:target,focused:true});
+    assert.equal(engine.snapshot()[site].state,state);
+  }
+  const quota=profile({times1:'0800-1200',conjMode1:true});
+  quota.rules[0].schedule=[interval([2,4],'09:00','17:00')];
+  const options=quota.legacy.options;
+  const changed=classicDraft(quota,options,{...options,times1:'1000-1400'},compile,now);
+  assert.equal(nativeUsage(changed.draft,at(2,11),true),60);
+  assert.equal(nativeUsage(changed.draft,at(3,11),true),0);
+});
+
+test('Advanced distinguishes explicit all-day blocks from allowance-only weekdays',()=>{
+  const config=profile();
+  config.rules[0].schedule=[interval([2,4],'09:00','17:00')];
+  const old=config.legacy.options;
+  const {draft}=classicDraft(config,old,{...old,times1:'0000-2400'},compile,now);
+  const site=draft.sites[0].id;
+  for(const [day,state] of [[2,'blocked'],[3,'allowed']]) {
+    const engine=createEngine(draft,{start:at(day,8)});
+    engine.apply({type:'open',site,url:target,focused:true});
+    assert.equal(engine.snapshot()[site].state,state);
+  }
+  Object.assign(config.rules[0],{combine:'or',schedule:[]});
+  const limited=classicDraft(config,old,{...old,days1:days(1,2,3,4,5)},compile,now);
+  assert.equal(nativeUsage(limited.draft,at(2,8),true),60);
+  assert.equal(nativeUsage(limited.draft,at(6,8),true),0);
+});
+
+test('Advanced does not guess hours when adding days to different Website schedules',()=>{
+  const config=profile({times1:'0800-1200',days1:days(1,2)});
+  config.rules[0].schedule=[interval([1],'09:00','17:00'),interval([2],'20:00','02:00')];
+  const old=config.legacy.options;
+  const added=classicDraft(config,old,{...old,days1:days(1,2,3)},compile,now);
+  assert.match(added.losses.join(' '),/hours vary by day/);
+  const removed=classicDraft(config,old,{...old,days1:days(2)},compile,now);
+  assert.deepEqual(removed.losses,[]);
+  assert.deepEqual(removed.draft.rules[0].schedule,[interval([2],'20:00','02:00')]);
+});
+
 test('a Classic weekday edit does not discard website hours or their budget conjunction',()=>{
   const config=profile();
   config.rules[0].schedule=[interval([1,2,3,4,5],'09:00','17:00')];

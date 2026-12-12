@@ -74,6 +74,45 @@ test('Classic deterministic General locks and access windows are a union of sele
   assert.equal(validateConfig(shifted),shifted,'offset carry keeps the actual selected Classic weekday');
 });
 
+test('an imported General lock on a converted rule follows its Website schedule, including overnight edits and deletion',async()=>{
+  const {config}=migrateLegacy({numSets:'1',sites1:'study.example',days1:monday,times1:'0800-1200',
+    activeBlock1:true},{source:'profile',now:at(9)});
+  // A fresh migration keeps protected sets in Advanced. An already
+  // converted rule in a Website backup can carry the archive flag.
+  config.legacy.options.prevGenOpts1=true;
+  const rule=config.rules[0];
+  rule.schedule=[schedule('23:00','01:00',[6])];
+  config.protection=protection([schedule('00:10','00:20',[0])]);
+  assert.throws(()=>validateConfig(config),/Classic.*General/);
+  const f=await fixture({saved:oldProfile(config)});
+  assert.match(f.repo.status(7,true).protectionRecovery,/Classic.*General/);
+  const repair=f.draft();
+  repair.protection.windows=[schedule('09:00','10:00')];
+  await f.commit(repair);
+  assert.ok(!f.repo.status(7,true).protectionRecovery);
+  rule.enabled=false;
+  assert.equal(validateConfig(config),config);
+  config.rules=[];
+  config.protection.windows=[schedule('09:00','10:00')];
+  assert.equal(validateConfig(config),config);
+});
+
+test('historical zero allowances cannot strand Protection inside an always-exhausted General lock',async()=>{
+  for(const conjMode1 of [false,true]) {
+    const {config}=migrateLegacy({numSets:'1',sites1:'study.example',days1:monday,times1:conjMode1?'1000-1100':'',
+      limitMins1:'0.0',limitPeriod1:'3600',rollover1:false,prevOpts1:true,prevGenOpts1:true,conjMode1},
+      {source:'profile',now:at(9)});
+    config.protection=protection([schedule('10:00','11:00')]);
+    assert.throws(()=>validateConfig(config),/Classic.*General/);
+    const f=await fixture({saved:oldProfile(config),now:at(9)+86400000});
+    assert.match(f.repo.status(7,true).protectionRecovery,/Classic.*General/);
+    const repair=f.draft();
+    repair.protection.windows.push(schedule('11:00','12:00',[conjMode1?1:2]));
+    await f.commit(repair);
+    assert.ok(!f.repo.status(7,true).protectionRecovery);
+  }
+});
+
 test('older unreachable settings boot unchanged and permit only an authorized valid Protection repair',async()=>{
   const {config}=migrateLegacy({numSets:'2',apt:'1000-1010',
     sites1:'blocked.example',times1:'0000-2400',days1:everyDay,activeBlock1:true,

@@ -1,11 +1,14 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
 import {createEnforcement} from '../website/enforcement.mjs';
 import {sampleConfig} from '../prototype/sample.mjs';
 import {makePasswordVerifier} from '../prototype/demo-credentials.mjs';
 import {compileInstalledRules} from '../prototype/installed-rules.mjs';
 import {migrateLegacy} from '../website/migration.mjs';
+import {legacyFixture} from './fixtures/website-legacy.mjs';
 
 const minute = 60_000;
 const now = () => new Date(2026,11,10,14,10).getTime();
@@ -84,8 +87,12 @@ function browserFixture(initial) {
         const t = tabs.get(id);
         if (!t || t.url.startsWith(gateURL) || t.url.startsWith('about:reader?')) throw Error('no receiver');
         messages.push({id,...structuredClone(message)});
-        if (message.type==='website-pause-media' && t.url===message.url) return [{kind:'video',index:0,seconds:id*37,playing:t.audible}];
-        if (message.type==='website-resume-media' || message.type==='website-filter') return {accepted:true};
+        if (message.type==='website-pause-media' && t.url===message.url &&
+            (!message.documentId || message.documentId===documentIds.get(id))) return {
+          documentId:documentIds.get(id), media:t.media ?? [{kind:'video',index:0,seconds:id*37,playing:t.audible}],
+        };
+        if (['website-release-media','website-resume-media','website-filter'].includes(message.type)) return {accepted:true};
+        if (message.type==='website-alert') return true;
         if (message.type==='website-document-id' && t.url===message.url) return documentIds.get(id);
         if (message.type==='website-page-info' && t.status!=='loading') return {url:t.url,documentId:documentIds.get(id),
           title:t.title,text:message.text ? t.text??'' : '',referrer:t.referrer??'',focus:t.documentFocused};
@@ -250,6 +257,60 @@ test('a browser restart preserves a pending repeat and each redirected tab’s t
   assert.equal(api.tabsById.get(1).url,yt);
   assert.equal(api.tabsById.get(2).url,other);
   assert.deepEqual(balances(next.live),[25,165]);
+});
+
+for (const restore of ['real gate','copied gate','changed gate address','changed selector','no outstanding repeat'])
+test(`a focused background interruption survives restart only with its own pending gate (${restore})`,async t=>{
+  const config=fixture(), repeat=config.rules.find(r=>r.kind==='repeat');
+  config.sites[0].tabScope='background';
+  config.rules=config.rules.filter(r=>r.kind!=='entry');
+  Object.assign(repeat,{interval:1,waitSeconds:60,requireFocus:true,autoStart:false});
+  const api=browserFixture([tab(1,yt,{active:false,audible:true}),tab(2,'https://outside.invalid/',{active:true})]);
+  const first=await setup(t,config,api);
+  const before=first.live.checkpoint();
+  await first.step(59);
+  await first.step(1);
+  api.activate(1);
+  await first.flush();
+  const address=api.tabsById.get(1).url;
+  assert.equal((await api.gateAction(1,'status')).waitSeconds,60);
+  const pending=first.saved.at(-1);
+  await first.live.stop();
+
+  let id=1;
+  if (restore==='copied gate') {
+    await api.tabs.remove(1);
+    id=3;
+    api.open(tab(id,address,{active:true}));
+  } else if (restore==='changed gate address') {
+    api.change(id,{url:gateURL+'#'+encodeURIComponent(JSON.stringify({...gate(address),visit:'different'}))});
+  } else if (restore==='changed selector') {
+    config.sites[0].patterns.push('new.example.com');
+  }
+  const next=await setup(t,config,api,{start:first.clock()+10*minute,
+    checkpoint:restore==='no outstanding repeat' ? before : pending});
+  if (restore!=='real gate') {
+    assert.equal(api.tabsById.get(id).url,yt);
+    return;
+  }
+  assert.equal(api.tabsById.get(id).url,address);
+  await next.step(90);
+  const waitingForStart=await api.gateAction(id,'status');
+  assert.equal(waitingForStart.state,'click');
+  assert.equal(waitingForStart.repeat,true);
+  assert.equal(waitingForStart.waitSeconds,60);
+  await api.gateAction(id,'start');
+  await next.step(59);
+  assert.equal((await api.gateAction(id,'status')).waitSeconds,1);
+  await next.step(1);
+  assert.equal(api.tabsById.get(id).url,yt);
+  assert.deepEqual(balances(next.live),[39,179]);
+
+  const paid=next.saved.at(-1);
+  await next.live.stop();
+  api.activate(2);
+  await setup(t,config,api,{start:next.clock(),checkpoint:paid});
+  assert.equal(api.tabsById.get(id).url,yt,'a completed wait must not be owed again after restart');
 });
 
 test('focus-required waits cancel on window blur but not switching between matching gate tabs',async t=>{
@@ -891,6 +952,20 @@ test('site-free protection redirects selected management pages at the boundary a
   assert.equal(api.tabsById.get(3).url,'https://example.invalid');
 });
 
+test('an accounting warning changes to a block warning when the title starts matching',async t=>{
+  const {config}=migrateLegacy({numSets:'1',sites1:'example.test ~News',titleOnly1:true,days1:Array(7).fill(true),
+    activeBlock1:true,countFocus1:true,limitMins1:'1',limitPeriod1:'3600',warnSecs:'30',timerVisible1:true},
+    {source:'profile',now:now()});
+  const api=browserFixture([tab(1,'https://example.test/article',{status:'complete',title:'Lesson'})]);
+  const {step,flush}=await setup(t,config,api);
+  await step(35);
+  const alert=()=>api.messages.findLast(m=>m.type==='website-alert')?.text;
+  assert.match(alert(),/0:25.*does not block/);
+  api.change(1,{title:'News'});
+  await flush();
+  assert.match(alert(),/will block access soon.*0:25/);
+});
+
 test('visible countdowns, badge eligibility and authorized position changes are independent',async t=>{
   const config=fixture(); config.rules=config.rules.filter(r=>r.kind==='budget');
   const [short,daily]=config.rules;
@@ -1004,6 +1079,12 @@ function deferNavigation(api,urls,{interrupt=false}={}) {
       api.webNavigation.onCommitted.emit({tabId:id,frameId:0,url,transitionQualifiers:qualifiers});
       api.change(id,{status:'complete'});
     },
+    fragment(){
+      const {id,to:url}=pending;
+      pending=null;
+      api.change(id,{url},false);
+      api.webNavigation.onReferenceFragmentUpdated.emit({tabId:id,frameId:0,url});
+    },
     fail(error){
       const {id,from,to}=pending;
       pending=null;
@@ -1019,25 +1100,55 @@ test('a slow redirect pauses the capped player before commit and preserves playb
   const config=fixture();
   config.rules=[{...config.rules.find(rule=>rule.id==='yt-daily'),amount:1}];
   Object.assign(config.sites[0],{blockAction:'redirect',redirectUrl:destination});
-  const api=browserFixture([tab(1,yt,{audible:true,status:'complete'})]);
+  const media=[{kind:'video',index:0,seconds:37,playing:true,
+    frame:[{index:1,url:'https://www.youtube.com/embed/one',id:'player',name:''}]}];
+  const api=browserFixture([tab(1,yt,{audible:true,status:'complete',media})]);
   const load=deferNavigation(api,[destination]);
-  const {step,flush}=await setup(t,config,api);
+  const {live,step,flush}=await setup(t,config,api);
   const pauses=()=>api.messages.filter(m=>m.type==='website-pause-media' && m.url===yt);
   await step(59);
   assert.equal(pauses().length,0);
   await step(1);
   assert.equal(api.tabsById.get(1).url,yt);
   assert.equal(pauses().length,1);
-  api.change(1,{audible:false});
-  await step(4);
-  api.change(1,{audible:true});
-  await flush();
-  assert.equal(pauses().length,2,'restarting the old player must not bypass the cap');
-  api.change(1,{audible:false});
+  // Firefox leaves its audible indicator set after the installed pause. A
+  // rapid replay is enforced by the same receiver, not a new audio edge.
+  api.change(1,{media:[{...media[0],playing:false}]});
+  await step(1);
+  assert.equal(api.tabsById.get(1).audible,true);
+  assert.equal(pauses().length,1);
   load.fail('NS_ERROR_CONNECTION_REFUSED');
   await flush();
-  assert.equal(gate(api.tabsById.get(1).url).media[0].playing,true);
+  assert.deepEqual(gate(api.tabsById.get(1).url).media,media);
+  await live.configure({...config,rules:[]});
+  await flush();
+  assert.deepEqual(api.messages.filter(m=>m.type==='website-resume-media'),[
+    {id:1,type:'website-resume-media',url:yt,media},
+  ]);
   assert.deepEqual(load.requests,[destination]);
+});
+
+test('an outgoing document becomes playable when a stalled redirect no longer binds',async t=>{
+  const source='https://source.example/article', destination='https://break.example/', next='https://allowed.example/';
+  const config=redirectRules([[source,destination]]);
+  config.rules[0].schedule=[dailyBand('00:00','14:11')];
+  const api=browserFixture([tab(1,source,{status:'complete',media:[]})]);
+  const outgoing=api.documentId(1);
+  const load=deferNavigation(api,[destination]);
+  const {flush,step}=await setup(t,config,api);
+  load.status('loading');
+  api.webNavigation.onBeforeNavigate.emit({tabId:1,frameId:0,url:next});
+  api.change(1,{status:'loading'});
+  await step(59);
+  assert(!api.messages.some(m=>m.type==='website-release-media'));
+  await step(1);
+  assert.deepEqual(api.messages.filter(m=>m.type==='website-release-media'),[
+    {id:1,type:'website-release-media',documentId:outgoing},
+  ]);
+  api.change(1,{url:next,status:'loading'},true);
+  api.webNavigation.onCommitted.emit({tabId:1,frameId:0,url:next,transitionQualifiers:['from_address_bar']});
+  await flush();
+  assert(!api.messages.some(m=>m.type==='website-resume-media'));
 });
 
 test('a link from a redirect landing keeps accounting for the outgoing player until commit',async t=>{
@@ -1086,16 +1197,27 @@ for (const order of ['abort first','start first','numeric abort']) test(`a repla
   assert.deepEqual(load.requests,[destination]);
 });
 
-test('a hash redirect settles on the loading document and immediately gates a loop',async t=>{
+test('a hash redirect gates a loop on the same document and returns the original playback',async t=>{
   const source='https://source.example/article', destination=source+'#break';
-  const api=browserFixture([tab(1,source,{status:'loading'})]);
+  const config=redirectRules([[source,destination]]);
+  config.rules[0].schedule=[dailyBand('00:00','14:11')];
+  const media=[{kind:'video',index:0,seconds:37,playing:true}];
+  const api=browserFixture([tab(1,source,{status:'loading',audible:true})]);
   const load=deferNavigation(api,[destination]);
-  const {flush}=await setup(t,redirectRules([[source,destination]]),api);
+  const {live,flush}=await setup(t,config,api);
+  api.change(1,{audible:false});
   load.announce();
   api.webNavigation.onReferenceFragmentUpdated.emit({tabId:1,frameId:0,url:destination});
   await flush();
+  assert.deepEqual(gate(api.tabsById.get(1).url).media,media);
   assert.equal(gate(api.tabsById.get(1).url).url,destination);
   assert.deepEqual(load.requests,[destination]);
+  await live.configure({...config,rules:[]});
+  load.commit(destination);
+  await flush();
+  assert.deepEqual(api.messages.filter(m=>m.type==='website-resume-media'),[
+    {id:1,type:'website-resume-media',url:destination,media},
+  ]);
 });
 
 test('a slow redirect from an already-open tab survives scans and only counts its destination after commit',async t=>{
@@ -1164,6 +1286,68 @@ for (const outcome of ['NS_BINDING_ABORTED','NS_ERROR_CONNECTION_REFUSED','204',
   api.navigate(1,source);
   await flush();
   assert.deepEqual(load.requests,[destination,destination],'a different visit may try the destination again');
+});
+
+for (const order of ['error first','commit first','error document only','replacement']) test(`a redirect's network error preserves its fallback (${order})`,async t=>{
+  const source='https://source.example/article', destination='https://break.example/lb-custom';
+  const api=browserFixture([tab(1,source,{status:'complete'})]);
+  api.webNavigation.onDOMContentLoaded=signal();
+  const load=deferNavigation(api,[destination]);
+  const {config}=migrateLegacy({numSets:'1',sites1:'source.example',times1:'0000-2400',days1:Array(7).fill(true),
+    activeBlock1:true,blockURL1:destination},{source:'profile',now:now()});
+  const {live,flush,step}=await setup(t,config,api);
+  const detail={tabId:1,frameId:0,url:destination};
+  const error=()=>api.webNavigation.onErrorOccurred.emit({...detail,error:'Error code 2152398861'});
+  if (order==='error first' || order==='replacement') {
+    error();
+    load.status('loading');
+    if (order==='error first') {
+      api.webNavigation.onBeforeNavigate.emit(detail);
+      load.announce('about:blank');
+      load.status('complete');
+    }
+  }
+  if (order==='replacement') {
+    const replacement={...detail,url:'https://elsewhere.example/',transitionQualifiers:['from_address_bar']};
+    api.webNavigation.onBeforeNavigate.emit(replacement);
+    api.webNavigation.onCommitted.emit(detail); // Late location notification for the failed redirect.
+    load.commit(replacement.url,replacement.transitionQualifiers);
+    await flush();
+    assert.equal(api.tabsById.get(1).url,replacement.url);
+  } else {
+    load.commit();
+    if (order!=='error first') {
+      await flush();
+      assert.equal(api.tabsById.get(1).url,destination);
+      assert.equal(await live.customBlockInfo(1,destination),null,'the location alone does not prove a custom page');
+      if (order==='commit first') error();
+      else api.webNavigation.onDOMContentLoaded.emit({...detail,url:'about:neterror?u='+encodeURIComponent(destination)});
+    }
+    await step(1);
+    assert.equal(gate(api.tabsById.get(1).url).url,source);
+  }
+  assert.equal(await api.sessions.getTabValue(1,customBlockSessionKey),undefined);
+  assert.deepEqual(load.requests,[destination]);
+});
+
+test('a process-switch abort after the new start does not replace a live redirect',async t=>{
+  const source='https://source.example/article', destination='https://break.example/';
+  const api=browserFixture([tab(1,source,{status:'complete'})]);
+  api.webNavigation.onDOMContentLoaded=signal();
+  const load=deferNavigation(api,[destination]);
+  const {step,flush}=await setup(t,redirectRules([[source,destination]]),api);
+  const detail={tabId:1,frameId:0,url:destination};
+  api.webNavigation.onBeforeNavigate.emit(detail);
+  api.webNavigation.onErrorOccurred.emit({...detail,error:'Error code 2152398850'});
+  load.status('loading');
+  await step(3);
+  assert.deepEqual(api.updates,[],'a process switch did not fail the destination');
+  load.commit();
+  api.webNavigation.onDOMContentLoaded.emit(detail);
+  await flush();
+  await step(3);
+  assert.equal(api.tabsById.get(1).url,destination);
+  assert.deepEqual(load.requests,[destination]);
 });
 
 for (const order of ['commit first','Tabs URL first','process switch','aborted endpoint']) test(`a server redirect preserves the loop guard (${order})`,async t=>{
@@ -1292,6 +1476,32 @@ test('a custom-page retry starts its full grace at commit',async t=>{
   assert.equal(api.tabsById.get(1).url,destination);
 });
 
+test('custom-page retry rechecks the article before returning to Reader View',async t=>{
+  const source='https://source.example/article', destination='https://break.example/lb-custom';
+  const reader='about:reader?url='+encodeURIComponent(source);
+  const {config}=migrateLegacy({numSets:'1',sites1:'source.example',times1:'0000-1411',days1:Array(7).fill(true),
+    activeBlock1:true,blockURL1:destination,reloadSecs1:'5'},{source:'profile',now:now()});
+  const api=browserFixture([tab(1,reader,{status:'complete',title:'A readable article'})]);
+  const load=deferNavigation(api,[source]);
+  const {live,step,flush}=await setup(t,config,api);
+  await flush();
+  assert.equal(api.tabsById.get(1).url,destination);
+  await step(5);
+  assert.equal(await live.retryCustomBlock(1,destination),true);
+  load.commit();
+  await flush();
+  assert.equal(api.tabsById.get(1).url,destination,'the first retry does not bypass the current restriction');
+  await step(55);
+  assert.equal(await live.retryCustomBlock(1,destination),true);
+  load.commit();
+  await flush();
+  assert.equal(api.tabsById.get(1).url,source,'Firefox loads the article, not its privileged Reader address');
+  api.change(1,{isArticle:true});
+  await flush();
+  assert.equal(api.tabsById.get(1).url,reader);
+  assert.deepEqual(load.requests,[source,source]);
+});
+
 for (const outcome of ['Escape','204','commit','replacement']) test(`a due custom-page retry waits for a link ending in ${outcome}`,async t=>{
   const source='https://source.example/article', destination='https://break.example/lb-custom', link='https://elsewhere.example/';
   const {config}=migrateLegacy({numSets:'1',sites1:'source.example',times1:'0000-2400',days1:Array(7).fill(true),
@@ -1344,6 +1554,117 @@ for (const outcome of ['Escape','204','commit','replacement']) test(`a due custo
     assert.equal((await live.customBlockInfo(1,destination)).reloadSecs,5);
     assert.deepEqual(retry.requests,[source]);
   }
+});
+
+for (const replacement of [false,true]) test(`a suspended custom retry ${replacement?'never follows a replacement':'survives cancellation'}`,async t=>{
+  const source='https://source.example/article', destination='https://break.example/lb-custom', link='https://elsewhere.example/';
+  const {config}=migrateLegacy({numSets:'1',sites1:'source.example',times1:'0000-2400',days1:Array(7).fill(true),
+    activeBlock1:true,blockURL1:destination,reloadSecs1:'5',processTabsSecs:'90',saveSecs:'90'},{source:'profile',now:now()});
+  const api=browserFixture([tab(1,source,{status:'complete'})]);
+  const retry=deferNavigation(api,[source]);
+  const first=await setup(t,config,api);
+  await first.flush();
+  const id='frame-'+api.documentId(1), detail={tabId:1,frameId:0,url:link};
+  await first.step(2);
+  api.webNavigation.onBeforeNavigate.emit(detail);
+  api.change(1,{status:'loading'});
+  await first.step(3);
+  assert.equal(await first.live.retryCustomBlock(1,destination,id),false);
+  await first.live.stop();
+  if (replacement) api.change(1,{url:destination,status:'complete'},true);
+  const second=await setup(t,config,api,{start:first.clock()+30_000,checkpoint:first.live.checkpoint()});
+  await second.flush();
+  assert.deepEqual(retry.requests,[],'discovery alone cannot take over a pending link or a different document');
+  if (!replacement) {
+    api.webNavigation.onErrorOccurred.emit({...detail,error:'NS_BINDING_ABORTED'});
+    api.change(1,{status:'complete'});
+    await second.flush();
+    assert.deepEqual(retry.requests,[source],'no second message from the paused receiver is needed');
+  } else {
+    assert.equal(await second.live.retryCustomBlock(1,destination,id),false,'the old document ID cannot act on the replacement');
+    assert.equal(await second.live.customBlockInfo(1,destination,'frame-'+api.documentId(1)),null,'the replacement cannot inherit the old target');
+    assert.deepEqual(retry.requests,[]);
+  }
+});
+
+for (const discard of [false,true]) test(`cold commit ${discard?'keeps a discarded custom return':'retires a typed custom destination'}`,async t=>{
+  const source='https://source.example/article', destination='https://break.example/lb-custom';
+  const {config}=migrateLegacy({numSets:'1',sites1:'source.example',times1:'0000-2400',days1:Array(7).fill(true),
+    activeBlock1:true,blockURL1:destination,reloadSecs1:'5'},{source:'profile',now:now()});
+  const api=browserFixture([tab(1,'about:blank'),tab(2,source,{status:'complete'})]);
+  const first=await setup(t,config,api);
+  await first.flush();
+  await first.step(2);
+  if (discard) {
+    api.change(2,{discarded:true,status:'unloaded'});
+    await first.flush();
+  }
+  await first.live.stop();
+  const final={tabId:2,frameId:0,url:destination,transitionQualifiers:[discard?'forward_back':'from_address_bar']};
+  api.change(2,{url:destination,discarded:false,status:'complete'},true);
+  const second=await prepare(t,config,api,{start:first.clock(),checkpoint:first.live.checkpoint()});
+  await second.live.start(listeners=>{
+    const commit=new Map(listeners).get(api.webNavigation.onCommitted);
+    if (discard) commit({...final,transitionQualifiers:[]});
+    commit(final);
+  });
+  const info=await second.live.customBlockInfo(2,destination);
+  if (discard) {
+    assert.equal(info.blockedURL,source);
+    assert.equal(info.reloadSecs,3,'the restore retains the original deadline');
+  } else {
+    assert.equal(info,null,'a cold same-URL visit has no prior target');
+    assert.equal(await api.sessions.getTabValue(2,customBlockSessionKey),undefined);
+    await second.step(5);
+    assert.equal(await second.live.retryCustomBlock(2,destination),false);
+    assert.equal(api.tabsById.get(2).url,destination);
+  }
+});
+
+test('a fragment-only custom redirect initializes its existing receiver and retries in place',async t=>{
+  const source='https://break.example/lb-custom', destination=source+'#break';
+  const {config}=migrateLegacy({numSets:'1',regexpBlock1:'^https://break[.]example/lb-custom$',ignoreHash1:false,
+    times1:'1411-1412',days1:Array(7).fill(true),activeBlock1:true,blockURL1:destination,reloadSecs1:'5',
+    customMsg1:'Take a break'},{source:'profile',now:now()});
+  const api=browserFixture([tab(1,source,{status:'complete'})]);
+  const load=deferNavigation(api,[source,destination]);
+  const {live,step,flush}=await setup(t,config,api);
+  const id='frame-'+api.documentId(1), receiver=signal();
+  const label={innerText:''}, section={style:{}};
+  const location={protocol:'https:',get href(){return api.tabsById.get(1).url;}};
+  let reply, timer;
+  runInNewContext(readFileSync(new URL('../blocked.js',import.meta.url),'utf8'),{
+    document:{location,getElementById:key=>({lbCustomMsg:label,lbCustomMsgDiv:section})[key]},
+    window:{clearTimeout(){timer=undefined;},setTimeout(fn,delay){timer={fn,delay};}},
+    browser:{runtime:{onMessage:receiver,sendMessage:({type})=>reply=type==='custom-block-info'
+      ? live.customBlockInfo(1,source,id) : live.retryCustomBlock(1,source,id)}},
+  });
+  await reply;
+  assert.equal(label.innerText,'');
+  assert.equal(timer,undefined);
+  const send=api.tabs.sendMessage;
+  api.tabs.sendMessage=(id,message,options)=>{
+    if (id===1 && options.frameId===0 && message.type==='custom-block-refresh') receiver.emit(message);
+    return send(id,message,options);
+  };
+  await step(116);
+  assert.deepEqual(load.requests,[destination]);
+  load.fragment();
+  await flush();
+  await reply;
+  assert.equal(label.innerText,'Take a break');
+  assert.equal(timer?.delay,5000);
+  assert.equal(await live.customBlockInfo(1,source,'other document'),null);
+  // The same document is allowed again at the retry deadline.
+  await step(5);
+  await timer.fn();
+  assert.equal(await reply,true);
+  load.fragment();
+  await flush();
+  assert.equal(api.tabsById.get(1).url,source);
+  assert.equal('frame-'+api.documentId(1),id);
+  assert.deepEqual(load.requests,[destination,source]);
+  assert.equal(await api.sessions.getTabValue(1,customBlockSessionKey),undefined);
 });
 
 test('a settings save outside the redirect policy keeps a custom page and its original retry deadline',async t=>{
@@ -2003,6 +2324,52 @@ test('a converted entry delay admits only the tab and host that completed it',as
   assert.equal(gate(api.tabsById.get(1).url).url,differentHost);
   await api.gateAction(1,'start'); await step(60);
   assert.equal(api.tabsById.get(1).url,differentHost);
+});
+
+test('the converted Reddit background delay waits in focus and admits only this tab on this host',async t=>{
+  const {config}=migrateLegacy(legacyFixture(),{source:'profile',now:now()});
+  const entry=config.rules.find(rule=>rule.kind==='entry' && rule.legacySet===4);
+  const reddit=config.sites.find(site=>site.id===entry.members[0]);
+  Object.assign(reddit,{basis:'open',tabScope:'background'});
+  const budget=config.rules.find(rule=>rule.legacySet===5);
+  budget.basis='open';
+  config.rules=[entry,budget];
+  config.sites=[reddit];
+  const article='https://www.reddit.com/r/example', sameHost='https://reddit.com/r/other', otherHost='https://old.reddit.com/r/example';
+  const api=browserFixture([tab(1,article,{active:false}),tab(2,'https://outside.invalid/',{active:true})]);
+  const {live,step,flush}=await setup(t,config,api);
+  const status=(id=1)=>api.gateAction(id,'status');
+  const address=api.tabsById.get(1).url;
+  assert.equal(gate(address).url,article);
+  assert.equal((await status()).waitSeconds,45);
+  api.activate(1);
+  await flush();
+  assert.equal(api.tabsById.get(1).url,address);
+  assert.equal((await status()).state,'waiting');
+  await step(44);
+  assert.equal((await status()).waitSeconds,1);
+  await step(1);
+  assert.equal((await status()).state,'continue');
+  await api.gateAction(1,'continue');
+  await flush();
+  assert.equal(api.tabsById.get(1).url,article);
+  const balance=live.snapshot()[reddit.id].budgets[0].balance;
+  await step(60);
+  assert.equal(live.snapshot()[reddit.id].budgets[0].balance,balance);
+
+  api.activate(2);
+  await flush();
+  api.navigate(1,sameHost);
+  api.open(tab(3,article));
+  await flush();
+  assert.equal(api.tabsById.get(1).url,sameHost);
+  assert.equal((await status(3)).waitSeconds,45);
+  await step(5);
+  assert.ok(live.snapshot()[reddit.id].budgets[0].balance<balance);
+  api.navigate(1,otherHost);
+  await flush();
+  assert.equal(gate(api.tabsById.get(1).url).url,otherHost);
+  assert.equal((await status()).waitSeconds,45);
 });
 
 test('an overlapping referrer-only hard block observes the original document before a URL-only wait can replace it',async t=>{
@@ -2837,6 +3204,61 @@ test('a selected background gate keeps its surviving delay and Continue across a
   assert.equal(api.tabsById.get(1).url,yt);
 });
 
+for (const blockAction of ['block','close'])
+test(`a scoped sibling's ${blockAction} does not release the selected background wait`,async t=>{
+  const start=new Date(2026,11,7,12,59,50).getTime();
+  const config=fixture(), entry=config.rules.find(rule=>rule.kind==='entry');
+  Object.assign(entry,{seconds:60,requireFocus:true,autoStart:false,autoContinue:false});
+  Object.assign(config.sites[0],{tabScope:'background',blockAction});
+  config.rules=[entry,{id:'hours',kind:'block',name:'Hours',enabled:true,members:['youtube'],
+    schedule:[{days:[1],start:'13:00',end:'14:00'}]}];
+  const api=browserFixture([tab(1,yt,{active:false}),tab(2,other),tab(3,'https://outside.invalid/',{active:true})]);
+  const {step,flush}=await setup(t,config,api,{start});
+  const status=id=>api.gateAction(id,'status'), address=api.tabsById.get(1).url;
+  api.activate(1);
+  await flush();
+  assert.equal((await api.gateAction(1,'start')).waitSeconds,60);
+  await step(10);
+  assert.equal(api.tabsById.get(1).url,address);
+  assert.equal((await status(1)).waitSeconds,50);
+  if (blockAction==='block') assert.equal((await status(2)).state,'blocked');
+  else assert.equal(api.tabsById.has(2),false);
+  await step(49);
+  assert.equal((await status(1)).waitSeconds,1);
+  await step(1);
+  assert.equal((await status(1)).state,'continue');
+  await api.gateAction(1,'continue');
+  assert.equal(api.tabsById.get(1).url,yt);
+  if (blockAction==='block') assert.equal((await status(2)).state,'blocked');
+});
+
+for (const scope of ['any','background'])
+test(`an expiring delay preserves the surviving ${scope==='any'?'all-tabs':'background'} wait policy`,async t=>{
+  const start=new Date(2026,11,7,12,59,50).getTime(), background=scope==='background';
+  const config=fixture(), entry=config.rules.find(rule=>rule.kind==='entry');
+  config.sites[0].tabScope=scope;
+  Object.assign(entry,{name:'Surviving delay',seconds:background?8:60,requireFocus:true,autoStart:false,autoContinue:background});
+  config.rules=[entry,{...entry,id:'expiring',name:'Ending delay',autoContinue:false,
+    schedule:[{days:[1],start:'00:00',end:'13:00'}]}];
+  const api=browserFixture([tab(1,yt,{active:!background}),tab(2,'https://outside.invalid/',{active:background})]);
+  const {step,flush}=await setup(t,config,api,{start});
+  const status=()=>api.gateAction(1,'status');
+  if (background) {api.activate(1); await flush();}
+  await api.gateAction(1,'start');
+  if (background) {
+    await step(8);
+    assert.equal((await status()).state,'continue');
+    await step(2);
+    assert.equal(api.tabsById.get(1).url,yt,'the surviving rule does not require Continue');
+  } else {
+    await step(10);
+    assert.equal((await status()).state,'waiting');
+    assert.equal((await status()).waitSeconds,50);
+    await step(50);
+    assert.equal((await status()).state,'continue');
+  }
+});
+
 for (const editedWait of [false,true]) test(`a settings save ${editedWait?'replaces a changed wait':'retains a paid background visit in focus'}`,async t=>{
   const config=fixture(), entry=config.rules.find(rule=>rule.kind==='entry'), allowance=config.rules.find(rule=>rule.id==='yt-short');
   config.sites.push({...config.sites[0],id:'all-tabs',name:'All tabs',basis:'open'});
@@ -2889,6 +3311,58 @@ test('the live gate forecasts the hard opening without extending background scop
   await step(30);
   assert.equal((await status()).state,'blocked');
   await step(1);
+  assert.equal(api.tabsById.get(1).url,yt);
+});
+
+test('installing a later Advanced delay gate does not end an earlier filter’s post-load grace',async t=>{
+  const {config}=migrateLegacy({numSets:'2',sites1:'youtube.com',sites2:'youtube.com',days1:Array(7).fill(true),days2:Array(7).fill(true),
+    times1:'0000-2400',times2:'0000-2400',activeBlock1:true,activeBlock2:true,applyFilter1:true,waitSecs1:'120',
+    blockURL2:'delayed.html?$S&$U',delaySecs2:'60',delayCancel2:false,delayAutoLoad2:true,delayFirst2:false},
+    {source:'profile',now:now()});
+  const api=browserFixture([tab(1,yt,{status:'complete'})]);
+  const {step,flush}=await setup(t,config,api);
+  await flush();
+  const address=api.tabsById.get(1).url;
+  assert.equal(gate(address).url,yt);
+  assert.equal((await api.gateAction(1,'status')).state,'waiting');
+  await step(30);
+  assert.equal((await api.gateAction(1,'status')).waitSeconds,30);
+  await step(29);
+  assert.equal(api.tabsById.get(1).url,address);
+  await step(1);
+  assert.equal(api.tabsById.get(1).url,yt);
+});
+
+for (const activeTabMode1 of ['0','2']) test(`an Advanced Continue survives a settings save and renews after expiry (tab mode ${activeTabMode1})`,async t=>{
+  const {config}=migrateLegacy({numSets:'1',sites1:'youtube.com',times1:'0000-2400',days1:Array(7).fill(true),
+    activeBlock1:true,activeTabMode1,blockURL1:'delayed.html?$S&$U',delaySecs1:'8',delayCancel1:true,
+    delayAutoLoad1:false,delayFirst1:true,delayFirstMode1:'0',delayAllowMins1:'1'}, {source:'profile',now:now()});
+  const api=browserFixture([tab(1,yt),tab(2,'https://outside.invalid/')]);
+  const {live,step,flush}=await setup(t,config,api);
+  api.activate(2);
+  await flush();
+  const address=api.tabsById.get(1).url, status=()=>api.gateAction(1,'status');
+  assert.equal(gate(address).url,yt);
+  api.activate(1);
+  await flush();
+  await step(8);
+  assert.equal((await status()).state,'continue');
+  api.activate(2);
+  await flush();
+  const renamed=structuredClone(config);
+  renamed.legacy.options.setName1='Renamed';
+  await live.configure(renamed);
+  await flush();
+  assert.equal(api.tabsById.get(1).url,address);
+  assert.equal((await status()).state,'continue');
+  api.activate(1);
+  await flush();
+  await step(60);
+  assert.equal(api.tabsById.get(1).url,address);
+  assert.equal((await status()).state,'waiting');
+  assert.equal((await status()).waitSeconds,8);
+  await step(8);
+  await api.gateAction(1,'continue');
   assert.equal(api.tabsById.get(1).url,yt);
 });
 

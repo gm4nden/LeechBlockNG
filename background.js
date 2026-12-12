@@ -301,8 +301,8 @@ function customBlockMessage(message, sender) {
 	if (sender?.id !== browser.runtime.id || sender.frameId !== 0 || id == null ||
 			!/^https?:\/\/[^/]+\/[^#]*lb-custom/i.test(url ?? "")) return;
 	return websiteService().then(async api => {
-		if (message.type === "custom-block-retry") return api.live.retryCustomBlock(id, url);
-		const info = await api.live.customBlockInfo(id, url);
+		if (message.type === "custom-block-retry") return api.live.retryCustomBlock(id, url, sender.documentId);
+		const info = await api.live.customBlockInfo(id, url, sender.documentId);
 		if (!info) return null;
 		const { blockedURL, blockedSet, blockedSetName, disableLink, keywordMatch, customMsg, unblockTime, reloadSecs } = info;
 		return { blockedURL, blockedSet, blockedSetName, disableLink, keywordMatch, customMsg, unblockTime, reloadSecs };

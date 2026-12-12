@@ -194,8 +194,13 @@ function mockCustomPage(profile, page) {
 	const document = { location: new URL(page), title: "Blocked", getElementById: id => elements[id] };
 	const timers = [];
 	const context = createContext({
-		document, console, browser: { runtime: { sendMessage: message => profile.send(message, page) } },
-		window: { setTimeout: (fn, ms) => timers.push({ fn, ms }) }
+		document, console, browser: { runtime: {
+			onMessage: signal(), sendMessage: message => profile.send(message, page, { documentId: "custom-page" })
+		} },
+		window: {
+			setTimeout: (fn, ms) => timers.push({ fn, ms }),
+			clearTimeout(id) { if (id) timers.splice(id - 1, 1); }
+		}
 	});
 	return {
 		document, elements, timers,
@@ -229,7 +234,7 @@ test("custom block page renders real redirect information and requests native re
 	assert.equal(view.timers[0].ms, 15000);
 	await view.timers[0].fn();
 	assert.equal(retry.mock.callCount(), 1);
-	assert.deepEqual(Array.from(retry.mock.calls[0].arguments), [1, page]);
+	assert.deepEqual(Array.from(retry.mock.calls[0].arguments), [1, page, "custom-page"]);
 
 	Object.assign(info, { blockedSetName: "", disableLink: false, keywordMatch: "", customMsg: "" });
 	const unnamed = mockCustomPage(profile, page);

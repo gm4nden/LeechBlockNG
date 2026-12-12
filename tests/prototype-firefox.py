@@ -764,7 +764,7 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
           });
           const titleTimer=compileInstalledRules({sites:[],rules:[],legacy:{sets:[1],options:{
             numSets:'1',timerId1:'88888888-8888-4888-8888-000000000006',setName1:'Headline limit',
-            sites1:'example.test ~News',titleOnly1:true,days1:Array(7).fill(true),
+            sites1:'example.test ~News',titleOnly1:true,days1:Array(7).fill(true),times1:'1400-1430',
             activeBlock1:true,countFocus1:true,limitMins1:'1',limitPeriod1:'3600',warnSecs:'30',
           }}});
           mount('title-timer',titleTimer.sites[0].id,titleTimer);

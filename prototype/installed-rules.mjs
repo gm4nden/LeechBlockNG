@@ -13,6 +13,11 @@ const mod = (x,n) => ((x%n)+n)%n;
 export const legacyRuleId = timerId => `legacy-rule-${timerId.toLowerCase()}`;
 export const legacySiteId = timerId => `legacy-site-${timerId.toLowerCase()}`;
 
+export function classicPagePassword(policy) {
+  const mode = Number(policy.passwordRequire);
+  return mode === 1 ? policy.general.orp : mode === 2 ? policy.general.password : policy.passwordSetSpec;
+}
+
 function fields(definitions, options, suffix = '') {
   return Object.fromEntries(Object.entries(definitions).map(([key, {def}]) => [key, clone(options[key+suffix] ?? def)]));
 }
@@ -44,7 +49,7 @@ function materialize(policy, name) {
   const passwordPage = /^(?:\w+\/)?password\.html\?\$S&\$U$/.test(p.blockURL);
   // A password page without a saved credential stays blocked, including
   // profiles that already saved a redacted History restore.
-  const password = passwordPage && (p.passwordRequire === '1' ? g.orp : p.passwordRequire === '2' ? g.password : p.passwordSetSpec);
+  const password = passwordPage && classicPagePassword(p);
   const blocked = /^(?:\w+\/)?blocked\.html\?\$S&\$U$/.test(p.blockURL);
   const blockAction = p.closeTab ? 'close' : p.applyFilter ? 'filter' : password ? 'password' :
     blocked || delay || passwordPage ? 'block' : p.blockURL === 'about:blank' ? 'blank' : 'redirect';
@@ -227,7 +232,9 @@ export function installedUsageSeeds(effective, options, at, sets) {
       const start=Math.max(expected,observed);
       if (observed) seed.observedStart=(observed-shift)*1000;
       if (rolled[7]-period>Math.max(now,start)) rolled[7]=start+period;
-      updateRolloverTime(rolled,rule.amount,period,start);
+      // For Classic, the configured string "0.0" is still a limit. Numeric
+      // zero means no limit to the rollover updater and erases earned credit.
+      updateRolloverTime(rolled,rule.classicPolicy?.limitMins ?? rule.amount,period,start);
       seed.spent=data[2]===start?data[3]/60:0;
       seed.carry=rolled[5]/60;
       seed.trackedCarry=rolled[6]/60;

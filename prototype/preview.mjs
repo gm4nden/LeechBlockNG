@@ -1,4 +1,5 @@
 import { simulate } from './simulation.mjs';
+import {classicPagePassword} from './installed-rules.mjs';
 import { allowanceText, refillText } from './refill.mjs';
 import { scheduleLabel } from './schedule-labels.mjs';
 import { exampleDate, exampleTime, scenarioFor, useSnapshot, detachSnapshot } from './preview-scenario.mjs';
@@ -20,11 +21,6 @@ const open = (site, focused = true, audio = true, context = {}) => ({type: 'open
 const classicAdmissions = new WeakMap();
 const visitActions = (actions, config) => actions.some(action=>classicAdmissions.has(action))
   ? actions.map(action=>classicAdmissions.has(action) ? {...action,classicVerifiedSites:classicAdmissions.get(action).get(config) ?? []} : action) : actions;
-function classicPassword(site) {
-  const policy=site.classicPolicy;
-  const mode=Number(policy.passwordRequire);
-  return mode===1 ? policy.general.orp : mode===2 ? policy.general.password : policy.passwordSetSpec;
-}
 
 // Keep the page test inputs separate from the documents each version visits.
 function tabActivity(actions) {
@@ -126,7 +122,7 @@ function revisitText({revisitTime, retryTime, returnWait, manualFileReturn}, now
       if (returnWait.requireFocus) text += ' The tab must stay focused for the wait.';
     } else if (!returnWait.autoStart) text += ' After returning, click Start wait.';
     if (returnWait.scheduleChangeTime != null) {
-      text += ` A wait schedule changes at ${clock(returnWait.scheduleChangeTime)}; the page may open sooner.`;
+      text += ` A wait requirement changes at ${clock(returnWait.scheduleChangeTime)}; the page may open sooner.`;
       if (!returnWait.autoContinue) text += ' Click Continue only if it appears.';
     } else if (!returnWait.autoContinue) text += returnWait.seconds > 0 ? ' Click Continue once the wait ends.' : ' Click Continue to finish.';
   }
@@ -590,7 +586,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
           for (const site of config.sites) {
             if (!result?.passwordAvailable || !(result.passwordSites ?? [result.id]).includes(site.id)) continue;
             if (!site.classicPolicy) verifiers.push(site.blockPassword);
-            else if (typed===classicPassword(site)) verified.push(site.id);
+            else if (typed===classicPagePassword(site.classicPolicy)) verified.push(site.id);
           }
           authorized.set(config,verified);
           classicAccepted ||= verified.length>0;

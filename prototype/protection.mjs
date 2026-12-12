@@ -78,7 +78,7 @@ export function renderProtection(root, {draft,clock,savedWindow,locked,changed,l
 		const selected=Object.keys(SURFACES).filter(key=>p.surfaces.includes(key));
 		surfaces.value.textContent=selected.length===Object.keys(SURFACES).length ? 'All settings (including browser pages)' :
 			selected.map(key=>SURFACES[key]).join(', ') || 'None';
-		const problems=protectionErrors(p,live?{closedPeriods}:{legacyOptions:draft.legacy?.options});
+		const problems=protectionErrors(p,live?{closedPeriods}:{config:draft});
 		if(policyError) problems.push(policyError);
 		errors.textContent=problems.join(' ');
 		const state=problems.length ? null : windowState(p,clock);
@@ -92,7 +92,7 @@ export function renderProtection(root, {draft,clock,savedWindow,locked,changed,l
 	if (recoveryReason) section.append(element('p',`${recoveryReason} Repair the editing windows or their protected settings, then save Protection separately. The settings challenge and all website restrictions remain in force.`,'setting-help'));
 	if (locked) section.append(element('p','Read-only. Unlock settings or return during an editing window to make changes.','ed-locked'));
 	section.append(setting,windows,surfaces.disclosure,access.disclosure,errors); root.replaceChildren(section); summarize();
-	if(loadClosedPeriods) loadClosedPeriods(draft.legacy?.options).then(periods=>{
+	if(loadClosedPeriods) loadClosedPeriods(draft).then(periods=>{
 		if(section.isConnected) {closedPeriods=periods; summarize();}
 	},error=>{
 		if(section.isConnected) {policyError=error.message; summarize();}

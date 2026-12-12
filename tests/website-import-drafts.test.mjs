@@ -69,6 +69,42 @@ test('an edited import can be explicitly re-reviewed after a concurrent save wit
   assert.equal(budget(saved.workspace.config).amount,37);
 });
 
+for(const reopened of [false,true]) test(`a ${reopened?'reopened':'staged'} import can replace a missing set password after rebase without losing edits`,async t=>{
+  const raw={...backup(),numSets:'2',sites2:'existing.example',times2:'0000-2400',
+    blockURL2:'password.html?$S&$U',passwordSetSpec2:'current-set-password'};
+  const f=await setup(t,storage(),{initial:raw});
+  const added={...raw,numSets:'3',setName3:'Protected import',sites3:'protected.example',times3:'0000-2400',
+    blockURL3:'password.html?$S&$U',passwordSetSpec3:'original-import-password'};
+  const plan=await f.send(1,'inspect-import',{text:JSON.stringify(added)});
+  const {importId}=await f.accept(1,plan);
+  budget(plan.config).amount=37;
+  const latest=await f.read(2);
+  budget(latest.config).timer.size='2';
+  const {workspace}=await f.commit(2,latest.revision,latest.config);
+  const rebased=withCurrentAccess(plan.config,workspace.config);
+  assert.equal(rebased.legacy.options.passwordSetSpec2,'current-set-password');
+  assert.equal(rebased.legacy.options.passwordSetSpec3,undefined);
+
+  if(reopened) f.leave(1);
+  rebased.legacy.options.passwordSetSpec3='replacement-import-password';
+  if(!reopened) {
+    const forged=structuredClone(rebased);
+    forged.legacy.options.passwordSetSpec2='unreviewed-rotation';
+    await assert.rejects(f.review(1,importId,1,forged),/review changed classic/i);
+    forged.legacy.options.passwordSetSpec2='current-set-password';
+    forged.legacy.options.orp='unreviewed-shared-password';
+    await assert.rejects(f.review(1,importId,1,forged),/review changed classic/i);
+  }
+  const reviewed=await f.review(1,importId,1,rebased);
+  const approved=await f.accept(1,reviewed);
+  await assert.rejects(f.commit(1,1,reviewed.config,importId),/review the retained import/i);
+  const {workspace:saved}=await f.commit(1,1,reviewed.config,approved.importId);
+  assert.equal(budget(saved.config).amount,37);
+  assert.equal(saved.config.legacy.options.passwordSetSpec2,'current-set-password');
+  assert.equal(saved.config.legacy.options.passwordSetSpec3,'replacement-import-password');
+  assert.doesNotMatch(JSON.stringify(saved.versions),/current-set-password|original-import-password|replacement-import-password/);
+});
+
 test('cancel only clears its preview; a replacement or discard severs the staged approval even for the same archive',async t=>{
   const f=await setup(t), original=await f.read(1);
   original.config.protection=protection;

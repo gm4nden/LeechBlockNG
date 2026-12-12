@@ -148,7 +148,8 @@ function fingerprint(options, set, exact = false) {
   const get = key => options[`${key}${set}`] ?? PER_SET_OPTIONS[key].def;
   return JSON.stringify([targetList(get('sites')), get('regexpBlock'), get('regexpAllow'), get('regexpKeyword'), get('sitesURL'),
     get('blockURL'), !!(get('limitMins') && get('limitPeriod')), !!get('times'), get('conjMode'),
-    ...(exact ? [get('limitMins'), get('limitPeriod'), get('times'), get('days'), get('delaySecs'), get('incogMode')] : [])]);
+    ...(exact ? [get('limitMins'), get('limitPeriod'), get('times'), get('days'), get('delaySecs'),
+      get('incogMode'), get('activeTabMode'), get('countAudio'), get('countFocus'), get('countAllowed')] : [])]);
 }
 function priorSet(options, set, previous, used, exact, namedOnly) {
   const key = fingerprint(options, set, exact);
@@ -190,13 +191,13 @@ function normalizeLegacy(input, source, previous, notices) {
   if (!recognized && source !== 'profile' && source !== 'normalized') error('No recognized LeechBlock settings were found.');
   if (!recognized) return {};
   const accessOnly = source === 'normalized' && Object.keys(options).every(key => classicAccessFields.includes(key));
-  for (const key of ['password', 'orp', 'orcode']) if (source !== 'profile' && !own(options, key) && own(prior ?? {}, key)) options[key] = prior[key];
-  // A settings-only export deliberately omits credentials. Do not interpret
-  // that omission as consent to replace an active challenge with a blank one.
+  // Preserve local defaults for unused credentials, but do not treat a
+  // blank default as a replacement for an omitted, required credential.
+  const missingCredential = key => !own(input,key) && !options[key];
   if (source !== 'profile') {
-    const missing = field => !own(options,field);
-    if ((options.oa === '1' || options.ora === '1') && missing('password') ||
-      options.ora === '9' && missing('orp') || options.ora === '8' && missing('orcode')) {
+    if (prior) for (const key of ['password', 'orp', 'orcode']) if (!own(options,key) && own(prior,key)) options[key] = prior[key];
+    if ((options.oa === '1' || options.ora === '1') && missingCredential('password') ||
+      options.ora === '9' && missingCredential('orp') || options.ora === '8' && missingCredential('orcode')) {
       error('This import requires a legacy access credential. Import over the current configuration or use an export that explicitly includes passwords.');
     }
   }
@@ -251,10 +252,11 @@ function normalizeLegacy(input, source, previous, notices) {
         }
       }
     }
-    if (source !== 'profile' && /^(?:\w+\/)?password\.html\?\$S&\$U$/.test(options[`blockURL${set}`] ?? '')) {
+    if (source !== 'profile' && !options[`closeTab${set}`] && !options[`applyFilter${set}`] &&
+        /^(?:\w+\/)?password\.html\?\$S&\$U$/.test(options[`blockURL${set}`] ?? '')) {
       const mode = options[`passwordRequire${set}`] ?? '0';
       const key = mode === '1' ? 'orp' : mode === '2' ? 'password' : `passwordSetSpec${set}`;
-      if (!own(options,key)) error(`Block set ${set} requires a credential omitted from the settings export. Import over its current identity or include passwords explicitly.`);
+      if (missingCredential(key)) error(`Block set ${set} requires a credential omitted from the settings export. Import over its current identity or include passwords explicitly.`);
     }
     if (own(options, `prevExts${set}`)) {
       options[`prevAddons${set}`] = options[`prevExts${set}`];
@@ -281,9 +283,9 @@ function normalizeLegacy(input, source, previous, notices) {
     const number = /\d+$/.exec(key);
     if (number && Number(number[0]) > count) delete options[key];
   }
-  // Keep a previously accepted decimal zero as an Advanced zero-capacity
-  // budget. Classic imports still validate new allowance input strictly.
-  validateLegacyOptions(options, source === 'profile' || source === 'normalized');
+  // Keep an old decimal-zero budget available for upgrade, archive restore
+  // and reviewing historical Sync settings, not for new Classic file input.
+  validateLegacyOptions(options, source !== 'options-only');
   for (let set = 1; set <= count; set++) {
     const compiled = getRegExpSites(options[`sites${set}`], options.matchSubdomains);
     for (const [index, name] of DERIVED.entries()) {
@@ -1076,7 +1078,7 @@ export function validateConfig(config, {allowUnreachable=false,effectiveLegacyOp
   }
   else if (config.rules.some(rule => own(rule,'legacySet'))) error('Migrated rules require legacy identity metadata.');
   if (!allowUnreachable && protection.enabled && protection.surfaces.includes('protection')) {
-    const errors=protectionErrors(protection,{legacyOptions:effectiveLegacyOptions(config)});
+    const errors=protectionErrors(protection,{config,legacyOptions:effectiveLegacyOptions(config)});
     if(errors.length) error(errors.join('\n'));
   }
   return config;

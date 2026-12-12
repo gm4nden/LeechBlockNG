@@ -203,7 +203,7 @@ test('failed inspection of a redacted website backup cannot authorize replacemen
   await editorOp(source,'unlock',{value:'source-password'});
   await editorOp(source,'sync-write',{base:source.api.repo.revision()});
   Object.assign(synced,{numSets:'1',sites1:'valid-classic.example',times1:'0000-2400'});
-  const dest=await launch(t,{},[],synced);
+  const dest=await launch(t,{numSets:'1',sites1:'existing.example',times1:'0000-2400'},[],synced);
   assert.equal((await presentSync(dest,{source:'classic'})).syncSource,'classic');
   const backup=structuredClone(synced);
   await assert.rejects(editorOp(dest,'sync-read'),/access credential/);
@@ -218,6 +218,59 @@ test('failed inspection of a redacted website backup cannot authorize replacemen
   assert.equal((await presentSync(dest)).syncSource,'website');
   await editorOp(dest,'sync-write',{base:dest.api.repo.revision()});
   assert.equal(synced.sites1,'valid-classic.example');
+});
+
+test('a redacted import with local credentials preserves both settings and override challenges',async t=>{
+  clock(t);
+  const source=await launch(t,profile({oa:'1',password:'source-password',ora:'8',orcode:'source-code',allowOverride1:true}),[]);
+  await editorOp(source,'unlock',{value:'source-password'});
+  const text=await editorOp(source,'export');
+  const p=await launch(t,profile({password:'local-password',orcode:'local-code'}),[]);
+  const plan=await editorOp(p,'inspect-import',{text});
+  const {importId,base}=await editorOp(p,'accept-import',{candidate:plan.candidate});
+  await editorOp(p,'commit',{base,draft:plan.config,importId});
+  await editorOp(p,'lock');
+  assert.equal((await editorOp(p,'load')).challenge.mode,'password');
+  await assert.rejects(editorOp(p,'unlock',{value:'source-password'}),/challenge did not match/);
+  await editorOp(p,'unlock',{value:'local-password'});
+  const override=(type,fields)=>p.send({type,...fields},'override.html');
+  assert.equal((await override('tool-options')).challenge.code,'local-code');
+  await assert.rejects(override('override',{minutes:5}),/Confirm access/);
+  assert.equal(await override('override-authorize',{value:'source-code'}),false);
+  assert.equal(await override('override-authorize',{value:'local-code'}),true);
+  assert.equal((await override('override',{minutes:5})).until,date+300_000);
+});
+
+test('reviewing a historical zero-minute Classic backup unblocks uploads, not the settings challenge',async t=>{
+  clock(t);
+  const password='current-access-password',synced=profile({sync:true,limitMins1:'0.0',oa:'1',password});
+  const p=await launch(t,{sync:true},[],synced);
+  const read=()=>editorOp(p,'sync-read',{source:'classic'});
+  const write=()=>editorOp(p,'sync-write',{base:p.api.repo.revision()});
+  await assert.rejects(read(),/Unlock/);
+  await assert.rejects(write(),/Unlock/);
+  await editorOp(p,'unlock',{value:password});
+
+  await p.classicSave({limitMins1:'4'});
+  await assert.rejects(p.classicSave({limitMins1:'0.0'}),/Invalid value for limitMins1/);
+  const comparison=await read();
+  assert.equal(comparison.config.legacy.options.limitMins1,'0.0');
+  assert.equal((await p.readOptions()).limitMins1,'4');
+  await assert.rejects(write(),/Review/);
+  await editorOp(p,'sync-presented',{candidate:comparison.candidate});
+  synced.setName1='Classic update after review';
+  await assert.rejects(write(),/Review/);
+  await presentSync(p,{source:'classic'});
+
+  await editorOp(p,'lock');
+  await assert.rejects(write(),/Unlock/);
+  await editorOp(p,'unlock',{value:password});
+  await assert.rejects(write(),/Review/);
+  await presentSync(p,{source:'classic'});
+  await write();
+  assert.equal(synced.limitMins1,'0.0','upload must not overwrite the historical backup');
+  const website=await editorOp(p,'sync-read',{source:'website'});
+  assert.equal(website.config.legacy.options.limitMins1,'4');
 });
 
 function outcome(p,id=1) {
@@ -260,6 +313,23 @@ test('decimal-zero Classic limits already on disk enforce immediately and surviv
   await assertRestrictions();
 });
 
+test('a migrated decimal-zero Classic allowance spends earned rollover only until its saved expiry',async t=>{
+  const time=clock(t);
+  time.advance(2995); // Start five seconds before the rollover deadline.
+  const saved={numSets:'1',timerId1:timerIds[0],sites1:'limits.example',limitMins1:'0.0',limitPeriod1:'3600',
+    countFocus1:false,days1:dayNames,activeBlock1:true,rollover1:true,timedata1:usage(120,120,600,0)};
+  const p=await launch(t,saved,[],{}, {time});
+  await assertBudget(p,1,480,120);
+  await p.visit(tab());
+  assert.equal(outcome(p),'allowed');
+  await p.elapse(4);
+  await assertBudget(p,1,476,124);
+  assert.equal(outcome(p),'allowed');
+  await p.elapse(1);
+  await assertBudget(p,1,0,125);
+  assert.equal(outcome(p),'blocked');
+});
+
 test('reordered pre-ID imports preserve normal and private Advanced balances on their own browser scopes',async t=>{
   const time=clock(t);
   const raw={numSets:'2',sites1:'limits.example',sites2:'limits.example',limitMins1:'0.05',limitMins2:'0.05',
@@ -278,6 +348,25 @@ test('reordered pre-ID imports preserve normal and private Advanced balances on 
   await p.visit(tab(3));
   assert.equal(outcome(p,2),'allowed');
   assert.equal(outcome(p,3),'blocked');
+});
+
+test('a reordered pre-ID backup cannot give silent browsing the budget of an audio-only Advanced set',async t=>{
+  const time=clock(t);
+  const raw={numSets:'2',sites1:'limits.example',sites2:'limits.example',limitMins1:'1',limitMins2:'1',
+    limitPeriod1:'3600',limitPeriod2:'3600',activeTabMode1:'1',activeTabMode2:'1',activeBlock1:true,activeBlock2:true,
+    days1:dayNames,days2:dayNames,countFocus1:false,countFocus2:false,countAudio2:true};
+  const p=await launch(t,{...raw,timerId1:timerIds[0],timerId2:timerIds[1]},[tab()],{}, {time});
+  await p.elapse(50);
+  await assertBudget(p,1,10,50);
+  await assertBudget(p,2,60,0);
+  const candidate=await editorOp(p,'inspect-import',{text:JSON.stringify({...raw,countAudio1:true,countAudio2:false})});
+  const approved=await editorOp(p,'accept-import',{candidate:candidate.candidate});
+  await editorOp(p,'commit',{base:approved.base,draft:candidate.config,importId:approved.importId});
+  await assertBudget(p,1,60,0);
+  await assertBudget(p,2,10,50);
+  assert.equal(outcome(p),'allowed');
+  await p.elapse(10);
+  assert.equal(outcome(p),'blocked');
 });
 
 test('Add Sites and archived Statistics distinguish blank labels and target only the selected set',async t=>{

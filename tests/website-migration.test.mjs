@@ -87,9 +87,13 @@ test('only the previous editor’s decimal-zero allowance spelling is preserved 
   assert.deepEqual(openBoth(new Date(2025,11,9,17).getTime()),['blocked','allowed']);
   const text=JSON.stringify(input);
   assert.throws(()=>parseImport(text,{now:NOW}),/Invalid value for limitMins1/);
-  assert.throws(()=>parseImport(text,{now:NOW,classicSync:true}),/Invalid value for limitMins1/);
+  assert.throws(()=>parseImport(asLegacyText(input),{now:NOW}),/Invalid value for limitMins1/);
+  const sync=parseImport(text,{now:NOW,classicSync:true});
+  assert.deepEqual(sync.config,config);
+  assert.deepEqual(sync.seeds,{});
   for(const limitMins1 of ['0','-0.0','00.0','0.0 ']) {
     assert.throws(()=>migration({...input,limitMins1}),/Invalid value for limitMins1/);
+    assert.throws(()=>parseImport(JSON.stringify({...input,limitMins1}),{now:NOW,classicSync:true}),/Invalid value for limitMins1/);
   }
   assert.throws(()=>migration({...input,limitPeriod1:'0.0'}),/Invalid value for limitPeriod1/);
 });
@@ -253,6 +257,23 @@ test('old files lacking timer UUIDs preserve identities across reorder and renam
   assert.equal(next.rules.length,old.rules.length);
 });
 
+test('otherwise identical pre-ID Advanced sets keep their identities across counting-mode reorders', () => {
+  const fields = {sites:'limits.example',limitMins:'1',limitPeriod:'3600',closeTab:true};
+  for (const [key,a,b] of [
+    ['countAudio',false,true],['countFocus',false,true],['activeTabMode','1','2'],['countAllowed',false,true]
+  ]) {
+    const previous = migration(optionsFor(2,[
+      {...fields,[key]:a,timerId:timerId(1)},{...fields,[key]:b,timerId:timerId(2)},
+    ])).config;
+    const backup = asLegacyText(optionsFor(2,[{...fields,[key]:b},{...fields,[key]:a}]));
+    const {config} = parseImport(backup,{now:NOW,previous});
+    const rules = compileInstalledRules(config).rules;
+    assert.deepEqual(rules.map(rule=>[rule.timer.id,rule.classicPolicy[key]]),[
+      [timerId(2),b],[timerId(1),a],
+    ],key);
+  }
+});
+
 test('versioned settings round trip without reactivating disabled rules or deleted converted slots', () => {
   const {config} = migration();
   const edited = structuredClone(config);
@@ -360,6 +381,40 @@ test('passwords require explicit export opt-in; omitted legacy secrets are prese
   // A redacted historical snapshot can be validated without reviving a
   // deleted or retired password. Import candidates restore current secrets.
   assert.equal(validateConfig(JSON.parse(safeExport).config).legacy.options.passwordSetSpec1,undefined);
+});
+
+test('redacted access and override challenges cannot be imported over blank local defaults', () => {
+  const sets = [{sites:'limits.example',times:'0000-2400',timerId:timerId(1)}];
+  const previous = migration(optionsFor(1,sets)).config;
+  for (const [mode,value,field] of [
+    ['oa','1','password'],['ora','1','password'],['ora','9','orp'],['ora','8','orcode']
+  ]) {
+    const {config} = migration(optionsFor(1,sets,{[mode]:value,[field]:'source-credential'}));
+    const safeExport = exportSettings(config);
+    assert.throws(() => parseImport(safeExport,{now:NOW,previous}),/access credential/,`${mode}:${value}`);
+    const destination = migration(optionsFor(1,sets,{[field]:'local-credential'})).config;
+    const imported = parseImport(safeExport,{now:NOW,previous:destination}).config.legacy.options;
+    assert.equal(imported[mode],value);
+    assert.equal(imported[field],'local-credential');
+  }
+});
+
+test('redacted password pages require the selected credential unless Close Tab or Apply Filter takes precedence', () => {
+  const set = {sites:'limits.example',times:'0000-2400',timerId:timerId(1)};
+  const previous = migration(optionsFor(1,[set])).config;
+  for (const [mode,secret] of [['0','passwordSetSpec1'],['1','orp'],['2','password']]) {
+    const options = optionsFor(1,[{...set,blockURL:'password.html?$S&$U',passwordRequire:mode}],{[secret]:'source-credential'});
+    const backup = exportSettings(migration(options).config);
+    assert.throws(() => parseImport(backup,{now:NOW,previous}),/Block set 1 requires a credential/);
+    for (const [action,override] of [['close','closeTab1'],['filter','applyFilter1']]) {
+      // The Advanced editor retains the previous Password Page URL and mode.
+      const config = migration({...options,[override]:true}).config;
+      const restored = parseImport(exportSettings(config),{now:NOW}).config;
+      assert.equal(restored.legacy.options.blockURL1,options.blockURL1);
+      assert.equal(restored.legacy.options.passwordRequire1,mode);
+      assert.equal(compileInstalledRules(restored).sites.find(site=>site.classicPolicy).blockAction,action);
+    }
+  }
 });
 
 test('new format preserves independent settings and all replenishment choices', () => {

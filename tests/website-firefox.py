@@ -8,6 +8,7 @@ import argparse
 import base64
 import io
 import json
+import socket
 import subprocess
 import tempfile
 import time
@@ -94,7 +95,14 @@ class Media(BaseHTTPRequestHandler):
             if delay:=self.reader_delays.get(self.path):
                 requested,release=delay
                 requested.set();release.wait(30)
-        if self.path=='/review-reader':
+        if self.path in ('/navigation/player','/navigation/capped'):
+            data=b'<!doctype html><title>Embedded player</title><style>iframe{width:460px;height:240px}</style>'
+            if self.path=='/navigation/player':
+                data+=b'<iframe id="decoy" src="/navigation/embedded"></iframe>'
+            data+=b'<iframe id="player" src="/navigation/embedded"></iframe>'
+        elif self.path=='/navigation/lb-custom':
+            data=b'<!doctype html><title>Local break</title><span id="lbBlockedSet">Break</span><span id="lbBlockedURL"></span>'
+        elif self.path=='/review-reader':
             data=b'<!doctype html><title>Local article</title><article><h1>Local article</h1>'+b'<p>A local article for the Firefox reading view. Each paragraph has enough text to be read in the simplified view.</p>'*12+b'</article>'
         elif self.path.startswith('/review-wait/'):
             delay=self.reader_delays.get(self.path)
@@ -183,15 +191,23 @@ def navigation(w,port):
         audio['basis']='audio'
         c['sites']=[audio]
         c['rules']=[rule('player','repeat',interval=1,waitSeconds=2,autoStart=False,requireFocus=True,autoContinue=True)]
+    def play_embed():
+        w.b.switch_to_frame(w.css('#player'))
+        w.click('#play')
+        w.b.switch_to_frame()
+    def embed(script,*args):
+        return w.b.execute_script("const media=document.querySelector('#player').contentDocument.querySelector('video');"+script,script_args=list(args))
     w.commit(background)
     player=w.tab(base+'player')
-    w.click('#play');w.edit()
+    play_embed();w.edit()
     until(lambda:any(t['url']==base+'player' and t['audible'] and not t['active'] for t in w.physical()),
           'background audio never started')
     for seconds in range(4,61,4): w.reach(CLOCK+timedelta(seconds=seconds))
     until(lambda:any(t['url'].startswith(prefix) for t in w.physical()),'background repeat never interrupted')
     w.b.switch_to_window(player)
     until(lambda:'Start' in w.text('#primary'),'selecting the tab lost its background wait')
+    capture=json.loads(unquote(urlsplit(w.b.get_url()).fragment))['media']
+    assert len(capture)==1 and capture[0]['frame'][0]['id']=='player' and capture[0]['playing'],capture
     w.click('#primary')
     until(lambda:w.css('#clock').is_displayed(),'focus-required background wait did not start')
     w.shot('background-focused-wait')
@@ -208,7 +224,15 @@ def navigation(w,port):
         release.set()
         Media.reader_delays.pop('/navigation/player')
     until(lambda:any(t['url']==base+'player' for t in w.physical()),'slow return never committed')
-    print('PASS selecting and completing a background-only audio interruption; one return request over six seconds of scans.',flush=True)
+    w.b.switch_to_window(player)
+    def resumed_embed():
+        if w.b.find_elements(By.CSS_SELECTOR,'.leechblock-resume-media'):
+            w.click('.leechblock-resume-media')
+        return embed('return !media.paused && arguments[0]-.25 <= media.currentTime && media.currentTime < arguments[0]+3;',capture[0]['seconds'])
+    until(resumed_embed,'the return did not restore playback in the same-origin frame')
+    assert w.b.execute_script('const v=document.querySelector("#decoy").contentDocument.querySelector("video"); return v.paused && v.currentTime===0;')
+    w.edit()
+    print('PASS focused background-only wait, one slow return request, and playback restored in the same-origin frame.',flush=True)
 
     def cap(c):
         audio=site('capped',blockAction='redirect',redirectUrl=base+'break')
@@ -216,8 +240,13 @@ def navigation(w,port):
         c['sites']=[audio]
         c['rules']=[rule('capped','budget',amount=0.1,method='fixed',period=120,offset=0,rollover=False)]
     w.commit(cap)
-    w.tab(base+'capped')
-    w.click('#play');w.edit()
+    capped_handle=w.tab(base+'capped')
+    play_embed()
+    embed('''media.addEventListener("pause", () => {
+      media.play().catch(() => {});
+      media.dataset.rapidRestart = String(!media.paused);
+    }, {once:true});''')
+    w.edit()
     capped=until(lambda:next((t['id'] for t in w.physical() if t['url']==base+'capped' and t['audible']),None),
                  'capped audio never started')
     requested,release=Event(),Event()
@@ -228,11 +257,17 @@ def navigation(w,port):
     try:
         for seconds in (72,76): w.reach(CLOCK+timedelta(seconds=seconds))
         assert requested.wait(8),'the allowance did not redirect the playing tab'
-        until(lambda:any(t['id']==capped and t['url']==base+'capped' and not t['audible'] for t in w.physical()),
-              'the player was still audible while the break server withheld its response')
+        w.b.switch_to_window(capped_handle)
+        until(lambda:embed('return media.dataset.rapidRestart === "true" && media.paused;'),
+              'the embedded player was not held through a rapid restart')
+        w.edit()
         w.reach(CLOCK+timedelta(seconds=80))
         w.api('await api.tabs.update(args[0],{url:args[1]});',capped,base+'allowed')
         assert replacing.wait(8),'the replacement navigation was not started'
+        w.b.switch_to_window(capped_handle)
+        assert embed('media.play().catch(() => {}); return !media.paused;'), 'the outgoing frame did not attempt replay'
+        until(lambda:embed('return media.paused;'),'the outgoing player restarted during the slow replacement')
+        w.edit()
         w.reach(CLOCK+timedelta(seconds=84))
         assert Media.navigation_requests==['/navigation/break','/navigation/allowed'],Media.navigation_requests
     finally:
@@ -241,7 +276,11 @@ def navigation(w,port):
         Media.reader_delays.pop('/navigation/allowed')
     until(lambda:any(t['id']==capped and t['url']==base+'allowed' for t in w.physical()),
           'the fallback gate replaced the user navigation')
-    print('PASS a capped player falls silent before the redirect commits; a slow replacement navigation wins.',flush=True)
+    w.b.switch_to_window(capped_handle)
+    until(lambda:w.css('#sample').get_property('paused'),'the replacement page inherited old playback')
+    assert not w.b.find_elements(By.CSS_SELECTOR,'.leechblock-resume-media')
+    w.edit()
+    print('PASS an embedded capped player stays paused through rapid replay and slow replacement; the new document stays paused.',flush=True)
 
     cross_base=base.replace('127.0.0.1','localhost')
     def redirects(c):
@@ -250,19 +289,34 @@ def navigation(w,port):
         c['sites'][-1]['patterns']=['localhost/navigation/landing']
         c['rules']=[rule(path,'block') for path,_ in routes]
     w.commit(redirects)
+    def gated():
+        url=next((t['url'] for t in w.physical() if t['id']==tab),'')
+        return url.startswith(prefix) and json.loads(unquote(urlsplit(url).fragment))['url']==expected
     scenarios=[('source',base+'landing','redirect'),('refused',base+'refused','empty'),('foreign',cross_base+'landing','cross')]
     for index,(path,expected,route) in enumerate(scenarios):
         Media.navigation_requests.clear()
         tab=w.api('return (await api.tabs.create({url:args[0],active:false})).id;',base+path)
-        def gated():
-            url=next((t['url'] for t in w.physical() if t['id']==tab),'')
-            return url.startswith(prefix) and json.loads(unquote(urlsplit(url).fragment))['url']==expected
         try: until(gated,'missing fallback gate for '+path)
         except AssertionError as error:
             raise AssertionError((Media.navigation_requests[:10],w.physical())) from error
         w.reach(CLOCK+timedelta(seconds=88+4*index))
         assert gated() and Media.navigation_requests.count('/navigation/'+route)==1,Media.navigation_requests
     print('PASS same- and cross-site server redirect cycles and a 204 stop at a single Firefox gate.',flush=True)
+
+    # A non-listening bound port produces a real Firefox error document.
+    with socket.socket() as unavailable:
+        unavailable.bind(('127.0.0.1',0))
+        destination=f'http://127.0.0.1:{unavailable.getsockname()[1]}/refused'
+        def new_failure(c):
+            c['sites'].append(site('unreachable',blockAction='redirect',redirectUrl=destination))
+            c['rules'].append(rule('unreachable','block'))
+        w.commit(new_failure)
+        expected=base+'unreachable'
+        tab=w.api('return (await api.tabs.create({url:args[0],active:false})).id;',expected)
+        until(gated,'connection refusal did not recover the original page at the gate',timeout=18)
+        w.reach(CLOCK+timedelta(seconds=100))
+        assert gated()
+    print('PASS a refused redirect returns to a stable Firefox gate for the original page.',flush=True)
 
 
 def fresh(w,port):

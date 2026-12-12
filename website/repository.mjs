@@ -1,4 +1,4 @@
-import {changes,changeLockReason,settingsKey,windowState,withCurrentAccess,protectionErrors,classicSetName,missingClassicSetPasswords} from '../prototype/workspace.mjs';
+import {changes,changeLockReason,settingsKey,windowState,withCurrentAccess,protectionErrors,classicSetName,missingClassicPasswords,classicPasswordProblem} from '../prototype/workspace.mjs';
 import {sanitizeSchemaOne,validateConfig as validate} from './migration.mjs';
 import {passwordProofs,randomAccessCode} from '../prototype/demo-credentials.mjs';
 import {createEngine,convertCheckpoint} from '../prototype/simulation.mjs';
@@ -475,14 +475,13 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
   const managed=new Set(managedOptions);
   const legacyAccess=()=>effectiveLegacyOptions(config());
   const policy=()=>legacyPolicy(config(),clock()) || {};
-  const recoveryFor=cfg=>protectionErrors(cfg.protection,{legacyOptions:effectiveLegacyOptions(cfg)})[0] || '';
+  const recoveryFor=cfg=>protectionErrors(cfg.protection,{config:cfg,legacyOptions:effectiveLegacyOptions(cfg)})[0] || '';
   function validateCandidate(cfg) {
     validate(cfg,{effectiveLegacyOptions});
     const options=cfg.legacy?.options;
-    for(const set of missingClassicSetPasswords(options)) {
-      const key='passwordSetSpec'+set;
-      if(!Object.hasOwn(options,key)) fail(`“${classicSetName(options['setName'+set],set)}” is missing its set password. Restore it from History with a replacement password, or edit the set in Advanced options.`);
-    }
+    const problems=missingClassicPasswords(options,config().legacy?.options).map(problem=>`${classicPasswordProblem(options,problem)} ${
+      problem.kind==='set'?'Enter a replacement in History or configure the password in Advanced options.':'Set the password in General settings in Advanced options before saving.'}`);
+    if(problems.length) fail(problems.join('\n'));
   }
   function credential() {
     const p=config().protection, legacy=legacyAccess(),archived=config().legacy?.options;
@@ -584,7 +583,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       protectionRecovery=recoveryFor(saved.workspace.config);
     } else {
       if(usage) fail('Usage exists without its settings record. Stored data was left untouched.');
-      const plan=await initial(),raw=await readLegacyProfile(),now=clock(); validateCandidate(plan.config);
+      const plan=await initial(),raw=await readLegacyProfile(),now=clock(); validate(plan.config,{effectiveLegacyOptions});
       nextEffective=compile(plan.config);
       const baseline={revision:0,date:new Date(now).toISOString(),summary:[plan.config.sites.length || plan.config.legacy?.sets?.length?'Upgraded existing block sets':'Initial website settings'],config:withCurrentAccess(plan.config)};
       const physicalSeeds=installedUsageSeeds(nextEffective,raw,now),highWater=seedWatermark(physicalSeeds,now);

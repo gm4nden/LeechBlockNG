@@ -856,10 +856,53 @@ test('History cannot activate a deleted Advanced set without its omitted passwor
   const target=withCurrentAccess(p.repo.status(7,true).workspace.versions[0].config,p.repo.config());
   assert.throws(()=>p.repo.inspect(7,target),/Protected site.*missing its set password/);
   await assert.rejects(p.save(target),/Protected site.*missing its set password/);
+  target.legacy.options.passwordSetSpec1='';
+  await assert.rejects(p.save(target),/Protected site.*missing its set password/);
   assert.equal(p.repo.revision(),1);
   assert.doesNotMatch(JSON.stringify(p.saved[STATE]),/removed-password/);
   assert.doesNotMatch(JSON.stringify(p.saved[STATE].workspace.versions),/other-set-password/);
 });
+
+for(const [mode,key,label] of [['1','orp','override'],['2','password','access control']]) {
+  const missing=new RegExp(`Protected site.*missing its ${label} password`);
+  const raw={numSets:'1',oa:'0',setName1:'Protected site',sites1:'protected.example',times1:'0000-2400',
+    days1:days,activeBlock1:true,blockURL1:'password.html?$S&$U',passwordRequire1:mode};
+  test(`History requires a configured ${label} password before restoring its password page`,async()=>{
+    const p=await profile(migrateLegacy({...raw,[key]:'retired-shared-password'}).config);
+    await p.save(migrateLegacy({numSets:'1',sites1:'other.example',times1:'0000-2400',[key]:''}).config);
+    const old=p.repo.status(7,true).workspace.versions[0].config;
+    const target=withCurrentAccess(old,p.repo.config());
+    assert.equal(target.legacy.options[key],'');
+    assert.throws(()=>p.repo.inspect(7,target),missing);
+    await assert.rejects(p.save(target),missing);
+    assert.equal(p.repo.revision(),1);
+
+    const configured=p.draft();
+    configured.legacy.options[key]='new-shared-password';
+    await p.save(configured);
+    await p.save(withCurrentAccess(target,p.repo.config()));
+    assert.equal(p.repo.config().legacy.options[key],'new-shared-password');
+    assert.equal(p.repo.effectiveConfig().sites.find(site=>site.classicPolicy).blockAction,'password');
+    assert.doesNotMatch(JSON.stringify(p.saved[STATE].workspace.versions),/retired-shared-password|new-shared-password/);
+  });
+
+  test(`an installed password page with a missing ${label} password stays blocked without preventing an unrelated save`,async()=>{
+    const p=await profile(migrateLegacy({...raw,[key]:''}).config);
+    const rule=p.repo.effectiveConfig().rules.find(rule=>rule.classicPolicy);
+    const site=p.repo.effectiveConfig().sites.find(site=>site.id===rule.members[0]);
+    p.open(rule,'https://protected.example/');
+    assert.equal(p.snapshot()[site.id].state,'blocked');
+    assert.equal(site.blockAction,'block');
+
+    const edited=p.draft();
+    edited.general={...edited.general,timerMaxHours:'3'};
+    await p.save(edited);
+    const restarted=await profile(undefined,p.saved);
+    restarted.open(rule,'https://protected.example/');
+    assert.equal(restarted.snapshot()[site.id].state,'blocked');
+    assert.equal(restarted.repo.config().general.timerMaxHours,'3');
+  });
+}
 
 test('history with an absent or empty archive preserves current Classic access without restoring sets',async()=>{
   for(const absent of [true,false]) for(const access of [{},{oa:'1',password:'sample-credential',prevPastePassword:true},{oa:'2',accessCodeImage:false}]) {

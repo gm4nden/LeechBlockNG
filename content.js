@@ -13,6 +13,7 @@ var gTimerDrag = null;
 var gTimerLayoutFrame = null;
 var gAlert;
 var gMediaRestore;
+var gMediaHold;
 // The background can restart while this document is still open. A token
 // scoped to this content-script instance identifies that document without
 // putting a referrer, URL or page text in extension session storage.
@@ -519,9 +520,10 @@ function hideAlert() {
 
 
 
-// Website gates use independent presentation and per-document media state.
-// Only the original tab is asked to pause, and resume messages must describe
-// this very document. Media embedded in inaccessible frames is not seekable.
+// Holding a document is separate from restoring playback after a real gate.
+const MEDIA_FRAMES = "iframe,frame";
+const MEDIA_ELEMENTS = "video,audio";
+
 function cancelMediaRestore() {
 	if (gMediaRestore) {
 		gMediaRestore();
@@ -529,31 +531,121 @@ function cancelMediaRestore() {
 	}
 }
 
-function pauseWebsiteMedia(url) {
-	if (url !== document.URL) return [];
+function watchMediaDocument(doc, changed, trackSources = false) {
+	const observer = new MutationObserver(changed);
+	observer.observe(doc, {childList:true, subtree:true,
+		...(trackSources ? {attributes:true, attributeFilter:["src"]} : {})});
+	const frameLoaded = event => {
+		if (event.target.matches?.(MEDIA_FRAMES)) changed();
+	};
+	doc.addEventListener("load", frameLoaded, true);
+	if (trackSources) doc.addEventListener("loadedmetadata", changed, true);
+	return () => {
+		observer.disconnect();
+		doc.removeEventListener("load", frameLoaded, true);
+		if (trackSources) doc.removeEventListener("loadedmetadata", changed, true);
+	};
+}
+
+function releaseMediaHold() {
+	if (!gMediaHold) return;
+	gMediaHold.stop();
+	gMediaHold = null;
+}
+
+function pauseWebsiteMedia(message) {
+	if (message.url !== document.URL || (message.documentId && message.documentId !== gWebsiteDocumentId)) return;
+	if (gMediaHold) return gMediaHold.capture;
 	cancelMediaRestore();
-	let entries = [];
-	for (let kind of ["video", "audio"]) {
-		document.querySelectorAll(kind).forEach((media, index) => {
-			if (Number.isFinite(media.currentTime)) {
-				entries.push({kind, index, seconds: media.currentTime, playing: !media.paused && !media.ended});
+
+	const entries = [], watched = new Map();
+	const pause = media => { if (media.paused === false) media.pause(); };
+	const stopPlay = event => {
+		if (event.target.matches?.(MEDIA_ELEMENTS)) pause(event.target);
+	};
+	const hasFrame = node => node.matches?.(MEDIA_FRAMES) || node.querySelector?.(MEDIA_FRAMES);
+	function changed(records) {
+		let framesChanged = !records;
+		for (const record of records ?? []) {
+			for (const node of record.addedNodes) {
+				if (node.matches?.(MEDIA_ELEMENTS)) pause(node);
+				node.querySelectorAll?.(MEDIA_ELEMENTS).forEach(pause);
+				framesChanged ||= hasFrame(node);
 			}
-			media.pause();
-		});
+			for (const node of record.removedNodes) framesChanged ||= hasFrame(node);
+		}
+		if (framesChanged) syncFrames();
 	}
-	return entries;
+	function syncFrames(capture = false) {
+		const present = new Set();
+		function visit(doc, path) {
+			present.add(doc);
+			if (!watched.has(doc)) {
+				doc.addEventListener("play", stopPlay, true);
+				const stopWatching = watchMediaDocument(doc, changed);
+				watched.set(doc, () => {
+					stopWatching();
+					doc.removeEventListener("play", stopPlay, true);
+				});
+				for (const kind of ["video", "audio"]) {
+					doc.querySelectorAll(kind).forEach((media, index) => {
+						const seconds = media.currentTime, playing = !media.paused && !media.ended;
+						if (capture && Number.isFinite(seconds) && (seconds > 0 || playing)) {
+							entries.push({kind, index, seconds, playing, ...(path.length ? {frame:path} : {})});
+						}
+						pause(media);
+					});
+				}
+			}
+			doc.querySelectorAll(MEDIA_FRAMES).forEach((element, index) => {
+				// contentDocument is null for inaccessible cross-origin frames.
+				const child = element.contentDocument;
+				if (child) visit(child, capture
+					? [...path, {index, url:child.URL, id:element.id, name:element.getAttribute("name") ?? ""}]
+					: null);
+			});
+		}
+		visit(document, []);
+		for (const [doc, stop] of watched) if (!present.has(doc)) {
+			stop();
+			watched.delete(doc);
+		}
+	}
+	syncFrames(true);
+	gMediaHold = {
+		capture:{documentId:gWebsiteDocumentId, media:entries},
+		stop:() => { for (const stop of watched.values()) stop(); }
+	};
+	return gMediaHold.capture;
+}
+
+// A child player is not the top-level player of the same kind/index. If the
+// expected embed is missing or its route changed, never substitute a neighbor.
+function findWebsiteMedia(entry, watch) {
+	let doc = document;
+	for (const step of entry.frame ?? []) {
+		watch?.(doc);
+		const element = doc.querySelectorAll(MEDIA_FRAMES)[step.index];
+		if (!element || element.id !== step.id || (element.getAttribute("name") ?? "") !== step.name) return;
+		const child = element.contentDocument;
+		if (!child || child.URL !== step.url) return;
+		doc = child;
+	}
+	watch?.(doc);
+	return doc.querySelectorAll(entry.kind)[entry.index];
 }
 
 function restoreWebsiteMedia(message) {
 	// At document_start the player may still be initializing or replacing its
 	// media elements. Leave the handoff with the background until parsing ends.
 	if (message.url !== document.URL || document.readyState === "loading") return false;
+	releaseMediaHold();
 	cancelMediaRestore();
 	let pending = message.media.filter(entry => entry.playing || entry.seconds > 0);
 	if (!pending.length) return true;
-	let button, timer, observer;
+	let button, timer;
 	const controller = new AbortController();
-	const retry = new Set();
+	const retry = new Map(), watchers = new Map();
 	let cancelled = false;
 	function showResume() {
 		if (cancelled || button || !document.documentElement) return;
@@ -563,8 +655,12 @@ function restoreWebsiteMedia(message) {
 		button.textContent = "Resume playback";
 		button.title = "Resume interrupted playback. If this fails, use the page’s own playback controls.";
 		button.addEventListener("click", () => {
+			const failed = [...retry];
 			attempt();
-			for (const media of retry) play(media, true);
+			for (const [media, entry] of failed) {
+				if (findWebsiteMedia(entry) === media) play(media, entry, true);
+				else retry.delete(media);
+			}
 			dismissIfDone();
 		});
 		document.documentElement.append(button);
@@ -575,28 +671,34 @@ function restoreWebsiteMedia(message) {
 			button = null;
 		}
 	}
-	function play(media, fromButton = false) {
+	function play(media, entry, fromButton = false) {
 		media.play().then(() => {
 			retry.delete(media);
 			dismissIfDone();
 		}, () => {
-			if (cancelled) return;
-			retry.add(media);
+			if (cancelled || findWebsiteMedia(entry) !== media) return;
+			retry.set(media, entry);
 			showResume();
 			if (fromButton) button.textContent = "Use the page’s playback controls";
 		});
 	}
 	function stopWatching() {
-		observer?.disconnect();
-		document.removeEventListener("loadedmetadata", attempt, true);
+		for (const stop of watchers.values()) stop();
+		watchers.clear();
 		clearTimeout(timer);
 	}
 	function attempt() {
-		if (cancelled) return;
+		if (cancelled || !pending.length) return;
+		const seen = new Set();
+		const watch = doc => {
+			seen.add(doc);
+			if (!watchers.has(doc)) watchers.set(doc, watchMediaDocument(doc, attempt, true));
+		};
 		pending = pending.filter(entry => {
-			const media = document.querySelectorAll(entry.kind)[entry.index];
+			const media = findWebsiteMedia(entry, watch);
 			if (!media || !(media.currentSrc || media.src || media.srcObject || media.querySelector("source[src]"))) return true;
 			const seek = () => {
+				if (findWebsiteMedia(entry) !== media) return;
 				try { media.currentTime = entry.seconds; } catch { /* Non-seekable streams. */ }
 			};
 			if (media.readyState >= HTMLMediaElement.HAVE_METADATA) seek();
@@ -605,15 +707,16 @@ function restoreWebsiteMedia(message) {
 				media.addEventListener("loadedmetadata", seek, {once:true, signal:controller.signal});
 				media.preload = "metadata";
 			}
-			if (entry.playing) play(media);
+			if (entry.playing) play(media, entry);
 			else media.pause();
 			return false;
 		});
+		for (const [doc, stop] of watchers) if (!seen.has(doc)) {
+			stop();
+			watchers.delete(doc);
+		}
 		if (!pending.length) stopWatching();
 	}
-	observer = new MutationObserver(attempt);
-	observer.observe(document, {childList:true, subtree:true, attributes:true, attributeFilter:["src"]});
-	document.addEventListener("loadedmetadata", attempt, true);
 	timer = setTimeout(() => {
 		stopWatching();
 		if (pending.some(entry => entry.playing)) showResume();
@@ -680,7 +783,12 @@ function handleMessage(message, sender, sendResponse) {
 			break;
 
 		case "website-pause-media":
-			sendResponse(pauseWebsiteMedia(message.url));
+			sendResponse(pauseWebsiteMedia(message));
+			break;
+
+		case "website-release-media":
+			if (message.documentId === gWebsiteDocumentId) releaseMediaHold();
+			sendResponse({accepted:true});
 			break;
 
 		case "website-resume-media":
@@ -705,6 +813,7 @@ function onBlur(event) {
 }
 
 function onPageHide(event) {
+	releaseMediaHold();
 	cancelMediaRestore();
 	finishTimerDrag(!!(gTimerDrag && gTimerDrag.keyboard));
 	if (gTimerLayoutFrame !== null) {

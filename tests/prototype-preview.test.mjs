@@ -162,8 +162,8 @@ test('Preview forecasts page access separately from unfiltered access',()=>{
   assert.equal(run(allDayFilter).unfilteredTime,null);
 });
 
-function withAdvanced(sets, sites = [], rules = []) {
-  const options = {numSets:String(sets.length)};
+function withAdvanced(sets, sites = [], rules = [], general = {}) {
+  const options = {...general,numSets:String(sets.length)};
   sets.forEach((set,i)=>{
     const fields = {timerId:`88888888-8888-4888-8888-${String(i+1).padStart(12,'0')}`,sites:'example.com',
       days:Array(7).fill(true),times:'0000-2400',activeBlock:true,...set};
@@ -417,6 +417,28 @@ test('a secondary tab starts the shared filter minimum at its first successful a
   }
 });
 
+test('a future custom retry re-arms a secondary tab’s navigation-only shared minimum',()=>{
+  const start=new Date(2026,11,7,13,59).getTime(), url='https://primary.example/';
+  for (const [destination,opening] of [['lb-custom',start+450_000],['break',start+240_000]]) {
+    const cfg=withAdvanced([
+      {sites:'primary.example',times:'1359-1400'},
+      {sites:'primary.example',times:'1400-1403',blockURL:'https://away.example/'},
+      {sites:'second.example',times:'1400-1401',blockURL:`https://second-away.example/${destination}`,reloadSecs:'90'},
+      {sites:'primary.example second.example',times:'1401-1402',activeBlock:false,minBlock:'5'},
+    ]);
+    const [site,,,shared]=cfg.sites.map(site=>site.id);
+    const {timeline,visit:result}=simulate(cfg,{start,visitSite:site,actions:[
+      {type:'open',site,url},{type:'open',site,tab:'second',url:'https://second.example/'},
+      {type:'advance',seconds:(opening-start)/1000},{type:'return',site},
+    ]});
+    assert.equal(timeline[2].visit.nextTime,opening,destination);
+    assert.equal(timeline.findLast(row=>row.time===start+60_000).visit.departure.revisitTime,opening,destination);
+    if (destination==='lb-custom')
+      assert.equal(timeline.findLast(row=>row.time===start+150_000).sites[shared].minBlockUntil,opening);
+    assert.equal(result.state,'allowed',destination);
+  }
+});
+
 test('forecasting a permanent gate does not synchronize repeating admissions',{timeout:5000},async t=>{
   const previousTZ=process.env.TZ;
   process.env.TZ='UTC';
@@ -432,15 +454,18 @@ test('forecasting a permanent gate does not synchronize repeating admissions',{t
     {sites:'second.example',delayAllowMins:'14',...delay},
   ];
   const overlap='gate.example first.example second.example';
+  const complementary=[{...password,times:'1200-2400'},{...password,times:'0000-1200'}];
   const unowed={sites:overlap,blockURL:'https://away.example/',times:'0900-1700',activeBlock:false,minBlock:'5'};
   const filter={sites:overlap,applyFilter:true,times:'1700-2000',minBlock:'5'};
   const cases=[
     withAdvanced([password,...waits,{...unowed,sites:'redirect.example'}]),
     // No one set is permanent: only pruning the ineligible shared edge
     // avoids waiting for all three admission/schedule clocks to align.
-    withAdvanced([{...password,times:'1200-2400'},{...password,times:'0000-1200'},...waits,unowed]),
+    withAdvanced([...complementary,...waits,unowed]),
     withAdvanced([password,...waits,filter]),
-    withAdvanced([{sites:'gate.example',applyFilter:true,times:'1801-1810'},password,...waits,filter]),
+    withAdvanced([{sites:'gate.example',applyFilter:true,times:'1801-1810'},...complementary,...waits,filter]),
+    withAdvanced([...complementary,...waits,filter]),
+    withAdvanced([{...password,times:'1200-1801,1802-2400'},{...password,times:'0000-1200'},...waits,filter]),
   ];
   const urls=['gate','first','second','redirect'].map(host=>`https://${host}.example/`);
   const source=`
@@ -478,7 +503,7 @@ test('forecasting a permanent gate does not synchronize repeating admissions',{t
   const [code]=await once(worker,'exit',{signal:t.signal});
   assert.equal(code,0);
   assert.deepEqual(results,cases.map((_,index)=>({
-    index,action:'password',passwordAvailable:true,opening:index===3 ? start+60_000 : null,
+    index,action:'password',passwordAvailable:true,opening:index===3 || index===5 ? start+60_000 : null,
     sharedAction:index>=2 ? 'filter' : undefined,minimumUntil:index>=2 ? start+305_000 : undefined,
     releasedAction:index===3 ? 'filter' : undefined,
   })));
@@ -546,6 +571,29 @@ test('Return forecasts preserve only a password admission still valid on the ori
   }
 });
 
+test('Return follows a same-host landing delay that replaces the original password admission',()=>{
+  const start=new Date(2026,11,7,14,20).getTime(), url='https://example.com/article';
+  const site={...visit('departure'),patterns:['example.com/article'],blockAction:'redirect',redirectUrl:'https://example.com/break'};
+  const schedule=[{days:[1],start:'14:21',end:'14:23'}];
+  for (const delayTimes of ['1422-1423','1424-1425']) {
+    const cfg=withAdvanced([
+      {sites:'example.com/article',blockURL:'password.html?$S&$U',passwordRequire:'3',passwordSetSpec:'sample',delayAllowMins:'10'},
+      {sites:'example.com/break',times:delayTimes,blockURL:'delayed.html?$S&$U',delaySecs:'5',delayCancel:false,delayAutoLoad:true,delayAllowMins:'1'},
+    ],[site],[block('departure-band',site.id,{schedule})]);
+    const password=cfg.sites.find(site=>site.blockAction==='password').id;
+    const {timeline,visit:result}=simulate(cfg,{start,visitSite:site.id,actions:[
+      {type:'open',site:site.id,url},{type:'password',site:password,classicVerifiedSites:[password]},
+      {type:'advance',seconds:60},{type:'advance',seconds:120},{type:'return',site:site.id},
+    ]});
+    const departed=timeline.findLast(row=>row.time===start+60_000).visit;
+    const replaced=delayTimes==='1422-1423';
+    assert.equal(departed.state,'departed');
+    assert.equal(departed.departure.revisitTime,replaced ? null : start+180_000);
+    assert.equal(result.state,replaced ? 'blocked' : 'allowed');
+    if (replaced) assert.equal(result.response.action,'password');
+  }
+});
+
 test('an Advanced filter bypassed for its entire band never starts a forecast minimum',()=>{
   const native=visit('native');
   const cfg=withAdvanced([{times:'1430-1431',applyFilter:true,minBlock:'10',allowOverride:true}],[native],
@@ -558,7 +606,7 @@ test('an Advanced filter bypassed for its entire band never starts a forecast mi
   assert.equal(engine.nextAccessTime(ids,{includeFilters:true,tabId:1}),opening);
 });
 
-test('a distant lockdown release remains known across the US Eastern spring clock change',t=>{
+test('access forecasts respect mixed clocks and distant lockdowns across US Eastern DST',t=>{
   const previousTZ=process.env.TZ;
   process.env.TZ='America/New_York';
   t.after(()=>{
@@ -578,6 +626,25 @@ test('a distant lockdown release remains known across the US Eastern spring cloc
     assert.equal(engine.nextAccessTime(ids,{tabId:1}),opening);
     assert.equal(engine.nextAccessTime(ids,{tabId:1,includeFilters:true}),Math.max(opening,unfiltered));
     assert.equal(engine.nextAccessTime(ids,{tabId:1,filterGates:new Set([filter])}),Math.max(opening,unfiltered));
+  }
+
+  for (const [start, times, websiteBands, opening] of [
+    ['2026-02-01T00:30:00-05:00','0100-0300',[['02:00','24:00']],'2026-03-08T01:00:00-05:00'],
+    ['2026-07-01T00:30:00-04:00','0200-0300',[['00:00','01:00'],['02:00','24:00']],'2026-11-01T01:00:00-04:00'],
+    ['2026-02-01T00:30:00-05:00','0100-0400',[['02:00','24:00']],null],
+  ]) {
+    const schedule=websiteBands.map(([start,end])=>({days:allDay[0].days,start,end}));
+    const cfg=withAdvanced([{times}],[native],[block('native-gate',native.id,{schedule})],{clockOffset:'60'});
+    const ids=cfg.sites.map(site=>site.id), engine=createEngine(cfg,{start:Date.parse(start),requireGate:true});
+    engine.applyAll(ids.map(site=>({type:'open',site,tab:1,url:'https://example.com/',gated:true,waitGate:true})));
+    const time=opening==null ? null : Date.parse(opening);
+    assert.equal(engine.nextAccessTime(ids,{tabId:1}),time,`${start} ${times}`);
+    if (time!=null) {
+      engine.advanceTo(time-1,{sampled:false});
+      assert.ok(ids.some(id=>engine.snapshot()[id].state==='blocked'));
+      engine.advanceTo(time,{sampled:false});
+      assert.ok(ids.every(id=>engine.snapshot()[id].state==='allowed'));
+    }
   }
 });
 

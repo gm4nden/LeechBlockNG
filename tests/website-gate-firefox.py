@@ -110,6 +110,54 @@ def localized_gates(w, port):
     print('PASS German installed and recovered gates: password rejection and admission, keyword wait and Continue, scoped and cleared Classic CSS', flush=True)
 
 
+def advanced_pages(w, port):
+    origin = f'http://127.0.0.1:{port}'
+    # Firefox can reload the document when removing a fragment entirely.
+    # Navigate between two fragments to exercise the same receiver both ways.
+    address = origin + '/navigation/lb-custom'
+    source, destination = address+'#article', address+'#break'
+    w.b.navigate(w.root + 'options.html')
+    editor = w.b.current_window_handle
+    until(lambda: w.css('#setName1').is_displayed(), 'Classic editor did not initialize')
+    classic_save(w, numSets='2',
+                 setName1='Reading break', regexpBlock1='^' + source.replace('.', r'\.') + '$',
+                 ignoreHash1=False, activeBlock1=True, blockURL1=destination,
+                 times1='1006-1007', days1=[True]*7, reloadSecs1='5',
+                 setName2='News allowance', sites2=f'127.0.0.1:{port}/review-wait/nonmatch ~News',
+                 titleOnly2=True, activeBlock2=True, blockURL2='blocked.html?$S&$U',
+                 times2='', limitMins2='1', limitPeriod2='3600', days2=[True]*7,
+                 countFocus2=False, warnSecs='30')
+    w.settings()
+    article = w.tab(origin + '/review-wait/nonmatch')
+    until(lambda: w.b.get_url().endswith('/nonmatch') and w.b.title == 'Different subject', 'article not loaded')
+    w.b.switch_to_window(editor)
+    # A single gap over five seconds is idle time, not reading time.
+    for seconds in range(14, 45, 5):
+        w.reach(CLOCK + timedelta(seconds=seconds))
+    w.b.switch_to_window(article)
+    until(lambda: 'does not block this page' in w.text('.leechblock-alert-text'), 'accounting-only warning missing')
+    w.b.execute_script("document.title='News'")
+    until(lambda: 'will block access soon' in w.text('.leechblock-alert-text'), 'changed title kept its old warning')
+    w.b.close()
+    w.b.switch_to_window(editor)
+    print('PASS live accounting and blocking warnings on the same Firefox document.', flush=True)
+
+    receiver = w.tab(source)
+    assert w.text('#lbBlockedSet') == 'Break'
+    w.b.switch_to_window(editor)
+    w.clock(CLOCK + timedelta(minutes=1))
+    w.b.switch_to_window(receiver)
+    until(lambda: w.b.get_url() == destination and w.text('#lbBlockedSet') == 'Reading break',
+          'fragment redirect did not populate the existing custom page')
+    assert w.text('#lbBlockedURL') == source
+    w.b.switch_to_window(editor)
+    w.clock(CLOCK + timedelta(minutes=2))
+    w.b.switch_to_window(receiver)
+    until(lambda: w.b.get_url() == source, 'fragment retry did not return to the source')
+    assert Media.navigation_requests.count('/navigation/lb-custom') == 1, Media.navigation_requests
+    print('PASS fragment-only custom page receives the block and returns on retry without a new document.', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firefox', required=True)
@@ -134,6 +182,7 @@ def main():
             w = Walk(browser, None)
             w.install(xpi)
             localized_gates(w, server.server_port)
+            advanced_pages(w, server.server_port)
         finally:
             browser.cleanup()
             server.shutdown()
