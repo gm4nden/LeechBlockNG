@@ -666,10 +666,13 @@ function matchesWebsiteMediaSource(media, key) {
 	const current = media.currentSrc;
 	if (current && media.readyState >= HTMLMediaElement.HAVE_METADATA) return mediaSourceKey(current) === key;
 	const sources = media.querySelectorAll(MEDIA_SOURCES);
+	// Firefox's standalone media document sets currentSrc directly, even
+	// before metadata arrives. There is no src attribute or <source> list.
+	if (!sources.length) return current ? mediaSourceKey(current) === key : undefined;
 	for (const source of sources) {
 		if (mediaSourceKey(source.src) === key) return null;
 	}
-	return sources.length || current ? false : undefined;
+	return false;
 }
 
 function watchWebsiteMediaSource(media) {
@@ -741,10 +744,11 @@ function restoreWebsiteMedia(message) {
 	}
 	function discard(target) {
 		if (target.seek) target.media.removeEventListener("loadedmetadata", target.seek);
+		target.releaseRange?.();
 		targets.delete(target);
 	}
 	function complete(target) {
-		if (!target.seek && !target.playing && !target.retry) targets.delete(target);
+		if (!target.seek && !target.releaseRange && !target.playing && !target.retry) targets.delete(target);
 	}
 	function getMedia(target, watch) {
 		const media = findWebsiteMedia(target, watch);
@@ -758,6 +762,41 @@ function restoreWebsiteMedia(message) {
 		discard(target);
 		updateButton();
 		return false;
+	}
+	function seek(target) {
+		const {media, entry:{seconds}} = target;
+		// Without byte ranges Firefox can report metadata while only the first
+		// part is seekable. Assigning currentTime then clamps it to that prefix.
+		const canReach = () => {
+			const ranges = media.seekable;
+			return ranges.length && ranges.end(ranges.length - 1) >= seconds;
+		};
+		const partial = seconds > 0 && Number.isFinite(media.duration) && seconds < media.duration && !canReach();
+		if (partial && waiting) {
+			// The range can grow after the last progress and canplaythrough
+			// events. Check only this pending seek until the handoff expires.
+			const finish = () => {
+				target.releaseRange();
+				complete(target);
+				updateButton();
+			};
+			const check = setInterval(() => {
+				if (!stillSelected(target)) return;
+				if (media.seeking || media.currentTime > 1) return finish();
+				if (!canReach()) return;
+				media.currentTime = seconds;
+				finish();
+			}, 150);
+			target.releaseRange = () => {
+				clearInterval(check);
+				media.removeEventListener("seeking", finish);
+				target.releaseRange = null;
+			};
+			media.addEventListener("seeking", finish);
+			media.preload = "auto";
+			return;
+		}
+		try { media.currentTime = seconds; } catch { /* Non-seekable streams. */ }
 	}
 	function play(target, fromButton) {
 		target.playing = true;
@@ -823,21 +862,18 @@ function restoreWebsiteMedia(message) {
 				if (!source) continue;
 				target.media = media;
 				target.source = source;
-				const seek = () => {
-					try { media.currentTime = target.entry.seconds; } catch { /* Non-seekable streams. */ }
-				};
-				if (media.readyState >= HTMLMediaElement.HAVE_METADATA) seek();
+				if (media.readyState >= HTMLMediaElement.HAVE_METADATA) seek(target);
 				else {
 					// A preload=none player won't emit loadedmetadata on its own.
 					target.seek = () => {
 						if (!stillSelected(target)) return;
 						target.seek = null;
-						seek();
+						seek(target);
 						complete(target);
 						updateButton();
 					};
 					media.addEventListener("loadedmetadata", target.seek, {once:true, signal:controller.signal});
-					media.preload = "metadata";
+					if (media.preload === "none") media.preload = "metadata";
 				}
 				if (target.entry.playing) play(target, fromButton);
 				else {
@@ -854,12 +890,17 @@ function restoreWebsiteMedia(message) {
 	}
 	const timer = setTimeout(() => {
 		waiting = false;
+		for (const target of targets) if (target.releaseRange) {
+			target.releaseRange();
+			complete(target);
+		}
 		refresh();
 	}, 30000);
 	gMediaRestore = () => {
 		controller.abort();
 		for (const stop of watchers.values()) stop();
 		watchers.clear();
+		for (const target of targets) target.releaseRange?.();
 		targets.clear();
 		clearTimeout(timer);
 		clearInterval(routeCheck);

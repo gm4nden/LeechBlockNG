@@ -2634,7 +2634,19 @@ function buildEngine(config, {start, startElapsed, seeds = {}, checkpoint, onEve
     if (browserTabs) observeBrowserVisits(browserTabs);
     else pruneVisits();
     attachVisits();
-    for (const site of changed) updateActivity(site);
+    for (const site of changed) {
+      const wasVisiting = site.visiting;
+      updateActivity(site);
+      // Undo Close Tab restores per-tab claims. Invalidate those against the
+      // outstanding debt when the visit ends, not when the visible wait goes
+      // away (a pending title can keep the visit alive). A closing window
+      // can instead be restored as a live session.
+      if (wasVisiting && !site.visiting && site.repeatContinueKey && site.repeatObligations.size &&
+          !actions.some(action => action.site === site.id && action.windowClosing)) {
+        for (const id of site.repeatObligations.keys()) site.repeatObligations.set(id,newRepeatObligation(site));
+        onRepeatObligationChange?.();
+      }
+    }
     settleAll(restoredContinues);
     if (onEvent) emit(`Visit: ${actions[0]?.type ?? 'activity'}`);
   }

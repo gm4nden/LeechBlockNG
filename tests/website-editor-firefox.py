@@ -455,6 +455,108 @@ def editor_cases(w):
     print('PASS blank independent wait stays invalid across draft reload; a real duration saves independently.', flush=True)
 
 
+def creation_windows(w):
+    w.settings()
+    start = CLOCK
+    days = list(range(7))
+    windows = [dict(days=days, start='10:00', end='10:06'), dict(days=days, start='10:10', end='11:00')]
+    name = '#dialog-body input[required]'
+    pattern = '#dialog-body input[placeholder="example.org"]'
+    member = '#dialog-body input[value="reading"]'
+
+    def configure(surface):
+        w.clock(start)
+
+        def setup(config):
+            if not any(site['id']=='reading' for site in config['sites']):
+                config['sites'].append(dict(id='reading', name='Reading', basis='focused', patterns=['reading.example'], exceptions=[]))
+            config['protection'] = dict(enabled=True, surfaces=[surface], windows=windows)
+
+        revision = w.commit(setup)['workspace']['revision']
+        until(lambda: 'Loaded the latest settings' in w.text('#notice'), 'editing window setup did not load')
+        return revision
+
+    def open_dialog(action, title):
+        w.button(action)
+        assert w.css('#confirm').is_displayed() and w.text('#dialog-title')==title
+
+    def move(hour, minute, label, *, next_day=False):
+        w.clock((start+timedelta(days=next_day)).replace(hour=hour, minute=minute))
+        until(lambda: label in w.text('#window-status'), f'editing window did not become {label}')
+
+    for surface, action, title, prefix in [
+        ('sites', '+ Add website', 'Add a website', 'New website'),
+        ('groups', '+ Add pool', 'Add a shared allowance', 'New pool'),
+    ]:
+        for protected in ('general', surface):
+            revision = configure(protected)
+            open_dialog(action, title)
+            w.css(name).send_keys(prefix)
+            if surface=='sites':
+                fill(w, pattern, f'{protected}.example')
+            else:
+                w.click(member)
+
+            def assert_pending():
+                assert w.css('#confirm').is_displayed(), f'{title} closed at the editing boundary'
+                assert w.css(name).get_property('value')==prefix
+                if surface=='sites':
+                    assert w.css(pattern).get_property('value')==f'{protected}.example'
+                else:
+                    assert w.css(member).is_selected()
+                assert not w.css('#draft-bar').is_displayed(), 'creating an item without confirmation changed the draft'
+
+            move(10, 6, 'Locked')
+            assert_pending()
+            if protected==surface:
+                assert not w.css('#dialog-accept').is_enabled()
+                assert 'protected now' in w.text('#dialog-body .field-error')
+                move(10, 10, 'Editing open')
+                assert_pending()
+            assert w.css('#dialog-accept').is_enabled()
+            w.css(name).send_keys(Keys.END, ' '+protected)
+            w.click('#dialog-accept')
+            finished = f'{prefix} {protected}'
+            until(lambda: w.text('#view-title')==finished, 'creation inputs were not applied to the draft')
+            assert w.op('status')['revision']==revision, 'creating an item saved without review'
+            if protected==surface:
+                move(11, 0, 'Locked')
+                assert not w.css('#save').is_enabled()
+                move(10, 10, 'Editing open', next_day=True)
+            config = save(w, revision+1)
+            if surface=='sites':
+                assert next(s for s in config['sites'] if s['name']==finished)['patterns']==[f'{protected}.example']
+            else:
+                assert next(r for r in config['rules'] if r['name']==finished)['members']==['reading']
+            start += timedelta(days=2)
+
+    revision = configure('general')
+    nav(w, 'General settings')
+    open_dialog('Upload saved settings', 'Upload saved settings to browser sync?')
+    move(10, 6, 'Locked')
+    assert not w.css('#confirm').is_displayed(), 'stale sync approval was retained'
+    assert w.op('status')['revision']==revision
+
+    move(10, 10, 'Editing open')
+    open_dialog('+ Add pool', 'Add a shared allowance')
+    fill(w, name, 'Pending selection')
+    w.click(member)
+    w.commit(lambda c: next(s for s in c['sites'] if s['id']=='reading').update(name='Renamed reading'))
+    until(lambda: 'Reopen' in w.text('#dialog-body .field-error'), 'stale pool choices did not require a new review')
+    assert not w.css('#dialog-accept').is_enabled()
+    assert w.css(member).is_selected() and w.css(name).get_property('value')=='Pending selection'
+    w.click('#confirm [value=cancel]')
+    until(lambda: not w.css('#confirm').is_displayed(), 'pool creation did not cancel')
+    assert not w.css('#draft-bar').is_displayed()
+
+    open_dialog('+ Add pool', 'Add a shared allowance')
+    fill(w, name, 'Private pending input')
+    w.commit(lambda c: c['protection'].update(accessMode='code'))
+    until(lambda: w.text('#view-title')=='Settings locked' and not w.css('#confirm').is_displayed()
+          and not w.b.find_elements(By.CSS_SELECTOR, '#dialog-body input'), 'access lock did not clear the open editor')
+    print('PASS creation inputs survive editing windows without committing, and stale approvals and protected settings stay unavailable.', flush=True)
+
+
 def classic_after_website_import(w):
     w.settings()
     source = json.loads(w.op('export', includePasswords=True))
@@ -1205,6 +1307,7 @@ def main():
     cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'classic-after-import': classic_after_website_import, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files, 'advanced-preview': advanced_preview, 'history-preview': history_preview, 'history-password': history_password}
     cases['sync-password']=sync_password_cases
     cases['deleted-advanced']=deleted_advanced
+    cases['creation-windows']=creation_windows
     parser.add_argument('--case', choices=[*cases, 'both', 'all'], default='all')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:

@@ -21,7 +21,7 @@
 .ed-choice:has(input:checked) > span > span { font-weight: 600; }
 .ed-choice:has(input:disabled) { cursor: default; }
 .ed-rule { border-bottom: 1px solid var(--line); }
-.ed-rule-line { display: grid; grid-template-columns: minmax(0,1fr) 10.5rem 5.5rem; align-items: center; gap: .45rem 1.25rem; padding: .95rem 0; }
+.ed-rule-line { display: grid; grid-template-columns: minmax(0,1fr) max-content 5.5rem; align-items: center; gap: .45rem 1.25rem; padding: .95rem 0; }
 #content:has(.ed-site-rules) { padding: 0; border: 0; background: none; box-shadow: none; }
 .ed-site-rules { container-type: inline-size; border-block: 1px solid var(--control); }
 .ed-site-rules .ed-section-heading { padding: .5rem .9rem; background: var(--hover); font-size: .9rem; }
@@ -83,7 +83,7 @@
 .ed-value input:focus-visible:not([aria-invalid=true]) { outline: none; }
 .ed-value:has(input[aria-invalid=true]) { border-style: dashed; }
 .ed-value input::-webkit-inner-spin-button, .ed-value input::-webkit-outer-spin-button { appearance: none; }
-.ed-unit { font-size: .8rem; color: var(--muted); }
+.ed-unit { white-space: nowrap; font-size: .8rem; color: var(--muted); }
 .ed-range { font-size: .75rem; }
 .ed-numeric-field:not(:focus-within):not(:has([aria-invalid=true])) > .ed-range { display: none; }
 .ed-numeric-field:focus-within:not(:has([aria-invalid=true])) > .ed-range { position: absolute; inset: auto auto calc(100% + .2rem) 0; z-index: 1; grid-column: auto; padding: .15rem .45rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--surface); pointer-events: none; white-space: nowrap; }

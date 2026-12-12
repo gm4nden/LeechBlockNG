@@ -331,7 +331,7 @@ function earlierDelayPolicy(options, set) {
   if (active && !(warning > 0 && (times !== ALL_DAY || !days.every(Boolean)))) return null;
   return JSON.stringify([active,warning,options.warnImmediate,times,days]);
 }
-function projection(options, set, timedata, now, previousDelays = false) {
+function projection(options, set, timedata, now, {previousDelays,installed} = {}) {
   const get = key => options[`${key}${set}`];
   const tokens = get('sites').trim().split(/\s+/).filter(token => token && !token.startsWith('#'));
   const patterns = [...new Set(tokens.filter(token => !/^[+>~]/.test(token)))];
@@ -346,7 +346,10 @@ function projection(options, set, timedata, now, previousDelays = false) {
   const block = /^(?:\w+\/)?blocked\.html\?\$S&\$U$/.test(get('blockURL'));
   if (PAGE_FLAGS.some(get)) return reason('Explicit settings or Firefox-page protection is edited through advanced options.');
   if (timedata?.[2] < 0) return reason('The usage counter is explicitly suspended; edit it through advanced options.');
-  if (timedata?.[4] > now / 1000 + Number(options.clockOffset) * 60 || timedata?.[8] > now / 1000 + Number(options.clockOffset) * 60) return reason('An active lockdown or minimum block is preserved with its original counter.');
+  // An installed Website rule already owns its live lockdown by timer ID.
+  // The Advanced form mirrors that deadline; it is not an ownership change.
+  const clock = now / 1000 + Number(options.clockOffset) * 60;
+  if ((!installed && timedata?.[4] > clock) || timedata?.[8] > clock) return reason('An active lockdown or minimum block is preserved with its original counter.');
   if (!tokens.length && !get('regexpBlock') && !get('sitesURL') && !get('blockRE') && !get('referRE')) {
     if (named || times || hasLimit) return reason('No website targets: retained as an incomplete legacy set; its name or schedule does not enable protection.');
     return {name,empty:true};
@@ -722,6 +725,7 @@ function projectLegacy(input, {source,now,previous,restored,missingPasswords}, s
   // Classic saves. Their archive supplies the original delay policy to the
   // native evaluator, without replacing any website-authored values.
   const old = previousConfig(previous), grandfathered = new Map(), classic = new Map(), tombstones = new Set();
+  let present;
   if (source === 'profile' && old?.legacy?.options) {
     for (const rule of old.rules) {
       if (!rule.legacySet) continue;
@@ -729,7 +733,7 @@ function projectLegacy(input, {source,now,previous,restored,missingPasswords}, s
       if (policy !== null) grandfathered.set(rule.id,policy);
     }
     for (const set of old.legacy.sets ?? []) classic.set(old.legacy.options[`timerId${set}`].toLowerCase(),set);
-    const present = new Set(old.rules.map(rule=>rule.id));
+    present = new Set(old.rules.map(rule=>rule.id));
     for (const set of old.legacy.converted ?? []) {
       const id=legacyRuleId(old.legacy.options[`timerId${set}`]);
       if (!present.has(id)) tombstones.add(id);
@@ -745,7 +749,7 @@ function projectLegacy(input, {source,now,previous,restored,missingPasswords}, s
     if (tombstones.has(legacyRuleId(timer))) { deleted.push(set); continue; }
     const oldPolicy = grandfathered.get(`legacy-rule-${timer}`);
     const previousDelay = savedConvertedSets?.has(set) || oldPolicy !== undefined && oldPolicy === earlierDelayPolicy(options,set);
-    const candidate = projection(options,set,data,now,previousDelay);
+    const candidate = projection(options,set,data,now,{previousDelays:previousDelay,installed:present?.has(legacyRuleId(timer))});
     if (candidate.empty) continue;
     meaningful.push(set);
     if (savedConvertedSets?.has(set) && !candidate.reason) inferred.push(candidate);

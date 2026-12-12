@@ -1,6 +1,6 @@
-import {changes,withCurrentAccess,classicClosedPeriods,classicSetName,missingClassicPasswords,withReplacementPasswords} from '../prototype/workspace.mjs';
+import {changes,withCurrentAccess,classicClosedPeriods,classicSetName,missingClassicPasswords,withReplacementPasswords,windowState} from '../prototype/workspace.mjs';
 import {migrateLegacy,parseImport,exportSettings,validateConfig,validateClassicZeroLimits} from './migration.mjs';
-import {createRepository} from './repository.mjs';
+import {createRepository,localSecond} from './repository.mjs';
 import {createSyncTransfer} from './sync.mjs';
 import {createEnforcement} from './enforcement.mjs';
 import {compileSchedule,DAY,MINUTE} from '../prototype/simulation-time.mjs';
@@ -314,10 +314,10 @@ function classicDraft(current,previous,raw,compile,now) {
   // never a source of counters, even if a caller includes it in raw options.
   const input=Object.fromEntries(Object.entries(raw).filter(([key])=>!/^timedata\d+$/.test(key)));
   validateClassicZeroLimits(previous,input);
-  for(const key of ['sync','autoExportSync']) {
+  // The Advanced form has no Sync or last-used Lockdown duration inputs.
+  // Preserve the saved values, not the physical Sync switch (always off).
+  for(const key of ['sync','autoExportSync','lockdownHours','lockdownMins']) {
     if(!(key in input)) {
-      // Physical Classic options turn sync off; keep the historical archive
-      // instead of changing General settings from absent form controls.
       const archived=current.legacy?.options ?? previous;
       if(key in archived) input[key]=archived[key];
       else if(key in previous) input[key]=previous[key];
@@ -338,7 +338,7 @@ function classicDraft(current,previous,raw,compile,now) {
     const set=/^Block set (\d+) \(/.exec(notice)?.[1];
     return !set || draft.legacy.sets.includes(Number(set));
   });
-  return {draft,losses,notices:[...notices,...losses]};
+  return {draft,losses,notices:[...notices,...losses],classicBefore:before.config.legacy.options};
 }
 
 export {classicDraft};
@@ -486,10 +486,11 @@ export async function connectWebsite(browser,classic) {
     let plan=planFor(raw);
     if(inspect) return {notices:[...plan.losses,...repo.inspect(actor,plan.draft).notices]};
     const reviewLosses=()=>{if(plan.losses.length && !allowLossy) throw Error(plan.losses.join('\n')+'\nConfirm this conversion before saving.');};
+    const plannedChanges=()=>changes(repo.config(),plan.draft,{classicBefore:plan.classicBefore});
     reviewLosses();
     if(refreshHosted) {
       const pending=classic.prepareHosted?.(plan.draft.legacy.options,sets=>repo.authorize(actor,[
-        ...changes(repo.config(),plan.draft),...sets.map(n=>({entity:'legacy',id:String(n),surfaces:['sites','groups']}))
+        ...plannedChanges(),...sets.map(n=>({entity:'legacy',id:String(n),surfaces:['sites','groups']}))
       ]),refreshIds);
       if(pending) {
         const patch=await pending;
@@ -497,11 +498,11 @@ export async function connectWebsite(browser,classic) {
         repo.denyAccess(actor);
         plan=planFor({...raw,...patch});
         reviewLosses();
-        if(!changes(repo.config(),plan.draft).length) return true; // Downloaded list is already current.
+        if(!plannedChanges().length) return true; // Downloaded list is already current.
       }
     }
-    const {draft,notices}=plan;
-    return repo.commit({actor,base,draft,notices,allowLossy});
+    const {draft,notices,classicBefore}=plan;
+    return repo.commit({actor,base,draft,notices,allowLossy,classicBefore});
   }
   // A menu can outlive a reorder. Use the timer identity instead of the
   // slot number; "/" separates these targets from authored website IDs.
@@ -540,14 +541,26 @@ export async function connectWebsite(browser,classic) {
     }
     if(msg.op==='toolbar-status' && /\/popup\.html$/.test(page)) return {label:repo.status(null).label};
     if(msg.op==='statistics' && page===root+'stats.html') return live.statisticsView();
-    if(msg.op==='classic-read' && page===advanced) {
+    if((msg.op==='classic-read' || msg.op==='classic-locks') && page===advanced) {
       repo.denyAccess(actor);
-      const current=repo.config(),now=Date.now(),options=classic.options(),policy=classic.policy?.(current,now);
+      const current=repo.config(),now=Date.now(),policy=classic.policy?.(current,now);
+      // Advanced set fields affect both website and shared rules. Refresh
+      // this small projection without reading passwords or resetting drafts.
+      const scheduled=windowState(current.protection,localSecond(now)).open ? [] : current.protection.surfaces;
+      const locks={base:repo.revision(),lockedSets:[...policy?.lockedSets ?? []],
+        setsProtected:scheduled.includes('sites') || scheduled.includes('groups'),
+        generalLocked:!!policy?.generalLocked || scheduled.includes('general')};
+      if(msg.op==='classic-locks') return locks;
+      const options=classic.options();
       const cutoff=now/1000+Number(options.clockOffset || 0)*60,activeLockdownSets=[];
       const owners=new Set(current.rules.map(rule=>rule.legacySet));
       const deletedTimerIds=(current.legacy?.converted ?? []).filter(n=>!owners.has(n))
         .map(n=>current.legacy.options['timerId'+n].toLowerCase());
-      for(let n=1;n<=+options.numSets;n++) if(options['timedata'+n]?.[4]>cutoff) activeLockdownSets.push(n);
+      let watchLocks=current.protection.enabled;
+      for(let n=1;n<=+options.numSets;n++) {
+        if(options['timedata'+n]?.[4]>cutoff) activeLockdownSets.push(n);
+        if(options['prevOpts'+n] || options['prevGenOpts'+n]) watchLocks=true;
+      }
       const authoredOptions={};
       if(classic.authoredOptions && Object.keys(classic.managedOptions ?? {}).length) {
         const saved=classic.authoredOptions(current);
@@ -555,7 +568,7 @@ export async function connectWebsite(browser,classic) {
           if(!/^(?:timedata\d+|oret|orlps|orlc|sync|autoExportSync)$/.test(key) && !same(value,saved[key])) authoredOptions[key]=saved[key] ?? null;
         }
       }
-      return {base:repo.revision(),options,authoredOptions,lockedSets:[...policy?.lockedSets ?? []],generalLocked:!!policy?.generalLocked,activeLockdownSets,deletedTimerIds};
+      return {...locks,watchLocks,options,authoredOptions,activeLockdownSets,deletedTimerIds};
     }
     if((msg.op==='classic-save' || msg.op==='classic-plan') && page===advanced) return classicSave(actor,msg.base,msg.options,{inspect:msg.op==='classic-plan',allowLossy:msg.allowLossy===true,refreshHosted:true,refreshIds:msg.refreshIds});
     if(msg.op==='classic-import' && page===advanced) {

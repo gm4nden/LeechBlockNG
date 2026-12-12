@@ -1113,7 +1113,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
             ...(repeatContinue && {repeatContinue})});
         } else if (changed(before,p)) actions.push({type:'activity',site:site.id,tab:tab.id,...p});
       }
-      for (const id of prior.keys()) if (!next.has(id)) actions.push({type:'close',site:site.id,tab:id});
+      for (const [id,previous] of prior) if (!next.has(id))
+        actions.push({type:'close',site:site.id,tab:id,windowClosing:previous.windowClosing});
       desired.set(site.id,matched);
       tracked.set(site.id,next);
     }
@@ -1240,7 +1241,9 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       const to = canonicalURL(url), order = ++observationOrder;
       if (tab.departure) return false;
       try {
-        await browser.tabs.update(tab.id,{url});
+        // A completed gate is not a destination. Back must not replay a
+        // previous interruption and its captured playback position.
+        await browser.tabs.update(tab.id,departure.handoff ? {url,loadReplace:true} : {url});
         browserVersion++;
         tab.navigationOrder = order;
         tab.departure = {...departure,to,startedAt:monotonicClock()};
@@ -1254,7 +1257,10 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       const from = tab.url;
       const interrupted = !tab.gate && gate.url === from &&
         !(tab.ownCommit === from && tab.nextNavigation !== from) ? from : null;
-      await browser.tabs.update(tab.id, {url});
+      // Replace the interrupted web page in place on both legs. Keep the
+      // original history entry for local files: Back is how users reopen them.
+      const replace = gate.url === from && /^https?:/i.test(from);
+      await browser.tabs.update(tab.id,replace ? {url,loadReplace:true} : {url});
       browserVersion++;
       // Firefox can queue snapshots of the old document while tabs.update
       // is pending. They predate this navigation even if processed after it.
@@ -2517,7 +2523,15 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         });
         queueScan(true);
       });
-      listener(browser.tabs.onRemoved, id => event(() => records.delete(id)));
+      listener(browser.tabs.onRemoved, (id,info) => event(() => {
+        // Carry the removal reason through the same atomic observation as
+        // other tabs leaving or joining a site.
+        if (info.isWindowClosing) for (const prior of observed.values()) {
+          const previous = prior.get(id);
+          if (previous) previous.windowClosing = true;
+        }
+        records.delete(id);
+      }));
       const topologyChanged = (tabId,replacedTabId,mutate) => {
         const order = ++observationOrder;
         if (!hasScanned) {

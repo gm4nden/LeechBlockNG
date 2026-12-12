@@ -664,11 +664,11 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     }
     if(retired!==record.retired) record={...record,retired};
   }
-  async function commit({actor,base,draft,allowLossy=false,notices,imported=false}) {
+  async function commit({actor,base,draft,allowLossy=false,notices,imported=false,classicBefore}) {
     return serial(async()=>{
       if(base!==revision()) fail('A newer version was saved. Review the latest settings before saving your draft.');
       validateCandidate(draft); checkDraft(draft, config());
-      const previous=config(),diff=changes(previous,draft);
+      const previous=config(),diff=changes(previous,draft,{classicBefore});
       if(!diff.length) fail('Nothing to save.');
       // An unreachable saved schedule may be repaired outside its native
       // window, but never alongside other changes or a challenge change.

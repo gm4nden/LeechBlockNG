@@ -161,7 +161,7 @@ function show(item, key, config) {
 	}
 	return Array.isArray(value) ? value.join(', ') || 'None' : String(value);
 }
-export function changes(old, draft) {
+export function changes(old, draft, {classicBefore} = {}) {
 	const out = [];
 	const compare = (before, after, title, surfaces, entity, id) => {
 		const add = text => out.push({surfaces, entity, id, text});
@@ -196,13 +196,26 @@ export function changes(old, draft) {
 	// Include classic settings in authorization and history, but never stringify
 	// opaque definitions or credentials into a version summary.
 	if (!same(old.legacy,draft.legacy)) {
-		const a=old.legacy?.options ?? {}, b=draft.legacy?.options ?? {};
+		// Only an Advanced save supplies the background's numbered form
+		// baseline. The first save can archive already-installed defaults
+		// and timer identities without changing their settings.
+		const saved=old.legacy?.options, initializing=classicBefore && !saved?.numSets;
+		const a=(initializing ? classicBefore : saved) ?? {}, b=draft.legacy?.options ?? {};
 		for (const k of new Set([...Object.keys(a),...Object.keys(b)])) if (!same(a[k],b[k])) {
 			const set=/(\d+)$/.exec(k)?.[1];
 			out.push({surfaces:set?['sites','groups']:['general'],entity:'legacy',id:set ?? null,text:set?`Classic block set ${set}: ${k.slice(0,-set.length)} changed`:`Classic general setting: ${k} changed`});
 		}
-		if (!same(old.legacy?.order,draft.legacy?.order) || !same(old.legacy?.sets,draft.legacy?.sets))
-			out.push({surfaces:['sites','groups','general'],entity:'legacy',id:null,text:'Changed classic block set ordering or enforcement'});
+		if (!classicBefore) {
+			if (!same(old.legacy?.order,draft.legacy?.order) || !same(old.legacy?.sets,draft.legacy?.sets))
+				out.push({surfaces:['sites','groups','general'],entity:'legacy',id:null,text:'Changed classic block set ordering or enforcement'});
+		} else if (!same(old.legacy?.sets,draft.legacy?.sets)) {
+			// Advanced derives order from the numbered timer IDs compared
+			// above. Changing a set's enforcement mode affects that set,
+			// not General or a different, protected slot.
+			const prior=new Set(old.legacy?.sets), next=new Set(draft.legacy?.sets);
+			for (const set of new Set([...prior,...next])) if (prior.has(set)!==next.has(set))
+				out.push({surfaces:['sites','groups'],entity:'legacy',id:String(set),text:`Classic block set ${set}: enforcement changed`});
+		}
 	}
 	return out;
 }

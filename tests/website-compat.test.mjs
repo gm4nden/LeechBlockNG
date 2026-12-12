@@ -150,6 +150,99 @@ test(`a protected block set ${generalLocked?'also locks':'does not lock'} Genera
   assert.equal(outcome(p,1),'blocked');
 });
 
+test('a blocking set can protect itself and General without preventing a different set from switching to Close Tab',async t=>{
+  clock(t);
+  const p=await launch(t,{numSets:'2',timerId1:timerIds[0],timerId2:timerIds[1],
+    sites1:'protected.example',times1:'0000-2400',activeBlock1:true,days1:dayNames,prevOpts1:true,prevGenOpts1:true,
+    sites2:'limits.example',times2:'0000-2400',activeBlock2:true,days2:dayNames},[]);
+  assert.deepEqual(p.api.repo.config().legacy.converted,[2]);
+  await assert.rejects(p.classicSave({closeTab2:true,prevOpts1:false}),/protect/i);
+  await assert.rejects(p.classicSave({closeTab2:true,theme:'dark'}),/protect/i);
+  await p.classicSave({closeTab2:true});
+  await p.visit();
+  assert.equal(outcome(p,1),'closed');
+  await p.visit({...tab(2),url:'https://protected.example/'});
+  assert.equal(outcome(p,2),'blocked');
+  await assert.rejects(p.classicSave({theme:'dark'}),/protect/i);
+});
+
+function protectAdvancedSurface(p,surface) {
+  const protection={enabled:true,surfaces:[surface],windows:[{days:[(new Date(date).getDay()+1)%7],start:'10:00',end:'11:00'}]};
+  return editorOp(p,'commit',{base:p.api.repo.revision(),draft:{...p.api.repo.config(),protection}});
+}
+
+test('an Advanced theme change during lockdown keeps the protected Website rule and exact expiry',async t=>{
+  const time=clock(t);
+  const p=await launch(t,{numSets:'1',timerId1:timerIds[0],sites1:'limits.example',
+    limitMins1:'40',limitPeriod1:'3600',activeBlock1:true,days1:dayNames,timedata1:usage(1200,600,0,0)});
+  const before=p.api.repo.config().rules[0],until=time.now()+60_000;
+  await protectAdvancedSurface(p,'sites');
+  await p.send({type:'lockdown',set:1,until},'lockdown.html');
+  await p.flush();
+  assert.equal(outcome(p,1),'blocked');
+  await assert.rejects(p.classicSave({theme:'dark',disable1:true}),/Locked/);
+  await p.classicSave({theme:'dark'});
+  assert.deepEqual(p.api.repo.config().rules,[before]);
+  assert.equal((await p.readOptions()).theme,'dark');
+  assert.equal(p.api.live.checkpoint().lockdowns[before.id],until);
+  assert.equal(p.api.live.checkpoint().budgets[before.id].spent,600_000);
+  await p.elapse(59,time);
+  assert.equal(outcome(p,1),'blocked');
+  await p.elapse(1,time);
+  assert.equal(outcome(p,1),'allowed');
+});
+
+test('scheduled General protection permits naming an unused Advanced slot but not access control or import',async t=>{
+  clock(t);
+  const p=await launch(t,{numSets:'2',timerId1:timerIds[0],timerId2:timerIds[1],setName1:'Existing set'},[]);
+  await protectAdvancedSurface(p,'general');
+  await assert.rejects(p.classicSave({oa:'1',password:'new settings challenge'}),/Locked/);
+  const preview=await editorOp(p,'inspect-import',{text:JSON.stringify({numSets:'2',setName2:'Imported set'})});
+  await assert.rejects(editorOp(p,'accept-import',{candidate:preview.candidate}),/Locked/);
+  await p.classicSave({setName2:'New set'});
+  const options=await p.readOptions();
+  assert.equal(options.setName2,'New set');
+  assert.equal(options.oa,'0');
+});
+
+for(const surface of ['sites','groups']) test(`scheduled ${surface} protection permits the first Advanced General edit but not changing empty slot identities`,async t=>{
+  clock(t);
+  const p=await launch(t,{},[]);
+  await protectAdvancedSurface(p,surface);
+  const form=await p.readOptions(),{timerId1,timerId2}=form;
+  await assert.rejects(p.classicSave({timerMaxHours:'8',timerId1:timerId2,timerId2:timerId1}),/Locked/);
+  await assert.rejects(p.classicSave({timerMaxHours:'8',setName1:'Protected set'}),/Locked/);
+  const identities=Object.fromEntries(Object.entries(form).filter(([key])=>/^timerId\d+$/.test(key)));
+  const preview=await editorOp(p,'inspect-import',{text:JSON.stringify({numSets:form.numSets,...identities,timerMaxHours:'8'})});
+  await assert.rejects(editorOp(p,'accept-import',{candidate:preview.candidate}),/Locked/);
+  await p.classicSave({timerMaxHours:'8'});
+  const options=await p.readOptions();
+  assert.equal(options.timerMaxHours,'8');
+  assert.equal(options.timerId1,timerId1);
+  assert.equal(options.timerId2,timerId2);
+  assert.equal(options.setName1,'');
+});
+
+test('scheduled General protection permits creating the first Advanced restriction, while set protection prevents reordering it',async t=>{
+  clock(t);
+  const p=await launch(t,{},[]);
+  await protectAdvancedSurface(p,'general');
+  const sites1='limits.example',blockRE1=p.context.getRegExpSites(sites1,false).block;
+  const restriction={sites1,blockRE1,times1:'0000-2400',days1:dayNames,activeBlock1:true};
+  await assert.rejects(p.classicSave({...restriction,oa:'1',password:'new settings challenge'}),/Locked/);
+  await p.classicSave(restriction);
+  await p.visit();
+  assert.equal(outcome(p,1),'blocked');
+  await protectAdvancedSurface(p,'groups');
+  const options=await p.readOptions();
+  const swap=Object.fromEntries(Object.keys(options).flatMap(key=>{
+    const slot=/^(.+)([12])$/.exec(key);
+    return slot?[[key,options[slot[1]+(slot[2]==='1'?2:1)]]]:[];
+  }));
+  await assert.rejects(p.classicSave(swap),/Locked/);
+  assert.equal((await p.readOptions()).sites1,sites1);
+});
+
 test('a commit that wakes Firefox arms only the newly navigated matching tab',async t=>{
   clock(t);
   const saved={numSets:'1',sites1:'limits.example',times1:'0000-2400',days1:dayNames,activeBlock1:false};

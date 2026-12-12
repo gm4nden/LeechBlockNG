@@ -19,7 +19,7 @@ let syncAction = live && ['#review-sync','#upload-sync'].includes(location.hash)
 const request = (op, fields = {}) => browser.runtime.sendMessage({type:'website-settings',op,...fields});
 let liveChallenge, liveReadReason, liveLabel, liveProtectionRecovery, liveNotices = [], liveSnapshot, liveLockedSurfaces = new Set(), liveLockedSites = new Set(), connectionError = '', refreshing = false, liveEpoch = 0, preparingSave = false, liveBusy = false;
 let managedOptions={}, managedSets=[], managedRevision;
-let updateViewClock, heldDraft, domainReview, credentialWrites=0;
+let updateViewClock, heldDraft, editorReview, credentialWrites=0;
 let store, workspace, draft, base, clock = live ? 0 : initialClock, route = live ? {type:'site',id:null,view:'Rules'} : {type:'site',id:'youtube',view:'Rules'}, saving = false, navKey;
 let bus, unlockedWith = null, lockedRuleIds = new Set();
 let importId=null, liveImportApproval=null, importReviewing=false;
@@ -125,7 +125,7 @@ function setClock(next) { clock=next; unlockedWith=null; render(); message(`${$(
 function render() {
 	updateViewClock=null;
 	const gated=challengeLocked();
-	if(gated && domainReview && $('confirm').open) $('confirm').close('cancel');
+	if(gated && editorReview && $('confirm').open) $('confirm').close('cancel');
 	$('sidebar').closest('aside').hidden=gated;
 	if(gated) {
 		clockRefresh(); navKey=null;
@@ -136,7 +136,7 @@ function render() {
 		return;
 	}
 	refreshRuleLocks();
-	domainReview?.();
+	editorReview?.();
 	const savedWindow=clockRefresh();
 	const effective=installed(draft), savedEffective=installed(saved());
 	let site = (route.type==='advanced' ? advancedSites(effective) : draft.sites).find(s => s.id === route.id), group = editableGroups(draft,effective).find(r => r.id === route.id);
@@ -228,7 +228,7 @@ function applyLiveLoad(reply) {
 	}
 }
 function cancelReview() {
-	if($('confirm').open && (!domainReview || challengeLocked())) $('confirm').close('cancel');
+	if($('confirm').open && (!editorReview || challengeLocked())) $('confirm').close('cancel');
 }
 async function executeLive(op,fields) {
 	if(liveBusy || saving) return false;
@@ -290,14 +290,14 @@ async function refreshLive() {
 			message('Editing permissions changed. Your draft is retained; nothing auto-applies.');
 		} else {
 			clockRefresh();
-			if(hadError) {updateStatus(); domainReview?.(); message('Settings connection restored.');}
+			if(hadError) {updateStatus(); editorReview?.(); message('Settings connection restored.');}
 			if(Math.floor(oldClock/60)!==Math.floor(clock/60)) updateViewClock?.(clock);
 		}
 	} catch(e) {
 		if(epoch===liveEpoch && !saving) {
 			const first=!connectionError;
 			connectionError=e.message || String(e); clockRefresh(); updateStatus();
-			domainReview?.();
+			editorReview?.();
 			if(first) message(`Could not refresh settings status. ${connectionError}`,true);
 		}
 	} finally {refreshing=false;}
@@ -444,14 +444,16 @@ function renderGeneral(root,effective) {
 	}
 	root.append(advanced);
 }
-function dialog(title,content,accept) {
+function dialog(title,content,accept,refreshEditor) {
 	const d=$('confirm'); if(d.open) return Promise.resolve(false);
 	$('dialog-title').textContent=title; $('dialog-body').replaceChildren(content);
 	$('dialog-accept').textContent=accept || ''; $('dialog-accept').hidden=!accept; $('dialog-accept').disabled=!accept;
 	d.querySelector('[value=cancel]').textContent=accept ? 'Cancel' : 'Close';
+	editorReview=refreshEditor;
 	d.returnValue='cancel'; return new Promise(resolve => {
-		d.addEventListener('close',() => {const accepted=d.returnValue==='ok'; $('dialog-body').replaceChildren(); resolve(accepted);},{once:true});
+		d.addEventListener('close',() => {const accepted=d.returnValue==='ok'; editorReview=null; $('dialog-body').replaceChildren(); resolve(accepted);},{once:true});
 		d.showModal();
+		editorReview?.();
 	});
 }
 async function confirmProtection(beforeConfig, afterConfig, otherChanges) {
@@ -597,7 +599,6 @@ async function editDomains() {
 	box.append(error);
 	const values=()=>({name:name.value.trim(),patterns:lines(patterns),exceptions:lines(exceptions),...extra.read()});
 	const keys=Object.keys(values()), sameFields=target=>keys.every(key=>JSON.stringify(site[key])===JSON.stringify(target[key])) && site.legacyMatch===target.legacyMatch;
-	const close=dialog(`Domains for ${site.name}`,box,readOnly ? null : 'Apply to draft');
 	function check() {
 		const target=draft?.sites.find(s=>s.id===site.id);
 		const lockedNow=!workspace || challengeLocked() || locked('sites') || siteLocked(site.id);
@@ -614,27 +615,41 @@ async function editDomains() {
 		box.disabled=lockedNow;
 		error.textContent=problems.join(' '); $('dialog-accept').disabled=problems.length>0;
 	}
-	domainReview=validate;
-	if(!readOnly) { box.addEventListener('input',validate); validate(); }
-	const accepted=await close;
-	domainReview=null;
-	if(!accepted || readOnly) return;
+	if(!readOnly) box.addEventListener('input',validate);
+	if(!await dialog(`Domains for ${site.name}`,box,readOnly ? null : 'Apply to draft',validate) || readOnly) return;
 	const {target,patch,problems}=check();
 	if(problems.length) {message(problems.join(' '),true);return;}
 	for(const key of Object.keys(patch)) if(patch[key]===undefined) delete target[key]; else target[key]=patch[key];
 	changed(); render();
 }
+async function addDialog(title,box,accept,surface) {
+	const revision=workspace.revision, activeDraft=draft;
+	const error=el('p',undefined,'field-error'); error.setAttribute('aria-live','polite'); box.append(error);
+	const problem=readOnly=>readOnly ? `${SURFACES[surface]} are protected now. Your inputs are retained.` :
+		connectionError ? 'Settings status unavailable. Wait for the extension connection to recover.' :
+		workspace.revision!==revision || draft!==activeDraft ? 'Settings changed while this form was open. Reopen it to review the current settings.' : '';
+	if(!await dialog(title,box,accept,()=>{
+		if(!box.isConnected || !$('confirm').open) return;
+		box.disabled=locked(surface);
+		const text=problem(box.disabled);
+		if(error.textContent!==text) error.textContent=text;
+		$('dialog-accept').disabled=!!text;
+	})) return false;
+	const text=problem(locked(surface));
+	if(text) {message(text,true); return false;}
+	return true;
+}
 async function addSite() {
-	const box=el('div'), name=field(box,'Website name','Example'), pattern=field(box,'Domain or URL pattern','example.org');
-	if (!await dialog('Add a website',box,'Add website') || locked('sites')) return;
+	const box=el('fieldset'), name=field(box,'Website name','Example'), pattern=field(box,'Domain or URL pattern','example.org');
+	if(!await addDialog('Add a website',box,'Add website','sites')) return;
 	const site={id:crypto.randomUUID(),name:name.value.trim(),patterns:[pattern.value.trim()],exceptions:[],basis:'focused'};
 	draft.sites.push(site); changed(); navigate('site',site.id);
 }
 async function addGroup() {
-	const box=el('div'), name=field(box,'Pool name','Shared allowance'); box.append(el('p','Choose the websites that will spend from this balance.'));
+	const box=el('fieldset'), name=field(box,'Pool name','Shared allowance'); box.append(el('p','Choose the websites that will spend from this balance.'));
 	const selected=[];
 	for(const site of draft.sites) {const label=el('label'), input=el('input'); input.type='checkbox'; input.value=site.id; selected.push(input); label.append(input,' '+site.name);box.append(label);}
-	if(!await dialog('Add a shared allowance',box,'Create pool') || locked('groups')) return;
+	if(!await addDialog('Add a shared allowance',box,'Create pool','groups')) return;
 	const members=selected.filter(input => input.checked).map(input => input.value);
 	if(!members.length) {message('No pool created. Select at least one member.',true); return;}
 	const rule={id:crypto.randomUUID(),name:name.value.trim(),shared:true,members,kind:'budget',enabled:true,schedule:[{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],amount:240,period:1440,method:'fixed',offset:0,rollover:false,earn:1,away:3,awayBasis:'left',grants:[]};

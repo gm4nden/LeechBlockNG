@@ -59,7 +59,9 @@ def package(destination, revision=None, *, managed=None):
 Date.now=()=>disposableNow;
 performance.now=()=>disposableElapsed;
 browser.runtime.onMessage.addListener((msg,sender)=>{
-  if(msg.type==='disposable-clock' && sender.id===browser.runtime.id && sender.url?.startsWith(browser.runtime.getURL(''))) {
+  if(sender.id!==browser.runtime.id || !sender.url?.startsWith(browser.runtime.getURL(''))) return;
+  if(msg.type==='disposable-counting') return websiteService().then(({live})=>live.snapshot()[msg.site]?.qualifying);
+  if(msg.type==='disposable-clock') {
     disposableElapsed+=Math.max(0,msg.time-disposableNow);disposableNow=msg.time;return Promise.resolve(disposableNow);
   }
 });''' % millis(CLOCK)).encode()
@@ -94,6 +96,20 @@ class Media(BaseHTTPRequestHandler):
     resume_delays={}
     def do_GET(self):
         delay=self.resume_delays.get(self.path)
+        if self.path=='/resume-route/direct.mp3':
+            # Silent 128 kb/s mono MPEG-1 frames. Let Firefox create its own
+            # standalone player before there is enough data for metadata.
+            data=(bytes.fromhex('fffb90c0')+bytes(413))*700
+            self.send_response(200);self.send_header('Content-Type','audio/mpeg')
+            self.send_header('Content-Length',str(len(data)));self.end_headers()
+            self.wfile.write(data[:640])
+            if delay:
+                requested,metadata,finish=delay
+                requested.set();metadata.wait(20)
+            self.wfile.write(data[640:32768])
+            if delay:finish.wait(20)
+            self.wfile.write(data[32768:])
+            return
         if delay or self.path in self.playlist:
             if delay:
                 requested,release=delay
@@ -350,6 +366,86 @@ def resume_route(w,port):
         w.edit()
     print('PASS obsolete route and source handoffs neither seek nor play the next player; a lazy paused player still restores.',flush=True)
 
+    url=base+'direct.mp3'
+    handle=w.tab(url)
+    until(lambda:script('const p=document.querySelector("video");return p.seekable.length && p.seekable.end(0)>=7;'),
+          'standalone MP3 did not become seekable')
+    script('const player=document.querySelector("video");player.pause();player.currentTime=7;')
+    until(lambda:script('return document.querySelector("video").currentTime>=6.9;'),'direct MP3 did not seek')
+    w.edit()
+    saved=w.api('''
+      const tab=(await api.tabs.query({})).find(tab=>tab.url===args[0]);
+      return api.tabs.sendMessage(tab.id,{type:'website-pause-media',url:tab.url},{frameId:0});
+    ''',url)
+    entry,=saved['media']
+    assert not entry['playing'] and entry['sourceKey']
+    w.b.switch_to_window(handle);w.b.close();w.edit()
+    path=urlsplit(url).path
+    requested,metadata_ready,finish=Media.resume_delays[path]=(Event(),Event(),Event())
+    try:
+        w.api('await api.tabs.create({url:args[0]});',url)
+        assert requested.wait(8)
+        handle=next(h for h in w.b.window_handles if h!=w.editor)
+        w.b.switch_to_window(handle)
+        until(lambda:script('''
+          const player=document.querySelector("video");
+          return document.readyState!=="loading" && player?.currentSrc===document.URL && !player.readyState;
+        '''),'no native player before metadata')
+        accept(url,handle,False,entry['sourceKey'])
+        metadata_ready.set()
+        until(lambda:script('''
+          const player=document.querySelector("video");
+          return player.readyState>=1 && player.seekable.length && player.seekable.end(0)<13;
+        '''),'test did not exercise a partially seekable MP3')
+    finally:
+        metadata_ready.set();finish.set()
+        del Media.resume_delays[path]
+    until(lambda:script('''
+      const player=document.querySelector("video");
+      return player.paused && !player.seeking && Math.abs(player.currentTime-13)<.25;
+    '''),'standalone player lost the pending seek')
+    print('PASS a standalone MP3 restores the requested position even when the handoff precedes metadata.',flush=True)
+
+
+def gate_history(w,port):
+    w.settings()
+    def settings(c):
+        c['sites']=[dict(id='reading',name='Reading',patterns=['127.0.0.1'],basis='open',exceptions=[])]
+        c['rules']=[dict(id='break',kind='repeat',name='Pause',enabled=True,members=['reading'],interval=1,
+                         waitSeconds=5,schedule=ALL,autoStart=False,autoContinue=False,requireFocus=False)]
+    w.commit(settings)
+    prior=f'http://localhost:{port}/previous'
+    target=f'http://127.0.0.1:{port}/review-reader'
+    handle=w.tab(prior);w.b.navigate(target);w.edit()
+    until(lambda:w.op('load')['liveSites']['reading']['matchedTabCount']==1,'missing article')
+    for step in range(5,61,5):w.reach(CLOCK+timedelta(seconds=step))
+
+    def complete(handle,seconds):
+        w.b.switch_to_window(handle)
+        until(lambda:'Start' in w.text('#primary'),'new visit was given a completed wait')
+        w.click('#primary')
+        until(lambda:w.css('#clock').is_displayed(),'no countdown')
+        w.edit();w.reach(CLOCK+timedelta(seconds=seconds));w.b.switch_to_window(handle)
+        until(lambda:w.text('#primary')=='Continue','no manual Continue')
+
+    complete(handle,65)
+    gate=w.b.get_url()
+    w.b.close();w.edit()
+    w.api('''
+      const [closed]=await api.sessions.getRecentlyClosed({maxResults:1});
+      await api.sessions.restore(closed.tab.sessionId);
+    ''')
+    until(lambda:len(w.b.window_handles)>1,'no restored tab')
+    handle=next(h for h in w.b.window_handles if h!=w.editor)
+    w.b.switch_to_window(handle)
+    until(lambda:w.b.get_url()==gate,'Undo did not restore the interrupted article')
+    complete(handle,70)
+    w.click('#primary')
+    until(lambda:w.b.get_url()==target,'Continue did not return to the article')
+    w.b.go_back()
+    until(lambda:w.b.get_url()==prior,'Back replayed the interruption or the same article')
+    print('PASS Undo Close Tab does not restore a canceled Continue; Back after a new wait goes to the preceding page.',flush=True)
+
 
 def navigation(w,port):
     w.settings()
@@ -567,6 +663,10 @@ def fresh(w,port):
     w.commit(install_rules)
     target=f'http://127.0.0.1:{port}/';media=w.tab(target);w.click('#play');w.edit()
     until(lambda:any(t['url']==target and t['audible'] and not t['active'] for t in w.physical()),'Firefox did not report audible background playback')
+    # Firefox can answer tabs.query before the extension has handled the
+    # audible event. Start the 60s clock only once accounting has begun.
+    def counting(): return w.send({'type':'disposable-counting','site':site})
+    until(counting,'extension did not begin counting background playback')
     for seconds in range(4,61,4):w.reach(CLOCK+timedelta(seconds=seconds))
     until(lambda:any(t['url'].startswith(w.root+'website/gate.html#') for t in w.physical()),'background playback was not interrupted');w.b.switch_to_window(media)
     until(lambda:'Start' in w.text('#primary'),'manual restart button not shown');assert 'Personal allowance' in w.text('#budgets');w.shot('repeat-interruption')
@@ -582,6 +682,7 @@ def fresh(w,port):
     until(lambda:video['seconds']+.2<position()<video['seconds']+3,'Resume did not play from the captured position')
     print(f"PASS preload=none player resumed from {video['seconds']:.2f}s with autoplay blocked",flush=True);w.edit()
     until(lambda:any(t['url']==target and t['audible'] for t in w.physical()),'second audio not observed')
+    until(counting,'extension did not resume counting background playback')
     for seconds in range(66,123,4):w.reach(CLOCK+timedelta(seconds=seconds))
     w.b.switch_to_window(media);until(lambda:'Shared allowance' in w.text('#bindings'),'cap did not win over repeat');assert not w.css('#primary').is_displayed();w.shot('pool-cap-over-repeat')
     assert 'earn time back' not in w.text('#bindings') and not w.css('#hint').is_displayed()
@@ -961,8 +1062,150 @@ def upgrade(w,old,new,unmanaged,port,managed):
     no_admin_export(w.op('export'))
 
 
+def classic_general_lock(w,port):
+    w.settings()
+    classic=w.tab(w.root+'options.html')
+
+    def ready():
+        until(lambda:w.css('#setName1').is_displayed() and w.css('#saveOptions').is_enabled(),
+              'Classic editor did not initialize')
+
+    def reach(minute):
+        w.edit()
+        w.reach(CLOCK.replace(minute=minute))
+        w.b.switch_to_window(classic)
+
+    def read():
+        return w.op('classic-read')
+
+    def rename(value):
+        field=w.css('#setName1')
+        assert field.is_enabled()
+        field.clear();field.send_keys(value)
+
+    def saved_after(base):
+        def observed():
+            current=read()
+            return current if current['base']==base+1 else None
+        return until(observed,'Classic save did not commit a new version')['options']
+
+    ready()
+    scope=read()
+    # The saved legacy access hours are valid but not in the Classic editor's
+    # canonical order. A set-only save must not rewrite those disabled hours.
+    access_hours='1600-1630, 1530-1600'
+    site=f'127.0.0.1:{port}/classic-general-lock'
+    w.op('classic-save',base=scope['base'],allowLossy=True,
+         options=dict(numSets='1',timerId1=scope['options']['timerId1'],setName1='General lock schedule',
+                      sites1=site,times1='1010-1020,1030-1040',days1=[True]*7,
+                      activeBlock1=True,prevGenOpts1=True,apt=access_hours,lockdownHours='1',lockdownMins='30'))
+    reach(11)
+    w.b.refresh();ready()
+    locked=read()
+    assert locked['generalLocked'] and not locked['lockedSets']
+    assert locked['options']['simplified'] is True and locked['options']['apt']==access_hours
+    tab=w.api('return (await api.tabs.create({url:args[0],active:false})).id;',f'http://{site}')
+    w.wait_gate(tab,True)
+    w.api('await api.tabs.remove(args[0]);',tab)
+
+    assert w.css('#fullOpts1').is_displayed() and not w.css('#showAdvOpts1').is_displayed()
+    w.click('#fullOpts1')
+    assert w.css('#showAdvOpts1').is_displayed()
+    w.click('#tabGeneral a')
+    assert not w.css('#accessPreventTimes').is_enabled()
+    w.click('#tabBlockSet1 a')
+    w.click('#showAdvOpts1')
+    assert w.css('#prevGenOpts1').is_selected() and not w.css('#prevOpts1').is_selected()
+    rename('Renamed during General lock')
+    w.click('#saveOptions')
+    saved=saved_after(locked['base'])
+    assert saved['setName1']=='Renamed during General lock'
+    assert saved['simplified'] is True and saved['apt']==access_hours
+    assert (saved['lockdownHours'],saved['lockdownMins'])==('1','30')
+
+    # An editor opened before the next lock must not silently discard
+    # General edits, even if a set-only save would be allowed at that time.
+    reach(21)
+    w.b.refresh();ready()
+    assert not read()['generalLocked'] and w.css('#fullOpts1').is_displayed()
+    w.click('#fullOpts1')
+    rename('Renamed in the retained draft')
+    w.click('#tabGeneral a')
+    assert w.css('#timerBadge').is_displayed() and w.css('#timerBadge').is_selected()
+    w.click('#timerBadge')
+    reach(31)
+    assert read()['generalLocked']
+    until(lambda:not w.css('#timerBadge').is_enabled(),'General inputs stayed editable after the lock began')
+    w.click('#saveOptions')
+    rejection=until(lambda:w.b.switch_to_alert().text,'Classic save did not reject edits after the lock started')
+    assert 'A blocking classic set protects these settings' in rejection
+    w.b.switch_to_alert().accept()
+    until(lambda:w.css('#saveOptions').is_enabled(),'Classic save did not return to the draft')
+    current=read()
+    assert current['base']==locked['base']+1 and current['options']['timerBadge'] is True
+    assert current['options']['setName1']=='Renamed during General lock'
+    assert not w.css('#timerBadge').is_selected() and w.css('#simpOptsGen').is_displayed()
+
+    reach(41)
+    until(lambda:w.css('#timerBadge').is_enabled(),'General inputs did not reopen with the draft')
+    w.click('#saveOptions')
+    saved=saved_after(current['base'])
+    assert saved['setName1']=='Renamed in the retained draft'
+    assert saved['timerBadge'] is False and saved['simplified'] is False and saved['apt']=='1530-1630'
+    w.b.refresh();ready()
+    assert w.css('#simpOpts1').is_displayed() and w.css('#showAdvOpts1').is_displayed()
+    print('PASS Classic General lock permits local disclosure and set saves, rejects pending General edits, and preserves unlocked preference saves.',flush=True)
+
+    def protect(surface):
+        w.edit()
+        w.commit(lambda c:c.update(protection=dict(enabled=True,surfaces=[surface],
+                 windows=[dict(days=list(range(7)),start='10:50',end='11:00')])))
+        w.b.switch_to_window(classic)
+        w.b.refresh();ready()
+
+    protect('general')
+    locked=read()
+    assert locked['generalLocked'] and not locked['lockedSets']
+    w.click('#simpOpts1')
+    rename('Set editable outside the General window')
+    w.click('#saveOptions')
+    saved=saved_after(locked['base'])
+    assert saved['setName1']=='Set editable outside the General window' and saved['simplified'] is False
+    # A downloaded list is in source order, even when the editor is set to
+    # sort on Save. A General-only save must not rearrange a protected set.
+    listed=read()
+    raw=listed['options']
+    raw['sitesURL1']='data:text/plain,z.example%20a.example'
+    raw['sortSites1']=True
+    w.op('classic-save',base=listed['base'],options=raw,refreshIds=[raw['timerId1']],allowLossy=True)
+    for surface in ('sites','groups'):
+        protect(surface)
+        assert not w.css('#setName1').is_enabled()
+        w.click('#tabGeneral a')
+        assert w.css('#timerBadge').is_enabled()
+        assert not w.css('#matchSubdomains').is_enabled() and not w.css('#numSets').is_enabled()
+        current=read()
+        assert current['options']['sites1']=='z.example a.example'
+        if surface=='sites':
+            w.click('#timerBadge')
+            w.click('#saveOptions')
+            saved=saved_after(current['base'])
+            assert saved['timerBadge'] is True and saved['sites1']=='z.example a.example'
+    w.click('#tabBlockSet1 a')
+    reach(50)
+    until(lambda:w.css('#setName1').is_enabled(),'scheduled set inputs did not reopen in the same tab')
+    rename('Staged before the closing boundary')
+    reach(59)
+    w.edit();w.reach(CLOCK.replace(hour=11,minute=0));w.b.switch_to_window(classic)
+    until(lambda:not w.css('#setName1').is_enabled(),'scheduled set inputs did not lock in the same tab')
+    assert w.css('#setName1').get_property('value')=='Staged before the closing boundary'
+    assert read()['options']['setName1']==current['options']['setName1']
+    print('PASS scheduled General protection keeps disclosure local, and protected set controls reopen on schedule.',flush=True)
+
+
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=['fresh','upgrade','gates','shared-wait','navigation','resume-route','both','all'],default='all');args=p.parse_args()
+    cases=['fresh','upgrade','gates','shared-wait','navigation','resume-route','classic-general-lock','gate-history']
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=[*cases,'both','all'],default='all');args=p.parse_args()
     with tempfile.TemporaryDirectory() as temp,ThreadingHTTPServer(('127.0.0.1',0),Media) as server,ExitStack() as cleanup:
         Thread(target=server.serve_forever,daemon=True).start();cleanup.callback(server.shutdown);new=Path(temp)/'website.xpi';old=Path(temp)/'classic.xpi';package(new)
         if args.case in ('all','both','upgrade'):
@@ -970,8 +1213,9 @@ def main():
             managed={'setName4':'Administrator managed schedule','sites4':f'127.0.0.1:{port}/administrator','blockRE4':rf'^http://127\.0\.0\.1:{port}/administrator(?:[/?#]|$)','times4':'0000-2400','days4':[True]*7,'activeBlock4':True,'timerId4':'44444444-4444-4444-8444-444444444444'}
             upgrade_build=Path(temp)/'website-upgrade.xpi'
             package(old,args.baseline,managed=managed);package(upgrade_build,managed=managed)
-        for case in {'both':['fresh','upgrade'],'all':['fresh','upgrade','gates','shared-wait','navigation','resume-route']}.get(args.case,[args.case]):
+        for case in {'both':['fresh','upgrade'],'all':cases}.get(args.case,[args.case]):
             prefs={'media.autoplay.default':5,'media.autoplay.blocking_policy':1} if case in ('fresh','resume-route') else {}
+            if case=='resume-route':prefs['media.play-stand-alone']=True
             browser=Marionette(bin=args.firefox,port=0,headless=True,app_args=['--remote-allow-system-access'],prefs=prefs,gecko_log='-')
             try:
                 print('Firefox',browser.start_session()['browserVersion'],case,flush=True);browser.set_window_rect(width=1280,height=960);w=Walk(browser,args.screenshots)
@@ -980,6 +1224,8 @@ def main():
                 elif case=='shared-wait':shared_wait(w,server.server_port,new)
                 elif case=='navigation':w.install(new);navigation(w,server.server_port)
                 elif case=='resume-route':w.install(new);resume_route(w,server.server_port)
+                elif case=='gate-history':w.install(new);gate_history(w,server.server_port)
+                elif case=='classic-general-lock':w.install(new);classic_general_lock(w,server.server_port)
                 else:upgrade(w,old,upgrade_build,new,server.server_port,managed)
             finally:
                 browser.cleanup()

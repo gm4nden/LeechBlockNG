@@ -320,6 +320,51 @@ test(`a shared repeat ${completion ? 'paid by '+completion : 'not yet started'} 
   }
 });
 
+for (const close of ['last tab','one of two tabs','sibling leaves','sibling excluded by late title','window'])
+test(`Undo Close Tab retains Continue only for a continuing visit (${close})`,async t=>{
+  const config=fixture(), repeat=config.rules.find(r=>r.kind==='repeat');
+  config.rules=[repeat];
+  config.sites[0].basis='open';
+  Object.assign(repeat,{interval:1,waitSeconds:30,autoStart:false,requireFocus:false,autoContinue:false});
+  const late=close==='sibling excluded by late title';
+  if (late) Object.assign(config.sites[0],{keywords:['Test'],keywordScope:'title'});
+  const shared=close==='one of two tabs' || close==='sibling leaves' || late;
+  const api=browserFixture(shared ? [tab(1,yt),tab(2,other)] : [tab(1,yt)]);
+  const first=await setup(t,config,api);
+  await first.step(60);
+  assert.equal((await api.gateAction(1,'start')).state,'waiting');
+  await first.step(30);
+  assert.equal((await api.gateAction(1,'status')).state,'continue');
+  const address=api.tabsById.get(1).url;
+  const proof=await api.sessions.getTabValue(1,gateSessionKey);
+  api.tabsById.delete(1);
+  api.sessionValues.delete(1);
+  api.tabs.onRemoved.emit(1,{isWindowClosing:close==='window'});
+  await first.flush();
+  if (shared) assert.equal((await api.gateAction(2,'status')).state,'continue');
+  if (close==='sibling leaves') {
+    api.change(2,{url:'https://outside.invalid/'});
+    await first.flush();
+  }
+  if (late) {
+    api.change(2,{url:thirdRoute,status:'loading',title:''});
+    await first.flush();
+    api.change(2,{status:'complete',title:'Unrelated article'});
+    await first.flush();
+    assert.equal(api.tabsById.get(2).url,thirdRoute);
+  }
+  const checkpoint=first.saved.at(-1);
+  await first.live.stop();
+  api.open(tab(3,address,{active:true}));
+  await api.sessions.setTabValue(3,gateSessionKey,proof);
+  await setup(t,config,api,{start:first.clock(),checkpoint});
+  const status=await api.gateAction(3,'status');
+  const abandoned=close==='last tab' || close==='sibling leaves' || late;
+  assert.equal(status.state,abandoned ? 'click' : 'continue');
+  assert.equal(status.waitSeconds,abandoned ? 30 : 0);
+  if (abandoned) assert.equal((await api.gateAction(3,'continue')).state,'click');
+});
+
 for (const restore of ['shared gates','focused background gate','fresh visit','copied gate','changed gate address','changed selector','changed duration','changed focus'])
 test(`a repeat at Continue resumes only on its authenticated gate (${restore})`,async t=>{
   const config=fixture(), repeat=config.rules.find(r=>r.kind==='repeat');
