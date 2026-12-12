@@ -4,6 +4,7 @@
 
 const DEFAULT_OPTIONS_FILE = "LeechBlockOptions-#.txt";
 const DEFAULT_JSON_FILE = "LeechBlockOptions-#.json";
+const DERIVED_SET_OPTIONS = ["blockRE", "allowRE", "referRE", "keywordRE"];
 
 const SUB_OPTIONS = {
 	"applyFilter" : [ "filterName", "filterMute", "filterCustom" ],
@@ -15,43 +16,51 @@ function warn(message) { console.warn("[LBNG] " + message); }
 
 function getElement(id) { return document.getElementById(id); }
 
-function isTrue(str) { return /^true$/i.test(str); }
 
 function escape(str) { return str.replace(/\n/g, "\\n"); }
-function unescape(str) { return str.replace(/\\n/g, "\n"); }
 
 var gIsAndroid = false;
-var gAccessConfirmed = false;
-var gAccessHashCode;
 var gFormHTML;
 var gBlockTabHTML, gBlockSetHTML;
 var gNumSets, gNumSetsMin;
-var gSetDisabled;
+var gSetLocked;
 var gSetOrdering, gSetReordered;
 var gTabIndex = 0;
-var gNewOpen = true;
 var gSimplified = false;
+var gDraftSimplified;
+var gGeneralLocked;
+var gLoadedOptions, gActiveLockdowns, gLockTimer;
 var gClockTimeOpts;
-var gStorageArea;
-var gStoredTimerIds = {};
+var gWebsiteBase;
+var gAuthoredOptions = {};
+var gLegacyZeroLimits = new Map();
+var gDeletedTimerIds = new Set();
+var gDeletedRows = new Map();
+var gSavingOptions = false;
 
 // Initialize form (with specified number of block sets)
 //
-function initForm(numSets) {
-	//log("initForm: " + numSets);
-
+function initForm(options) {
 	// Reset form to original HTML
 	$("#form").html(gFormHTML);
 
-	gNumSets = +numSets;
+	gNumSets = +options.numSets;
 	gNumSetsMin = 1;
 
-	// All sets enabled and in order at initialization
-	gSetDisabled = [];
+	// Keep deleted rows read-only by identity, not by their position.
+	gDeletedRows.clear();
+	gSetLocked = [];
 	gSetOrdering = [];
 	for (let set = 1; set <= gNumSets; set++) {
-		gSetDisabled[set] = false;
+		gSetLocked[set] = false;
 		gSetOrdering[set] = set;
+		const timerId = options[`timerId${set}`].toLowerCase();
+		if (gDeletedTimerIds.has(timerId)) {
+			const row = {};
+			for (const name in PER_SET_OPTIONS) row[name] = options[name + set];
+			for (const name of DERIVED_SET_OPTIONS) row[name] = options[name + set];
+			gDeletedRows.set(timerId, row);
+		}
 	}
 	gSetReordered = false;
 
@@ -83,8 +92,8 @@ function initForm(numSets) {
 	$("#exportOptions").click(exportOptions);
 	$("#importOptions").click(importOptions);
 	$("#exportOptionsJSON").click(exportOptionsJSON);
-	$("#exportOptionsSync").click(exportOptionsSync);
-	$("#importOptionsSync").click(importOptionsSync);
+	$("#exportOptionsSync").click(() => browser.tabs.create({url:browser.runtime.getURL("website/settings.html#upload-sync")}));
+	$("#importOptionsSync").click(() => browser.tabs.create({url:browser.runtime.getURL("website/settings.html#review-sync")}));
 	$("#openDiagnostics").click(openDiagnostics);
 	$("#saveOptions").button();
 	$("#saveOptions").click({ closeOptions: false }, saveOptions);
@@ -94,7 +103,6 @@ function initForm(numSets) {
 
 	if (gIsAndroid) {
 		// Hide sync options (sync storage not supported on Android yet)
-		getElement("syncOpts1").style.display = "none";
 		getElement("syncOpts2").style.display = "none";
 	}
 
@@ -138,7 +146,9 @@ function initBlockSetControls(set) {
 	});
 	$(`#simpOpts${set}`).click(function () { showSimplifiedOptions(true); });
 	$(`#fullOpts${set}`).click(function () { showSimplifiedOptions(false); });
-	$(`#setName${set}`).change(function () { updateBlockSetName(set, this.value); });
+	// Updating the label on blur moves adjacent tabs between pointer down
+	// and click, swallowing the user's first attempt to switch tabs.
+	$(`#setName${set}`).on("input", function () { updateBlockSetName(set, this.value); });
 	for (let name in SUB_OPTIONS) {
 		$(`#${name}${set}`).change(function () { updateSubOptions(set); });
 	}
@@ -176,10 +186,14 @@ function initBlockSetControls(set) {
 			$(`#regexp${kind}${set}`).val(regexps[kind.toLowerCase()]);
 		});
 	}
-	$(`#cancelLockdown${set}`).click(function () {
-		browser.runtime.sendMessage({ type: "lockdown", set: set });
-		this.disabled = true;
-		$("#alertLockdownCancel").dialog("open");
+	$(`#cancelLockdown${set}`).click(async function () {
+		try {
+			const original = gSetOrdering[set];
+			await browser.runtime.sendMessage({ type: "lockdown", set: original, base: gWebsiteBase });
+			gActiveLockdowns.delete(original);
+			this.disabled = true;
+			$("#alertLockdownCancel").dialog("open");
+		} catch (error) { window.alert(error.message); }
 	});
 	$(`#advOpts${set}`).css("display", "none");
 }
@@ -238,7 +252,7 @@ function initBlockSetTabs() {
 			let low = Math.min(source, target);
 			let high = Math.max(source, target);
 			for (let set = low; set <= high; set++) {
-				if (gSetDisabled[set]) return;
+				if (gSetLocked[set]) return;
 			}
 			let direction = Math.sign(target - source);
 			for (let set = source; set != target; set += direction) {
@@ -296,7 +310,7 @@ function initBlockSetTabs() {
 }
 
 function canDuplicateSet(set) {
-	return set >= 1 && set <= gNumSets && !gSetDisabled[set]
+	return set >= 1 && set <= gNumSets && !gSetLocked[set] && !deletedRow(set)
 			&& !getElement("numSets").disabled && gNumSets < MAX_SETS;
 }
 
@@ -305,7 +319,7 @@ function duplicateSet(source) {
 
 	let target = ++gNumSets;
 	appendBlockSet(target);
-	gSetDisabled[target] = false;
+	gSetLocked[target] = false;
 	// Zero denotes a new set, not another reference to the source's counters.
 	gSetOrdering[target] = 0;
 	gSetReordered = true;
@@ -344,7 +358,7 @@ function duplicateSet(source) {
 function canDeleteSet(set) {
 	return set >= 1 && set <= gNumSets && gNumSets > 1
 			&& !getElement("numSets").disabled
-			&& !gSetDisabled.slice(set, gNumSets + 1).some(Boolean);
+			&& !gSetLocked.slice(set, gNumSets + 1).some(Boolean);
 }
 
 function deleteSet(set) {
@@ -387,8 +401,7 @@ function swapSets(set1, set2) {
 	updateBlockSetName(set2, $(`#setName${set2}`).val());
 	for (let set of [set1, set2]) {
 		updatePasswordPageOptions(set);
-		updateSubOptions(set);
-		if (gIsAndroid) disableNonAndroidOptions(set);
+		updateSetOptionsState(set);
 	}
 	$(`#showAdvOpts${set1}`).css("display", "initial");
 	$(`#showAdvOpts${set2}`).css("display", "initial");
@@ -402,7 +415,7 @@ function showSimplifiedOptions(simplify) {
 	if (simplify) {
 		// Show simplified options
 		$(".simplifiable").css("display", "none");
-		$("fieldset[id^='advOpts'").css("display", "none");
+		$("fieldset[id^='advOpts']").css("display", "none");
 		$("button[id^='simpOpts']").hide();
 		$("button[id^='fullOpts']").show();
 	} else {
@@ -413,12 +426,20 @@ function showSimplifiedOptions(simplify) {
 	}
 
 	gSimplified = simplify;
+	// A locked disclosure switch is local. Keep any preference staged
+	// before the boundary so Save never silently discards an edit.
+	if (!gGeneralLocked) gDraftSimplified = simplify;
 }
 
 // Update block set name on tab
 //
 function updateBlockSetName(set, name) {
-	getElement(`blockSetName${set}`).innerText = name ? name : `Block Set ${set}`;
+	const label = name || `Block Set ${set}`;
+	getElement(`blockSetName${set}`).innerText = deletedRow(set) ? `${label} (deleted)` : label;
+}
+
+function deletedRow(set) {
+	return gDeletedRows.get(getElement(`timerId${set}`).value.toLowerCase());
 }
 
 // Update show/hide password page options
@@ -428,91 +449,9 @@ function updatePasswordPageOptions(set) {
 	$(`#passwordPageOpts${set}`).css("display", show ? "" : "none");
 }
 
-// Save options to local storage (returns true if success)
+// Validate and normalize editable General controls before collecting the draft.
 //
-function saveOptions(event) {
-	//log("saveOptions");
-
-	// Check format for text fields in block sets
-	for (let set = 1; set <= gNumSets; set++) {
-		// Get field values
-		let times = $(`#times${set}`).val();
-		let limitMins = $(`#limitMins${set}`).val();
-		let limitOffset = $(`#limitOffset${set}`).val();
-		let delaySecs = $(`#delaySecs${set}`).val();
-		let delayAllowMins = $(`#delayAllowMins${set}`).val();
-		let minBlock = $(`#minBlock${set}`).val();
-		let reloadSecs = $(`#reloadSecs${set}`).val();
-		let waitSecs = $(`#waitSecs${set}`).val();
-		let blockURL = $(`#blockURL${set}`).val();
-
-		// Check field values
-		if (!checkTimePeriodsFormat(times)) {
-			$("#tabs").tabs("option", "active", (set - 1));
-			$(`#times${set}`).focus();
-			$("#alertBadTimes").dialog("open");
-			return false;
-		}
-		if (!checkPosNumberFormat(limitMins)) {
-			$("#tabs").tabs("option", "active", (set - 1));
-			$(`#limitMins${set}`).focus();
-			$("#alertBadTimeLimit").dialog("open");
-			return false;
-		}
-		if (!checkPosNegIntFormat(limitOffset)) {
-			$("#tabs").tabs("option", "active", (set - 1));
-			$(`#limitOffset${set}`).focus();
-			$("#alertBadTimeLimitOffset").dialog("open");
-			return false;
-		}
-		if (!delaySecs || !checkPosIntFormat(delaySecs)) {
-			$("#tabs").tabs("option", "active", (set - 1));
-			$(`#delaySecs${set}`).focus();
-			$("#alertBadSeconds").dialog("open");
-			return false;
-		}
-		if (!checkPosIntFormat(delayAllowMins)) {
-			$("#tabs").tabs("option", "active", (set - 1));
-			$(`#delayAllowMins${set}`).focus();
-			$("#alertBadMinutes").dialog("open");
-			return false;
-		}
-		if (!checkPosIntFormat(minBlock)) {
-			$("#tabs").tabs("option", "active", (set - 1));
-			$(`#minBlock${set}`).focus();
-			$("#alertBadMinutes").dialog("open");
-			return false;
-		}
-		if (!checkPosIntFormat(reloadSecs)) {
-			$("#tabs").tabs("option", "active", (set - 1));
-			$(`#reloadSecs${set}`).focus();
-			$("#alertBadSeconds").dialog("open");
-			return false;
-		}
-		if (!checkPosIntFormat(waitSecs)) {
-			$("#tabs").tabs("option", "active", (set - 1));
-			$(`#waitSecs${set}`).focus();
-			$("#alertBadSeconds").dialog("open");
-			return false;
-		}
-		if (!checkBlockURLFormat(blockURL)) {
-			$("#tabs").tabs("option", "active", (set - 1));
-			$(`#blockURL${set}`).focus();
-			$("#alertBadBlockURL").dialog("open");
-			return false;
-		}
-		for (let name of ["timerOffsetX", "timerOffsetY"]) {
-			let input = getElement(`${name}${set}`);
-			if (!checkTimerOffsetFormat(input.value)) {
-				$("#tabs").tabs("option", "active", (set - 1));
-				input.reportValidity();
-				input.focus();
-				return false;
-			}
-		}
-	}
-
-	// Check format for text fields in general options
+function validateGeneralOptions() {
 	let numSets = $("#numSets").val();
 	if (!numSets || !checkPosIntFormat(numSets)) {
 		$("#tabs").tabs("option", "active", gNumSets);
@@ -585,7 +524,7 @@ function saveOptions(event) {
 	}
 
 	// Prevent removal of block sets with disabled options
-	if (numSets < gNumSetsMin) {
+	if (!getElement("numSets").disabled && numSets < gNumSetsMin) {
 		$("#numSets").val(gNumSetsMin);
 	}
 
@@ -599,7 +538,101 @@ function saveOptions(event) {
 		return false;
 	}
 
-	let options = { simplified: gSimplified };
+	return true;
+}
+
+// Save options to local storage (returns true if success)
+//
+function saveOptions(event) {
+	//log("saveOptions");
+	if (gSavingOptions) return false;
+
+	// Check format for text fields in block sets
+	for (let set = 1; set <= gNumSets; set++) {
+		if (deletedRow(set)) continue;
+		// Get field values
+		let times = $(`#times${set}`).val();
+		let limitMins = $(`#limitMins${set}`).val();
+		let limitOffset = $(`#limitOffset${set}`).val();
+		let delaySecs = $(`#delaySecs${set}`).val();
+		let delayAllowMins = $(`#delayAllowMins${set}`).val();
+		let minBlock = $(`#minBlock${set}`).val();
+		let reloadSecs = $(`#reloadSecs${set}`).val();
+		let waitSecs = $(`#waitSecs${set}`).val();
+		let blockURL = $(`#blockURL${set}`).val();
+
+		// Check field values
+		if (!checkTimePeriodsFormat(times)) {
+			$("#tabs").tabs("option", "active", (set - 1));
+			$(`#times${set}`).focus();
+			$("#alertBadTimes").dialog("open");
+			return false;
+		}
+		if (!checkPosNumberFormat(limitMins) ||
+			isLegacyZeroLimit(limitMins) && gLegacyZeroLimits.get(getElement(`timerId${set}`).value.toLowerCase()) !== limitMins) {
+			$("#tabs").tabs("option", "active", (set - 1));
+			$(`#limitMins${set}`).focus();
+			$("#alertBadTimeLimit").dialog("open");
+			return false;
+		}
+		if (!checkPosNegIntFormat(limitOffset)) {
+			$("#tabs").tabs("option", "active", (set - 1));
+			$(`#limitOffset${set}`).focus();
+			$("#alertBadTimeLimitOffset").dialog("open");
+			return false;
+		}
+		if (!delaySecs || !checkPosIntFormat(delaySecs)) {
+			$("#tabs").tabs("option", "active", (set - 1));
+			$(`#delaySecs${set}`).focus();
+			$("#alertBadSeconds").dialog("open");
+			return false;
+		}
+		if (!checkPosIntFormat(delayAllowMins)) {
+			$("#tabs").tabs("option", "active", (set - 1));
+			$(`#delayAllowMins${set}`).focus();
+			$("#alertBadMinutes").dialog("open");
+			return false;
+		}
+		if (!checkPosIntFormat(minBlock)) {
+			$("#tabs").tabs("option", "active", (set - 1));
+			$(`#minBlock${set}`).focus();
+			$("#alertBadMinutes").dialog("open");
+			return false;
+		}
+		if (!checkPosIntFormat(reloadSecs)) {
+			$("#tabs").tabs("option", "active", (set - 1));
+			$(`#reloadSecs${set}`).focus();
+			$("#alertBadSeconds").dialog("open");
+			return false;
+		}
+		if (!checkPosIntFormat(waitSecs)) {
+			$("#tabs").tabs("option", "active", (set - 1));
+			$(`#waitSecs${set}`).focus();
+			$("#alertBadSeconds").dialog("open");
+			return false;
+		}
+		if (!checkBlockURLFormat(blockURL)) {
+			$("#tabs").tabs("option", "active", (set - 1));
+			$(`#blockURL${set}`).focus();
+			$("#alertBadBlockURL").dialog("open");
+			return false;
+		}
+		for (let name of ["timerOffsetX", "timerOffsetY"]) {
+			let input = getElement(`${name}${set}`);
+			if (!checkTimerOffsetFormat(input.value)) {
+				$("#tabs").tabs("option", "active", (set - 1));
+				input.reportValidity();
+				input.focus();
+				return false;
+			}
+		}
+	}
+
+	// Don't normalize disabled controls into edits. Still send the full draft
+	// so the background can reject General edits if a lock started since load.
+	if (!gGeneralLocked && !validateGeneralOptions()) return false;
+	const numSets = getElement("numSets").value;
+	const options = { simplified: gDraftSimplified };
 
 	// General options
 	for (let name in GENERAL_OPTIONS) {
@@ -616,16 +649,31 @@ function saveOptions(event) {
 
 	// Per-set options
 	let needHistoryPerm = false;
+	const refreshIds = [];
 	for (let set = 1; set <= gNumSets; set++) {
+		const archived = deletedRow(set);
+		if (archived) {
+			for (const name in archived) options[name + set] = archived[name];
+			continue;
+		}
 		for (let name in PER_SET_OPTIONS) {
 			let type = PER_SET_OPTIONS[name].type;
 			let id = PER_SET_OPTIONS[name].id;
 
 			// Set option value
 			if (name == "sites") {
-				let sortSites = getElement(`sortSites${set}`).checked;
-				let sites = cleanSites(getElement(`${id}${set}`).value, sortSites);
-				options[`${name}${set}`] = sites;
+				const value = getElement(`${id}${set}`).value;
+				const saved = gLoadedOptions[`sites${set}`];
+				// Don't sort a protected hosted list or regenerate its
+				// expressions. Pending edits still go through authorization.
+				if (gSetLocked[set] && options.matchSubdomains === gLoadedOptions.matchSubdomains &&
+						value === saved?.replace(/\s+/g, "\n")) {
+					options[`sites${set}`] = saved;
+					for (const key of DERIVED_SET_OPTIONS) options[key + set] = gLoadedOptions[key + set];
+					continue;
+				}
+				const sites = cleanSites(value, getElement(`sortSites${set}`).checked);
+				options[`sites${set}`] = sites;
 
 				// Get regular expressions to match sites
 				let regexps = getRegExpSites(sites, options["matchSubdomains"]);
@@ -634,8 +682,8 @@ function saveOptions(event) {
 				options[`referRE${set}`] = regexps.refer;
 				options[`keywordRE${set}`] = regexps.keyword;
 			} else if (name == "times") {
-				let times = cleanTimePeriods(getElement(`${id}${set}`).value);
-				options[`${name}${set}`] = times;
+				const times = getElement(`${id}${set}`).value;
+				options[`times${set}`] = gSetLocked[set] ? times : cleanTimePeriods(times);
 			} else if (name == "conjMode") {
 				options[`${name}${set}`] = getElement(`${id}${set}`).selectedIndex == 1;
 			} else if (type == "boolean") {
@@ -651,6 +699,7 @@ function saveOptions(event) {
 			}
 		}
 
+		if (options[`sitesURL${set}`] && getElement(`refreshHosted${set}`).checked) refreshIds.push(options[`timerId${set}`]);
 		needHistoryPerm ||= options[`addHistory${set}`];
 	}
 
@@ -662,7 +711,7 @@ function saveOptions(event) {
 				let def = PER_SET_OPTIONS[name].def;
 				options[`${name}${set}`] = Array.isArray(def) ? def.slice() : def;
 			}
-			for (let name of ["blockRE", "allowRE", "referRE", "keywordRE"]) {
+			for (const name of DERIVED_SET_OPTIONS) {
 				options[`${name}${set}`] = "";
 			}
 		}
@@ -674,34 +723,40 @@ function saveOptions(event) {
 		browser.permissions.request({ permissions: ["history"] });
 	}
 
-	let complete = event.data.closeOptions ? closeOptions : retrieveOptions;
-
-	let message = {
-		type: "options",
-		ordering: gSetReordered ? gSetOrdering : null
-	};
-
-	if (options["sync"]) {
-		// Set sync option in local storage and all options in sync storage
-		browser.storage.local.set({ sync: true });
-		browser.storage.sync.set(options).then(async function () {
-			await browser.runtime.sendMessage(message);
-			$("#form").hide({ effect: "fade", complete: complete });
-		}).catch(function (error) { warn("Cannot set options: " + error); });
-	} else {
-		// Export options to sync storage if selected
-		if (options["autoExportSync"] && !gIsAndroid) {
-			exportOptionsSync(undefined, options); // no event passed, so dialogs suppressed
-		}
-
-		// Set all options in local storage
-		browser.storage.local.set(options).then(async function () {
-			await browser.runtime.sendMessage(message);
-			$("#form").hide({ effect: "fade", complete: complete });
-		}).catch(function (error) { warn("Cannot set options: " + error); });
-	}
+	commitClassicOptions(options,event.data.closeOptions,refreshIds);
 
 	return true;
+}
+
+// Keep the draft and its editor session open until the entire save, including
+// any hosted lists, has committed. A failed fetch can be retried as-is.
+async function commitClassicOptions(options,close,refreshIds=[]) {
+	if (gSavingOptions) return;
+	gSavingOptions=true;
+	const form=getElement("form"),buttons=$("#saveOptions, #saveOptionsClose");
+	form.inert=true;
+	buttons.button("disable");
+	const finish=()=>{
+		gSavingOptions=false;
+		form.inert=false;
+		buttons.button("enable");
+	};
+	let saved=false;
+	try {
+		const request={type:"website-settings",base:gWebsiteBase,options,refreshIds};
+		const {notices}=await browser.runtime.sendMessage({...request,op:"classic-plan"});
+		if(notices.length && !window.confirm(notices.join("\n\n")+"\n\nSave with this carry-forward?")) return;
+		await browser.runtime.sendMessage({...request,op:"classic-save",allowLossy:notices.length>0});
+		saved=true;
+		$("#form").hide({effect:"fade",complete:()=>{
+			finish();
+			if(close) closeOptions(); else retrieveOptions();
+		}});
+	} catch(error) {
+		window.alert(error.message);
+	} finally {
+		if(!saved) finish();
+	}
 }
 
 // Close options tab
@@ -716,34 +771,36 @@ function closeOptions() {
 function retrieveOptions() {
 	//log("retrieveOptions");
 
-	browser.storage.local.get("sync").then(onGotSync, onError);
+	browser.runtime.sendMessage({type:"website-settings",op:"classic-read"}).then(reply=>{
+		gWebsiteBase = reply.base;
+		gAuthoredOptions = reply.authoredOptions ?? {};
+		onGot(reply);
+	},error=>{
+		const notice=document.createElement("p"),link=document.createElement("a");
+		notice.textContent=error.message+" "; link.href=browser.runtime.getURL("website/settings.html");link.textContent="Open website settings";notice.append(link);document.body.prepend(notice);
+	});
 
-	function onGotSync(options) {
-		if(options["sync"]) {
-			gStorageArea = "sync";
-			// Get all options from sync storage
-			browser.storage.sync.get().then(onGot, onError);
-		} else {
-			gStorageArea = "local";
-			// Get all options from local storage
-			browser.storage.local.get().then(onGot, onError);
-		}
-	}
-
-	function onGot(options) {
+	function onGot(reply) {
+		const {options, activeLockdownSets, deletedTimerIds} = reply;
+		clearInterval(gLockTimer);
 		cleanOptions(options);
-		cleanTimeData(options);
-		gStoredTimerIds = {};
+		gLoadedOptions = options;
+		gActiveLockdowns = new Set(activeLockdownSets);
+		gLegacyZeroLimits.clear();
 		for (let set = 1; set <= +options.numSets; set++) {
-			gStoredTimerIds[set] = options[`timerId${set}`];
+			const limit = options[`limitMins${set}`];
+			if (isLegacyZeroLimit(limit)) gLegacyZeroLimits.set(options[`timerId${set}`].toLowerCase(),limit);
 		}
 
 		// Initialize form
-		initForm(options["numSets"]);
+		gDeletedTimerIds = new Set(deletedTimerIds);
+		initForm(options);
 
 		setTheme(options["theme"]);
 
-		showSimplifiedOptions(options["simplified"]);
+		gGeneralLocked = reply.generalLocked;
+		gDraftSimplified = options.simplified;
+		showSimplifiedOptions(gDraftSimplified);
 
 		// Get clock time format
 		gClockTimeOpts = {};
@@ -752,104 +809,9 @@ function retrieveOptions() {
 			gClockTimeOpts.hour12 = (clockTimeFormat == 1);
 		}
 
-		// Get current time in seconds
-		let clockOffset = options["clockOffset"];
-		let now = Math.floor(Date.now() / 1000) + (clockOffset * 60);
-
-		// Get current time/date
-		let timedate = new Date(now * 1000);
-
-		// Get number of minutes elapsed since midnight
-		let mins = timedate.getHours() * 60 + timedate.getMinutes();
-
-		if (gNewOpen) {
-			// Check whether access to options is prevented at this time
-			let apt = options["apt"];
-			let aptMinPeriods = getMinPeriods(apt);
-			for (let mp of aptMinPeriods) {
-				if (mins >= mp.start && mins < mp.end) {
-					$("#alertAccessPreventTimes").html(apt);
-					$("#alertAccessPrevent").dialog("open");
-					$("#alertAccessPrevent").on("dialogclose", closeOptions);
-					return;
-				}
-			}
-		}
-
-		gNewOpen = false;
-
-		// Check whether a lockdown is currently active
-		for (let set = 1; set <= gNumSets; set++) {
-			let timedata = options[`timedata${set}`];
-			let lockdown = (timedata[4] > now);
-			getElement(`cancelLockdown${set}`).disabled = !lockdown;
-		}
-
-		// Check whether access to options should be prevented
-		for (let set = 1; set <= gNumSets; set++) {
-			// Do nothing if set is disabled
-			if (options[`disable${set}`]) continue;
-
-			// Get options
-			let timedata = options[`timedata${set}`];
-			let times = options[`times${set}`];
-			let minPeriods = getMinPeriods(times);
-			let limitMins = options[`limitMins${set}`];
-			let limitPeriod = options[`limitPeriod${set}`];
-			let limitOffset = options[`limitOffset${set}`];
-			let periodStart = getTimePeriodStart(now, limitPeriod, limitOffset);
-			let rollover = options[`rollover${set}`];
-			let conjMode = options[`conjMode${set}`];
-			let days = options[`days${set}`];
-
-			updateRolloverTime(timedata, limitMins, limitPeriod, periodStart);
-
-			// Check day
-			let onSelectedDay = days[timedate.getDay()];
-
-			// Check time periods
-			let withinTimePeriods = false;
-			if (onSelectedDay && times) {
-				// Check each time period in turn
-				for (let mp of minPeriods) {
-					if (mins >= mp.start && mins < mp.end) {
-						withinTimePeriods = true;
-					}
-				}
-			}
-
-			// Check time limit
-			let secsRollover = rollover ? timedata[5] : 0;
-			let afterTimeLimit = (onSelectedDay && limitMins && limitPeriod)
-					&& (timedata[2] == periodStart)
-					&& (timedata[3] >= secsRollover + (limitMins * 60));
-
-			// Check lockdown condition
-			let lockdown = (timedata[4] > now);
-
-			// Check minimum block time condition
-			let withinMinBlock = (timedata[8] > now);
-
-			// Disable options if specified block conditions are fulfilled
-			if (lockdown || withinMinBlock
-					|| (!conjMode && (withinTimePeriods || afterTimeLimit))
-					|| (conjMode && (withinTimePeriods && afterTimeLimit))) {
-				if (options[`prevOpts${set}`]) {
-					gNumSetsMin = set;
-					// Disable options for this set
-					disableSetOptions(set, true);
-					// Disable import options
-					disableImportOptions();
-				}
-				if (options[`prevGenOpts${set}`]) {
-					// Disable general options
-					disableGeneralOptions();
-				}
-			}
-		}
-
 		// Per-set options
 		for (let set = 1; set <= gNumSets; set++) {
+			getElement(`refreshHosted${set}`).checked = false;
 			for (let name in PER_SET_OPTIONS) {
 				let type = PER_SET_OPTIONS[name].type;
 				let id = PER_SET_OPTIONS[name].id;
@@ -876,13 +838,6 @@ function retrieveOptions() {
 
 			// Update show/hide password page options
 			updatePasswordPageOptions(set);
-
-			// Update enabled/disabled state of sub-options
-			updateSubOptions(set);
-
-			if (gIsAndroid) {
-				disableNonAndroidOptions(set);
-			}
 		}
 
 		// General options
@@ -898,131 +853,13 @@ function retrieveOptions() {
 			}
 		}
 
-		updateMoveSetButtons();
+		applyLocks(reply, true);
+		if (reply.watchLocks) gLockTimer = setInterval(refreshLocks, 1000);
 
-		confirmAccess(options);
+		// Authorization is carried by this tab from the main editor.
+		$("#form").show({effect:"fade"});
 	}
 
-	function onError(error) {
-		warn("Cannot get options: " + error);
-		$("#alertRetrieveError").dialog("open");
-	}
-}
-
-// Confirm access to options
-//
-function confirmAccess(options) {
-	if (gAccessConfirmed) {
-		// Access already confirmed
-		$("#form").show({ effect: "fade" });
-		return;
-	}
-
-	let oa = options["oa"];
-	let password = options["password"];
-	let hpp = options["hpp"];
-	let ppp = options["prevPastePassword"];
-
-	function onPaste(e) { e.preventDefault(); }
-
-	if (oa == 1 && password) {
-		gAccessHashCode = hashCode32(password);
-		if (hpp) {
-			$("#promptPasswordInput").attr("type", "password");
-		} else {
-			$("#promptPasswordInput").attr("type", "text");
-		}
-		$("#promptPasswordInput").val("");
-		if (ppp) {
-			$("#promptPasswordInput").on("paste", onPaste);
-		}
-		$("#promptPassword").dialog("open");
-		$("#promptPasswordInput").focus();
-	} else if (oa > 1) {
-		let code = createAccessCode(32);
-		if (oa > 2) {
-			code += createAccessCode(32);
-		}
-		if (oa > 3) {
-			code += createAccessCode(64);
-		}
-		gAccessHashCode = hashCode32(code);
-		let numLines = displayAccessCode(code, options["accessCodeImage"]);
-		resizePromptInputHeight(numLines);
-		$("#promptAccessCodeInput").val("");
-		$("#promptAccessCodeInput").on("paste", onPaste);
-		$("#promptAccessCode").dialog("open");
-		$("#promptAccessCodeInput").focus();
-	} else {
-		gAccessConfirmed = true;
-		$("#form").show({ effect: "fade" });
-	}
-}
-
-// Display access code (as text or image)
-//
-function displayAccessCode(code, asImage) {
-	let codeText = getElement("promptAccessCodeText");
-	let codeImage = getElement("promptAccessCodeImage");
-	let codeCanvas = getElement("promptAccessCodeCanvas");
-
-	let lines = [];
-	let idx = 0;
-	do {
-		let chunk = code.substring(idx, idx + 64)
-		let spaceIdx = chunk.lastIndexOf(" ");
-		if (spaceIdx == -1) {
-			lines.push(chunk);
-			idx += 64;
-		} else {
-			lines.push(chunk.substring(0, spaceIdx));
-			idx += spaceIdx + 1;
-		}
-	} while (idx < code.length);
-
-	if (asImage) {
-		// Display code as image
-		codeText.style.display = "none";
-		codeImage.style.display = "";
-		let ctx = codeCanvas.getContext("2d");
-		ctx.font = "normal 14px monospace";
-		let width = ctx.measureText(code.substring(0, 64)).width + 8;
-		let height = lines.length * 16 + 8;
-		codeCanvas.width = width * devicePixelRatio;
-		codeCanvas.height = height * devicePixelRatio;
-		ctx.scale(devicePixelRatio, devicePixelRatio);
-		codeCanvas.style.width = width + 'px';
-		codeCanvas.style.height = height + 'px';
-		ctx.font = "normal 14px monospace"; // resizing canvas resets font!
-		ctx.fillStyle = "#000";
-		for (let i = 0; i < lines.length; i++) {
-			ctx.fillText(lines[i], 4, 16 * (i+1));
-		}
-	} else {
-		// Display code as text
-		codeText.style.display = "";
-		codeImage.style.display = "none";
-		for (let i = 0; i < lines.length; i++) {
-			codeText.appendChild(document.createTextNode(lines[i]));
-			codeText.appendChild(document.createElement("br"));
-		}
-	}
-
-	return lines.length;
-}
-
-// Convert #promptAccessCodeInput to a textarea and resize its height based
-// on the number of lines of the access code
-//
-function resizePromptInputHeight(numLines) {
-	if (numLines < 2) return;
-	let codeInput = getElement("promptAccessCodeInput");
-	let textarea = document.createElement("textarea");
-	textarea.id = codeInput.id;
-	textarea.font = codeInput.font;
-	textarea.rows = numLines;
-	textarea.cols = codeInput.size;
-	codeInput.replaceWith(textarea);
 }
 
 // Show/hide access password
@@ -1051,8 +888,13 @@ function showClockOffsetTime() {
 function compileExportOptions(passwords) {
 	let options = {};
 
-	// Per-set options
+	// Classic backups cannot mark a row as deleted. Leave it empty rather
+	// than exporting it as a restriction that a fresh import would enforce.
 	for (let set = 1; set <= gNumSets; set++) {
+		if (deletedRow(set)) {
+			options[`sites${set}`] = "";
+			continue;
+		}
 		for (let name in PER_SET_OPTIONS) {
 			if (!passwords && name.startsWith("passwordSetSpec")) continue;
 			let type = PER_SET_OPTIONS[name].type;
@@ -1096,15 +938,32 @@ function compileExportOptions(passwords) {
 		}
 	}
 
+	// The form displays enforced administrator controls as well as the
+	// user's current draft. Only the latter belongs in a portable backup.
+	// Replace protected values after collecting the draft, without adding
+	// fields excluded by the Export Passwords checkbox.
+	const authoredCount = +gAuthoredOptions.numSets;
+	for (const key of Object.keys(options)) {
+		const numbered = /^(.+?)(\d+)$/.exec(key);
+		if (numbered && PER_SET_OPTIONS[numbered[1]] && +numbered[2] > authoredCount) {
+			delete options[key];
+		} else if (Object.hasOwn(gAuthoredOptions, key)) {
+			const value = gAuthoredOptions[key];
+			options[key] = typeof value === "string" ? escape(value) : value;
+		}
+	}
+
 	return options;
 }
 
 // Apply imported options
 //
 function applyImportOptions(options) {
+	// The background resolves imported timer identities before we fill
+	// Classic defaults. This also handles an empty synchronized archive.
 	cleanOptions(options);
 	// Initialize form
-	initForm(options["numSets"]);
+	initForm(options);
 
 	// Per-set options
 	for (let set = 1; set <= gNumSets; set++) {
@@ -1122,7 +981,7 @@ function applyImportOptions(options) {
 				} else if (type == "boolean") {
 					getElement(`${id}${set}`).checked = val;
 				} else if (type == "string") {
-					getElement(`${id}${set}`).value = unescape(val);;
+					getElement(`${id}${set}`).value = val;
 				} else if (type == "array") {
 					for (let i = 0; i < val.length; i++) {
 						getElement(`${id}${i}${set}`).checked = val[i];
@@ -1130,6 +989,7 @@ function applyImportOptions(options) {
 				}
 			}
 		}
+		getElement(`refreshHosted${set}`).checked = false;
 
 		// Apply Chrome-specific options
 		let val = options[`prevExts${set}`];
@@ -1143,12 +1003,7 @@ function applyImportOptions(options) {
 		// Update show/hide password page options
 		updatePasswordPageOptions(set);
 
-		// Update enabled/disabled state of sub-options
-		updateSubOptions(set);
-
-		if (gIsAndroid) {
-			disableNonAndroidOptions(set);
-		}
+		updateSetOptionsState(set);
 	}
 
 	// General options
@@ -1159,7 +1014,7 @@ function applyImportOptions(options) {
 			if (type == "boolean") {
 				getElement(id).checked = options[name];
 			} else if (type == "string") {
-				getElement(id).value = unescape(options[name]);
+				getElement(id).value = options[name];
 			}
 		}
 	}
@@ -1217,61 +1072,15 @@ function importOptions() {
 	reader.onload = processImportFile;
 	reader.readAsText(file);
 
-	function processImportFile(event) {
-		let text = event.target.result;
-		if (!text) {
-			$("#alertImportError").dialog("open");
-			return;
+	async function processImportFile(event) {
+		try {
+			const options = await browser.runtime.sendMessage({type:"website-settings",op:"classic-import",base:gWebsiteBase,text:event.target.result});
+			applyImportOptions(options);
+			$("#tabs").tabs("option", "active", gNumSets);
+			$("#alertImportSuccess").dialog("open");
+		} catch (error) {
+			window.alert(error.message);
 		}
-
-		// Accept both exported text and JSON options.
-		let options = {};
-		let hasOptions = false;
-		if (text.trimStart().startsWith("{")) {
-			try {
-				options = JSON.parse(text);
-				hasOptions = options !== null && typeof options == "object"
-						&& !Array.isArray(options) && Object.keys(options).length > 0;
-			} catch (error) {
-				$("#alertImportError").dialog("open");
-				return;
-			}
-		} else {
-			let regexp = /^(\w+)=(.*)$/;
-			for (let line of text.split(/[\n\r]+/)) {
-				let results = regexp.exec(line);
-				if (results) {
-					let option = results[1];
-					let value = results[2];
-					if (/^days\d+$/.test(option)) {
-						options[option] = decodeDays(value);
-					} else if (/^(true|false)$/.test(value)) {
-						options[option] = isTrue(value);
-					} else {
-						options[option] = value;
-					}
-					hasOptions = true;
-				}
-			}
-		}
-
-		if (!hasOptions) {
-			$("#alertImportError").dialog("open");
-			return;
-		}
-
-		// Preserve passwords if not imported
-		if (options["password"] == undefined) {
-			options["password"] = getElement("accessPassword").value;
-		}
-		if (options["orp"] == undefined) {
-			options["orp"] = getElement("overridePassword").value;
-		}
-
-		applyImportOptions(options);
-
-		$("#tabs").tabs("option", "active", gNumSets);
-		$("#alertImportSuccess").dialog("open");
 	}
 }
 
@@ -1293,49 +1102,6 @@ function exportOptionsJSON() {
 	$("#alertExportSuccess").dialog("open");
 }
 
-// Export options to sync storage
-//
-function exportOptionsSync(event, options) {
-	options = options || compileExportOptions(true);
-
-	browser.storage.sync.set(options).then(onSuccess, onError);
-
-	function onSuccess() {
-		if (event) {
-			$("#alertExportSuccess").dialog("open");
-		}
-	}
-
-	function onError(error) {
-		warn("Cannot export options to sync storage: " + error);
-		if (event) {
-			$("#alertExportSyncError").dialog("open");
-		}
-	};
-}
-
-// Import options from sync storage
-//
-function importOptionsSync(event) {
-	browser.storage.sync.get().then(onGot, onError);
-
-	function onGot(options) {
-		applyImportOptions(options);
-
-		if (event) {
-			$("#tabs").tabs("option", "active", gNumSets);
-			$("#alertImportSuccess").dialog("open");
-		}
-	}
-
-	function onError(error) {
-		warn("Cannot import options from sync storage: " + error);
-		if (event) {
-			$("#alertImportSyncError").dialog("open");
-		}
-	}
-}
-
 // Open diagnostics page
 //
 function openDiagnostics() {
@@ -1347,15 +1113,11 @@ function openDiagnostics() {
 // Swap options for two block sets
 //
 function swapSetOptions(set1, set2) {
-	// Swap disabled state
-	let cl_disabled1 = getElement(`cancelLockdown${set1}`).disabled;
-	let cl_disabled2 = getElement(`cancelLockdown${set2}`).disabled;
-	let disabled1 = gSetDisabled[set1];
-	let disabled2 = gSetDisabled[set2];
-	disableSetOptions(set1, disabled2);
-	disableSetOptions(set2, disabled1);
-	getElement(`cancelLockdown${set1}`).disabled = cl_disabled2;
-	getElement(`cancelLockdown${set2}`).disabled = cl_disabled1;
+	// Move controls whose state does not come from per-set options.
+	const cancel1 = getElement(`cancelLockdown${set1}`), cancel2 = getElement(`cancelLockdown${set2}`);
+	[cancel1.disabled, cancel2.disabled] = [cancel2.disabled, cancel1.disabled];
+	const refresh1 = getElement(`refreshHosted${set1}`), refresh2 = getElement(`refreshHosted${set2}`);
+	[refresh1.checked, refresh2.checked] = [refresh2.checked, refresh1.checked];
 
 	// Swap all per-set options
 	for (let name in PER_SET_OPTIONS) {
@@ -1429,9 +1191,11 @@ function resetSetOptions(set) {
 	updatePasswordPageOptions(set);
 }
 
-// Disable (or re-enable) options for block set
-//
-function disableSetOptions(set, disabled) {
+function updateSetOptionsState(set) {
+	const deleted = !!deletedRow(set);
+	getElement(`deletedSetNotice${set}`).hidden = !deleted;
+	const disabled = gSetLocked[set] || deleted;
+
 	// Disable per-set options
 	for (let name in PER_SET_OPTIONS) {
 		let type = PER_SET_OPTIONS[name].type;
@@ -1450,51 +1214,71 @@ function disableSetOptions(set, disabled) {
 	let items = [
 		"resetOpts",
 		"allDay",
-		"defaultPage", "delayingPage", "blankPage",
+		"defaultPage", "delayingPage", "passwordPage", "blankPage",
 		"clearRegExpBlock", "genRegExpBlock",
 		"clearRegExpAllow", "genRegExpAllow",
 		"clearRegExpKeyword", "genRegExpKeyword",
-		"cancelLockdown"
+		"refreshHosted"
 	];
 	for (let item of items) {
 		getElement(`${item}${set}`).disabled = disabled;
 	}
 
-	gSetDisabled[set] = disabled;
+	updateSubOptions(set);
+	if (gIsAndroid && !deleted) disableNonAndroidOptions(set);
 }
 
-// Disable general options
-//
-function disableGeneralOptions() {
-	// Disable all general options
-	for (let name in GENERAL_OPTIONS) {
-		let id = GENERAL_OPTIONS[name].id;
-		if (id) {
-			getElement(id).disabled = true;
+// Update permissions in place without replacing controls or their drafts.
+function applyLocks({generalLocked, lockedSets, setsProtected}, initial = false) {
+	const generalChanged = generalLocked !== gGeneralLocked;
+	gGeneralLocked = generalLocked;
+	gNumSetsMin = 1;
+	let setChanged = initial, protectedSites = false;
+	for (let set = 1; set <= gNumSets; set++) {
+		const original = gSetOrdering[set];
+		const locked = setsProtected || lockedSets.includes(original) || lockedSets.includes(set);
+		if (locked) {
+			gNumSetsMin = set;
+			protectedSites ||= !!gLoadedOptions[`sites${original}`];
 		}
+		if (!initial && gSetLocked[set] === locked) continue;
+		gSetLocked[set] = locked;
+		updateSetOptionsState(set);
+		getElement(`cancelLockdown${set}`).disabled = locked || !!deletedRow(set) || !gActiveLockdowns.has(original);
+		setChanged = true;
 	}
-
-	// Disable other items
-	let items = [
-		"accessPasswordShow",
-		"exportOptions", "importOptions", "importFile",
-		"exportOptionsJSON",
-		"exportOptionsSync", "importOptionsSync"
-	];
-	for (let item of items) {
-		getElement(item).disabled = true;
+	if (setChanged) updateMoveSetButtons();
+	if (!setChanged && !generalChanged && getElement("numSets").disabled === (generalLocked || setsProtected)) return;
+	for (const {id} of Object.values(GENERAL_OPTIONS)) {
+		if (id) getElement(id).disabled = generalLocked ||
+				(id === "numSets" && setsProtected) || (id === "matchSubdomains" && protectedSites);
+	}
+	for (const id of ["accessPasswordShow", "exportOptions", "exportOptionsJSON", "exportOptionsSync"]) {
+		getElement(id).disabled = generalLocked;
+	}
+	for (const id of ["importOptions", "importFile", "importOptionsSync"]) {
+		getElement(id).disabled = generalLocked || setsProtected || lockedSets.length > 0;
 	}
 }
 
-// Disable import options
-//
-function disableImportOptions() {
-	// Disable all import options
-	let items = [
-		"importOptions", "importFile", "importOptionsSync"
-	];
-	for (let item of items) {
-		getElement(item).disabled = true;
+async function refreshLocks() {
+	if (document.hidden || gSavingOptions) return;
+	const loaded = gLoadedOptions;
+	let locks;
+	try {
+		locks = await browser.runtime.sendMessage({type:"website-settings",op:"classic-locks"});
+	} catch (error) {
+		// Access prevention can start while a draft is open. Leave values
+		// in place and keep checking for the next permitted window.
+		if (loaded === gLoadedOptions && !gSavingOptions) {
+			applyLocks({generalLocked:true, setsProtected:true, lockedSets:[]});
+			getElement("form").title = error.message;
+		}
+		return;
+	}
+	if (loaded === gLoadedOptions && locks.base === gWebsiteBase && !gSavingOptions) {
+		getElement("form").removeAttribute("title");
+		applyLocks(locks);
 	}
 }
 
@@ -1523,60 +1307,19 @@ function disableNonAndroidOptions(set) {
 function updateMoveSetButtons() {
 	for (let set = 1; set <= gNumSets; set++) {
 		// Move-left button
-		let msl_disabled = (set == 1 || gSetDisabled[set] || gSetDisabled[set - 1]);
+		let msl_disabled = (set == 1 || gSetLocked[set] || gSetLocked[set - 1]);
 		getElement(`moveSetL${set}`).disabled = msl_disabled;
 		// Move-right button
-		let msr_disabled = (set == gNumSets || gSetDisabled[set] || gSetDisabled[set + 1]);
+		let msr_disabled = (set == gNumSets || gSetLocked[set] || gSetLocked[set + 1]);
 		getElement(`moveSetR${set}`).disabled = msr_disabled;
 		let tab = getElement(`tabBlockSet${set}`);
-		tab.classList.toggle("block-set-locked", gSetDisabled[set]);
+		tab.classList.toggle("block-set-locked", gSetLocked[set]);
 		let link = tab.querySelector("a");
-		link.title = gSetDisabled[set] ? "This block set is locked."
+		link.title = gSetLocked[set] ? "This block set is locked."
 				: "Drag to reorder. Right-click for set actions.";
 		link.setAttribute("aria-haspopup", "menu");
 		link.setAttribute("aria-controls", "blockSetMenu");
 	}
-}
-
-// Initialize access control prompt
-//
-function initAccessControlPrompt(prompt) {
-	// Create functions for buttons
-	let dialogButtons = {
-		OK: function () {
-			let input = $(`#${prompt}Input`);
-			if (hashCode32(input.val()) == gAccessHashCode) {
-				gAccessConfirmed = true;
-				$("#form").show({ effect: "fade" });
-				$(`#${prompt}`).dialog("close");
-			} else {
-				input.val("");
-				input.effect({ effect: "highlight", color: "#ff0000" });
-				input.focus();
-			}
-		},
-		Cancel: function () {
-			$(`#${prompt}`).dialog("close");
-		}
-	};
-
-	// Initialize prompt dialog
-	$(`#${prompt}`).dialog({
-		autoOpen: false,
-		modal: true,
-		width: 600,
-		buttons: dialogButtons,
-		close: function (event, ui) { if (!gAccessConfirmed) closeOptions(); }
-	});
-
-	// Connect ENTER key to OK button
-	$(`#${prompt}Input`).keydown(
-		function (event) {
-			if (event.which == 13) {
-				dialogButtons.OK();
-			}
-		}
-	);
 }
 
 // Handle keydown event
@@ -1594,30 +1337,6 @@ function handleKeyDown(event) {
 	}
 }
 
-// Reflect saved drag positions without reloading the form or losing other edits.
-//
-function updateSavedTimerPositions(changes, areaName) {
-	if (areaName != gStorageArea) return;
-
-	for (let key in changes) {
-		let match = /^timerId(\d+)$/.exec(key);
-		if (match) gStoredTimerIds[match[1]] = changes[key].newValue;
-	}
-	for (let key in changes) {
-		let match = /^(timerAnchor|timerOffsetX|timerOffsetY)(\d+)$/.exec(key);
-		if (!match) continue;
-		let id = gStoredTimerIds[match[2]];
-		let value = changes[key].newValue;
-		if (!id || typeof value != "string") continue;
-		if (match[1] == "timerAnchor" ? !/^[0-8]$/.test(value) : !checkTimerOffsetFormat(value)) continue;
-		for (let set = 1; set <= gNumSets; set++) {
-			if (getElement(`timerId${set}`).value == id) {
-				getElement(`${match[1]}${set}`).value = match[1] == "timerAnchor" ? value : String(Number(value));
-				break;
-			}
-		}
-	}
-}
 
 /*** STARTUP CODE BEGINS HERE ***/
 
@@ -1638,12 +1357,7 @@ $("div[id^='alert']").dialog({
 	}
 });
 
-// Initialize access control prompts
-initAccessControlPrompt("promptPassword");
-initAccessControlPrompt("promptAccessCode");
-
 document.addEventListener("DOMContentLoaded", retrieveOptions);
 
 window.addEventListener("keydown", handleKeyDown);
 
-browser.storage.onChanged.addListener(updateSavedTimerPositions);

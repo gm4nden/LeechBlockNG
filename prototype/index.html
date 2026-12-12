@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>LeechBlock · Settings preview</title>
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css?v=2"><link rel="stylesheet" href="editor.css?v=6"><link rel="stylesheet" href="preview.css"><link rel="stylesheet" href="components.css?v=3">
+<link rel="stylesheet" href="window-planner.css"><link rel="stylesheet" href="window-timeline.css">
+</head>
+<body>
+<a class="skip" href="#view-title">Skip to selected view</a>
+<header class="mast"><div class="mast-inner"><strong>LeechBlock</strong><span>Settings preview</span><small>Sample data only</small></div></header>
+<div class="layout">
+<aside><button type="button" id="browse" aria-controls="sidebar" aria-expanded="false">Browse settings</button><nav aria-label="Settings navigation" id="sidebar"></nav></aside>
+<main>
+<section class="clock" aria-label="Editing window simulation"><div class="clockface"><strong id="window-status">Loading…</strong><span>Preview clock: <span id="clock-now">Monday · 10:05</span></span><button type="button" id="settings-access" hidden>Unlock settings</button></div>
+<details id="clock-tools"><summary>Move clock</summary><div class="clock-panel"><p class="muted">Changes the editing window only, not the usage preview.</p><div class="row"><label>Local weekday<span data-slot="native-select-wrapper"><select id="clock-day"></select></span></label><label>Local time<input type="time" step="1" id="clock-time" value="10:05:00" required></label><button id="apply-clock" type="button">Set clock</button><button id="next-boundary" type="button">Next boundary</button></div></div></details>
+</section>
+<div id="workspace" hidden><header class="viewhead"><h1 tabindex="-1" id="view-title"></h1><button type="button" id="domains" aria-haspopup="dialog" hidden></button></header>
+<div class="toolbar"><nav class="sections" aria-label="Current view" id="sections"></nav><div class="savebar" id="draft-bar" hidden><div><span id="draft-status"></span><small id="draft-caption"></small></div><div class="actions"><button type="button" id="discard">Discard draft</button><button type="button" class="primary" id="save">Save changes</button></div></div></div>
+<div role="status" aria-live="polite" id="notice"></div><div id="content"></div>
+</div><noscript>Enable JavaScript to try the isolated settings preview.</noscript></main></div>
+<dialog id="confirm" data-slot="dialog-content" aria-labelledby="dialog-title"><form method="dialog"><h2 id="dialog-title" data-slot="dialog-title"></h2><div id="dialog-body"></div><footer data-slot="dialog-footer"><button type="button" value="cancel" autofocus>Cancel</button><button value="ok" class="primary" id="dialog-accept">Confirm</button></footer></form></dialog>
+<script type="module" src="app.mjs?v=2"></script></body></html>

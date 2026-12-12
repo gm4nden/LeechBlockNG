@@ -12,15 +12,18 @@ var gHiddenTimers = new Set();
 var gTimerDrag = null;
 var gTimerLayoutFrame = null;
 var gAlert;
+var gMediaRestore;
+var gMediaHold;
+let mediaHoldVersion = 0, mediaPageHidden = false;
+// The background can restart while this document is still open. A token
+// scoped to this content-script instance identifies that document without
+// putting a referrer, URL or page text in extension session storage.
+const gWebsiteDocumentId = crypto.getRandomValues(new Uint32Array(4)).join("-");
 
 // Notify background script that page has loaded
 //
 function notifyLoaded() {
-	// Register that this script has now loaded
-	browser.runtime.sendMessage({ type: "loaded", url: document.URL });
-
-	// Send URL of referring page to background script
-	browser.runtime.sendMessage({ type: "referrer", referrer: document.referrer });
+	browser.runtime.sendMessage({type:"website-loaded",url:document.URL,documentId:gWebsiteDocumentId,focus:document.hasFocus()});
 }
 
 
@@ -454,7 +457,8 @@ function finishTimerDrag(save) {
 		timer.pending = pending;
 		// Keep the dropped position through stale ticks until the saved update arrives.
 		browser.runtime.sendMessage({
-			type: "timer-position", id: timer.data.id,
+			type: "website-timer-position", ruleId: timer.data.ruleId,
+			url: document.URL, documentId: gWebsiteDocumentId,
 			anchor: pending.position.anchor, x: pending.position.x, y: pending.position.y
 		}).then(response => {
 			if (timer.pending != pending) {
@@ -499,6 +503,7 @@ function showAlert(text) {
 		gAlert.appendChild(alertBox);
 	}
 
+	alertText = gAlert.querySelector(".leechblock-alert-text");
 	// Set text
 	alertText.innerText = text;
 
@@ -514,78 +519,468 @@ function hideAlert() {
 	}
 }
 
-// Check page for keyword(s)
-//
-function checkKeyword(keywordRE, titleOnly) {
-	if (!keywordRE) {
-		return null; // nothing to find!
-	}
 
-	// Get all text from document (including title)
-	let text = document.title;
-	if (!titleOnly && document.body) {
-		text += "\n" + document.body.innerText;
-	}
 
-	// Search text for keywords
-	let matches = keywordRE.exec(text);
-	if (!matches) {
-		return null; // keyword(s) not found
+// Holding a document is separate from restoring playback after a real gate.
+const MEDIA_FRAMES = "iframe,frame";
+const MEDIA_ELEMENTS = "video,audio";
+const MEDIA_SOURCES = ":scope > source[src]";
+
+function mediaSourceKey(url) {
+	// Blob URLs and streams don't identify a resource across page loads.
+	// Don't copy or hash large inline media, or put any URL in the handoff.
+	if (url.length > 4096 || !/^(?:https?|file):\/\//.test(url)) return;
+	// Synchronous FNV-1a 64, split into 32-bit words. This is an equality
+	// hint, not a credential or proof, and works on ordinary HTTP pages.
+	let hi = 0xcbf29ce4, lo = 0x84222325;
+	for (let i = 0; i < url.length; i++) {
+		lo = (lo ^ url.charCodeAt(i)) >>> 0;
+		const product = lo * 435;
+		hi = (Math.imul(hi, 435) + Math.imul(lo, 256) + Math.floor(product / 0x100000000)) >>> 0;
+		lo = product >>> 0;
 	}
-	return matches[0]; // keyword(s) found
+	return hi.toString(16).padStart(8, "0") + lo.toString(16).padStart(8, "0");
 }
 
-// Apply filter
-//
-function applyFilter(filterName, filterCustom) {
-	let filters = {
-		"none": "none",
-		"blur (1px)": "blur(1px)",
-		"blur (2px)": "blur(2px)",
-		"blur (4px)": "blur(4px)",
-		"blur (8px)": "blur(8px)",
-		"blur (16px)": "blur(16px)",
-		"blur (32px)": "blur(32px)",
-		"fade (80%)": "opacity(20%)",
-		"fade (90%)": "opacity(10%)",
-		"fade (100%)": "opacity(0%)",
-		"grayscale": "grayscale(100%)",
-		"invert": "invert(100%)",
-		"sepia": "sepia(100%)",
-		"custom": filterCustom
+function cancelMediaRestore() {
+	if (gMediaRestore) {
+		gMediaRestore();
+		gMediaRestore = null;
+	}
+}
+
+function watchMediaDocument(doc, changed, trackSources = false) {
+	const observer = new MutationObserver(changed);
+	observer.observe(doc, {childList:true, subtree:true,
+		...(trackSources ? {attributes:true, attributeFilter:["src"]} : {})});
+	const frameLoaded = event => {
+		if (event.target.matches?.(MEDIA_FRAMES)) changed();
 	};
-	if (filterName && filters[filterName]) {
-		document.documentElement.style.filter = filters[filterName];
-	} else {
-		document.documentElement.style.filter = "none";
-	}
+	doc.addEventListener("load", frameLoaded, true);
+	if (trackSources) doc.addEventListener("loadedmetadata", changed, true);
+	return () => {
+		observer.disconnect();
+		doc.removeEventListener("load", frameLoaded, true);
+		if (trackSources) doc.removeEventListener("loadedmetadata", changed, true);
+	};
 }
 
+function releaseMediaHold() {
+	if (!gMediaHold) return;
+	gMediaHold.stop();
+	gMediaHold = null;
+}
+
+function pauseWebsiteMedia(message) {
+	if (mediaPageHidden || message.url !== document.URL ||
+			(message.documentId && message.documentId !== gWebsiteDocumentId)) return;
+	if (gMediaHold) return gMediaHold.capture;
+	cancelMediaRestore();
+
+	const entries = [], watched = new Map();
+	const pause = media => { if (media.paused === false) media.pause(); };
+	const stopPlay = event => {
+		if (event.target.matches?.(MEDIA_ELEMENTS)) pause(event.target);
+	};
+	const hasFrame = node => node.matches?.(MEDIA_FRAMES) || node.querySelector?.(MEDIA_FRAMES);
+	function changed(records) {
+		let framesChanged = !records;
+		for (const record of records ?? []) {
+			for (const node of record.addedNodes) {
+				if (node.matches?.(MEDIA_ELEMENTS)) pause(node);
+				node.querySelectorAll?.(MEDIA_ELEMENTS).forEach(pause);
+				framesChanged ||= hasFrame(node);
+			}
+			for (const node of record.removedNodes) framesChanged ||= hasFrame(node);
+		}
+		if (framesChanged) syncFrames();
+	}
+	function syncFrames(capture = false) {
+		const present = new Set();
+		function visit(doc, path) {
+			present.add(doc);
+			if (!watched.has(doc)) {
+				doc.addEventListener("play", stopPlay, true);
+				const stopWatching = watchMediaDocument(doc, changed);
+				watched.set(doc, () => {
+					stopWatching();
+					doc.removeEventListener("play", stopPlay, true);
+				});
+				for (const kind of ["video", "audio"]) {
+					doc.querySelectorAll(kind).forEach((media, index) => {
+						const seconds = media.currentTime, playing = !media.paused && !media.ended;
+						pause(media);
+						if (capture && entries.length < 16 && Number.isFinite(seconds) && (seconds > 0 || playing)) {
+							const sourceKey = !media.srcObject && mediaSourceKey(media.currentSrc || media.src);
+							entries.push({kind, index, seconds, playing, ...(path.length ? {frame:path} : {}),
+								...(sourceKey ? {sourceKey} : {})});
+						}
+					});
+				}
+			}
+			doc.querySelectorAll(MEDIA_FRAMES).forEach((element, index) => {
+				// contentDocument is null for inaccessible cross-origin frames.
+				const child = element.contentDocument;
+				if (child) visit(child, capture
+					? [...path, {index, url:child.URL, id:element.id, name:element.getAttribute("name") ?? ""}]
+					: null);
+			});
+		}
+		visit(document, []);
+		for (const [doc, stop] of watched) if (!present.has(doc)) {
+			stop();
+			watched.delete(doc);
+		}
+	}
+	syncFrames(true);
+	gMediaHold = {
+		capture:{documentId:gWebsiteDocumentId, holdVersion:++mediaHoldVersion, media:entries},
+		stop:() => { for (const stop of watched.values()) stop(); }
+	};
+	return gMediaHold.capture;
+}
+
+// A child player is not the top-level player of the same kind/index. If the
+// expected embed is missing or its route changed, never substitute a neighbor.
+function findWebsiteMedia(target, watch) {
+	const {entry, frames} = target;
+	let doc = document;
+	for (let i = 0; i < (entry.frame?.length ?? 0); i++) {
+		const step = entry.frame[i];
+		watch?.(doc);
+		const element = doc.querySelectorAll(MEDIA_FRAMES)[step.index];
+		const child = element?.contentDocument;
+		if (!child || child.URL !== step.url || element.id !== step.id ||
+			(element.getAttribute("name") ?? "") !== step.name) return frames[i] ? null : undefined;
+		if (frames[i] && frames[i] !== child) return null;
+		frames[i] = doc = child;
+	}
+	watch?.(doc);
+	return doc.querySelectorAll(entry.kind)[entry.index];
+}
+
+function matchesWebsiteMediaSource(media, key) {
+	if (media.srcObject) return false;
+	const src = media.getAttribute("src");
+	if (src !== null) return src ? mediaSourceKey(media.src) === key : undefined;
+	const current = media.currentSrc;
+	if (current && media.readyState >= HTMLMediaElement.HAVE_METADATA) return mediaSourceKey(current) === key;
+	const sources = media.querySelectorAll(MEDIA_SOURCES);
+	// Firefox's standalone media document sets currentSrc directly, even
+	// before metadata arrives. There is no src attribute or <source> list.
+	if (!sources.length) return current ? mediaSourceKey(current) === key : undefined;
+	for (const source of sources) {
+		if (mediaSourceKey(source.src) === key) return null;
+	}
+	return false;
+}
+
+function watchWebsiteMediaSource(media) {
+	// Keep raw source URLs local to this restore for post-binding changes.
+	// currentSrc may be empty until a preload=none player selects a resource.
+	const {src, srcObject} = media;
+	let current = media.currentSrc;
+	const sources = src || srcObject ? null : Array.from(media.querySelectorAll(MEDIA_SOURCES), node => node.src);
+	if (!src && !srcObject && !current && !sources.length) return;
+	return () => {
+		const resolved = media.currentSrc;
+		if (media.src !== src || media.srcObject !== srcObject || (current && resolved && current !== resolved)) return false;
+		if (sources) {
+			const nodes = media.querySelectorAll(MEDIA_SOURCES);
+			if (nodes.length !== sources.length || sources.some((url, i) => url !== nodes[i].src)) return false;
+		}
+		current ||= resolved;
+		return true;
+	};
+}
+
+function restoreWebsiteMedia(message) {
+	// At document_start the player may still be initializing or replacing its
+	// media elements. Leave the handoff with the background until parsing ends.
+	if (message.url !== document.URL || document.readyState === "loading") return false;
+	releaseMediaHold();
+	cancelMediaRestore();
+	const targets = new Set();
+	for (const entry of message.media) {
+		if (entry.playing || entry.seconds > 0) targets.add({entry, frames:entry.frame ? [] : null});
+	}
+	if (!targets.size) return true;
+	let button, routeCheck, waiting = true;
+	const controller = new AbortController();
+	const watchers = new Map();
+	function onRoute() {
+		if (controller.signal.aborted) return false;
+		if (document.URL === message.url) return true;
+		cancelMediaRestore();
+		return false;
+	}
+	function updateButton() {
+		let offer = false, active = false;
+		for (const target of targets) {
+			const opaquePending = target.entry.playing && !target.entry.sourceKey;
+			offer ||= target.retry || (!waiting && !target.media && opaquePending);
+			active ||= waiting || !!target.media || opaquePending;
+		}
+		if (!active) {
+			cancelMediaRestore();
+		} else if (!offer && button) {
+			button.remove();
+			button = null;
+			clearInterval(routeCheck);
+		} else if (offer && !button && document.documentElement) {
+			button = document.createElement("button");
+			button.type = "button";
+			button.className = "leechblock-resume-media";
+			button.textContent = "Resume playback";
+			button.title = "Resume interrupted playback. If this fails, use the page’s own playback controls.";
+			button.addEventListener("click", event => {
+				if (event.currentTarget === button) attempt(true);
+			}, {signal:controller.signal});
+			document.documentElement.append(button);
+			// Older Firefox doesn't emit an event for pushState. Check only
+			// while a control is visible; every media action checks synchronously.
+			if (!window.navigation) routeCheck = setInterval(refresh, 1000);
+		}
+	}
+	function discard(target) {
+		if (target.seek) target.media.removeEventListener("loadedmetadata", target.seek);
+		target.releaseRange?.();
+		targets.delete(target);
+	}
+	function complete(target) {
+		if (!target.seek && !target.releaseRange && !target.playing && !target.retry) targets.delete(target);
+	}
+	function getMedia(target, watch) {
+		const media = findWebsiteMedia(target, watch);
+		if (target.candidate && media !== target.candidate) return null;
+		if (target.media && (media !== target.media || !target.source())) return null;
+		return media;
+	}
+	function stillSelected(target) {
+		if (!onRoute() || !targets.has(target)) return false;
+		if (getMedia(target) === target.media) return true;
+		discard(target);
+		updateButton();
+		return false;
+	}
+	function seek(target) {
+		const {media, entry:{seconds}} = target;
+		// Without byte ranges Firefox can report metadata while only the first
+		// part is seekable. Assigning currentTime then clamps it to that prefix.
+		const canReach = () => {
+			const ranges = media.seekable;
+			return ranges.length && ranges.end(ranges.length - 1) >= seconds;
+		};
+		const partial = seconds > 0 && Number.isFinite(media.duration) && seconds < media.duration && !canReach();
+		if (partial && waiting) {
+			// The range can grow after the last progress and canplaythrough
+			// events. Check only this pending seek until the handoff expires.
+			const finish = () => {
+				target.releaseRange();
+				complete(target);
+				updateButton();
+			};
+			const check = setInterval(() => {
+				if (!stillSelected(target)) return;
+				if (media.seeking || media.currentTime > 1) return finish();
+				if (!canReach()) return;
+				media.currentTime = seconds;
+				finish();
+			}, 150);
+			target.releaseRange = () => {
+				clearInterval(check);
+				media.removeEventListener("seeking", finish);
+				target.releaseRange = null;
+			};
+			media.addEventListener("seeking", finish);
+			media.preload = "auto";
+			return;
+		}
+		try { media.currentTime = seconds; } catch { /* Non-seekable streams. */ }
+	}
+	function play(target, fromButton) {
+		target.playing = true;
+		target.media.play().then(() => {
+			if (!stillSelected(target)) return;
+			target.playing = target.retry = false;
+			complete(target);
+			updateButton();
+		}, () => {
+			if (!stillSelected(target)) return;
+			target.playing = false;
+			target.retry = true;
+			updateButton();
+			if (fromButton && button) button.textContent = "Use the page’s playback controls";
+		});
+	}
+	function refresh() { attempt(false); }
+	function attempt(fromButton) {
+		if (!onRoute()) return;
+		const seen = new Set();
+		const watch = doc => {
+			seen.add(doc);
+			if (watchers.has(doc)) return;
+			const stop = watchMediaDocument(doc, refresh, true);
+			const view = doc.defaultView, navigation = view?.navigation;
+			navigation?.addEventListener("currententrychange", refresh);
+			if (!navigation) {
+				view?.addEventListener("popstate", refresh);
+				view?.addEventListener("hashchange", refresh);
+			}
+			doc.addEventListener("emptied", refresh, true);
+			doc.addEventListener("loadstart", refresh, true);
+			watchers.set(doc, () => {
+				stop();
+				navigation?.removeEventListener("currententrychange", refresh);
+				if (!navigation) {
+					view?.removeEventListener("popstate", refresh);
+					view?.removeEventListener("hashchange", refresh);
+				}
+				doc.removeEventListener("emptied", refresh, true);
+				doc.removeEventListener("loadstart", refresh, true);
+			});
+		};
+		for (const target of targets) {
+			const media = getMedia(target, watch);
+			if (media === null) {
+				discard(target);
+			} else if (target.media) {
+				if (fromButton && target.retry && !target.playing) play(target, true);
+			} else if (media && (waiting || fromButton)) {
+				if (target.entry.sourceKey) {
+					const matches = matchesWebsiteMediaSource(media, target.entry.sourceKey);
+					if (matches === false) discard(target);
+					if (matches === null) {
+						// Let Firefox select a playable <source> without seeking
+						// or playing. Don't let a neighbor take this one's place.
+						target.candidate = media;
+						if (media.preload !== "metadata") media.preload = "metadata";
+					}
+					if (!matches) continue;
+				}
+				const source = watchWebsiteMediaSource(media);
+				if (!source) continue;
+				target.media = media;
+				target.source = source;
+				if (media.readyState >= HTMLMediaElement.HAVE_METADATA) seek(target);
+				else {
+					// A preload=none player won't emit loadedmetadata on its own.
+					target.seek = () => {
+						if (!stillSelected(target)) return;
+						target.seek = null;
+						seek(target);
+						complete(target);
+						updateButton();
+					};
+					media.addEventListener("loadedmetadata", target.seek, {once:true, signal:controller.signal});
+					if (media.preload === "none") media.preload = "metadata";
+				}
+				if (target.entry.playing) play(target, fromButton);
+				else {
+					media.pause();
+					complete(target);
+				}
+			}
+		}
+		for (const [doc, stop] of watchers) if (!seen.has(doc)) {
+			stop();
+			watchers.delete(doc);
+		}
+		updateButton();
+	}
+	const timer = setTimeout(() => {
+		waiting = false;
+		for (const target of targets) if (target.releaseRange) {
+			target.releaseRange();
+			complete(target);
+		}
+		refresh();
+	}, 30000);
+	gMediaRestore = () => {
+		controller.abort();
+		for (const stop of watchers.values()) stop();
+		watchers.clear();
+		for (const target of targets) target.releaseRange?.();
+		targets.clear();
+		clearTimeout(timer);
+		clearInterval(routeCheck);
+		button?.remove();
+	};
+	refresh();
+	return true;
+}
+
+function applyWebsiteFilter(name, custom) {
+	const filters = {
+		none:"none", blur:"blur(16px)", fade:"opacity(10%)",
+		"blur (1px)":"blur(1px)", "blur (2px)":"blur(2px)", "blur (4px)":"blur(4px)",
+		"blur (8px)":"blur(8px)", "blur (16px)":"blur(16px)", "blur (32px)":"blur(32px)",
+		"fade (80%)":"opacity(20%)", "fade (90%)":"opacity(10%)", "fade (100%)":"opacity(0%)",
+		grayscale:"grayscale(100%)", invert:"invert(100%)", sepia:"sepia(100%)",
+		custom
+	};
+	const root = document.documentElement;
+	if (!root) return false;
+	if (name != null && (!filters[name] || !CSS.supports("filter",filters[name]))) return false;
+	if (name != null) {
+		root.style.setProperty("--leechblock-website-filter", filters[name]);
+		root.classList.add("leechblock-website-filter");
+	} else {
+		root.classList.remove("leechblock-website-filter");
+		root.style.removeProperty("--leechblock-website-filter");
+	}
+	return true;
+}
 /*** EVENT HANDLERS BEGIN HERE ***/
 
 function handleMessage(message, sender, sendResponse) {
 
 	switch (message.type) {
 
-		case "alert":
-			showAlert(message.text);
-			break;
-
-		case "filter":
-			applyFilter(message.filterName, message.filterCustom);
-			break;
-
-		case "keyword":
-			let keyword = checkKeyword(message.keywordRE, message.titleOnly);
-			sendResponse(keyword);
-			break;
-
-		case "ping":
-			notifyLoaded();
-			break;
-
-		case "timer":
+		case "website-timer":
 			updateTimer(message.timers);
+			break;
+
+		case "website-alert":
+			if (message.text) showAlert(message.text);
+			else hideAlert();
+			sendResponse(true);
+			break;
+
+		case "website-page-info":
+			if (message.url === document.URL) {
+				const ready = document.readyState !== "loading";
+				sendResponse({
+					url: document.URL, documentId: gWebsiteDocumentId, referrer: document.referrer, focus: document.hasFocus(),
+					...(ready ? { title: document.title, text: message.text ? document.body?.innerText ?? "" : "" } : {})
+				});
+			}
+			break;
+
+		case "website-document-id":
+			if (message.url === document.URL) sendResponse(gWebsiteDocumentId);
+			break;
+
+		case "website-pause-media":
+			sendResponse(pauseWebsiteMedia(message));
+			break;
+
+		case "website-check-media-hold":
+			sendResponse(!!gMediaHold && message.documentId === gWebsiteDocumentId &&
+				message.holdVersion === gMediaHold.capture.holdVersion);
+			break;
+
+		case "website-release-media":
+			if (message.documentId === gWebsiteDocumentId) releaseMediaHold();
+			sendResponse({accepted:true});
+			break;
+
+		case "website-resume-media":
+			sendResponse({accepted: restoreWebsiteMedia(message)});
+			break;
+
+		case "website-filter":
+			sendResponse({accepted: applyWebsiteFilter(message.filter,message.custom)});
 			break;
 
 	}
@@ -593,15 +988,19 @@ function handleMessage(message, sender, sendResponse) {
 }
 
 function onFocus(event) {
-	browser.runtime.sendMessage({ type: "focus", focus: true });
+	browser.runtime.sendMessage({type:"website-focus",url:document.URL,documentId:gWebsiteDocumentId,focus:true});
 }
 
 function onBlur(event) {
 	if (gTimerDrag && gTimerDrag.keyboard) finishTimerDrag(true);
-	browser.runtime.sendMessage({ type: "focus", focus: false });
+	browser.runtime.sendMessage({type:"website-focus",url:document.URL,documentId:gWebsiteDocumentId,focus:false});
 }
 
 function onPageHide(event) {
+	if (!event.isTrusted) return;
+	mediaPageHidden = true;
+	releaseMediaHold();
+	cancelMediaRestore();
 	finishTimerDrag(!!(gTimerDrag && gTimerDrag.keyboard));
 	if (gTimerLayoutFrame !== null) {
 		window.cancelAnimationFrame(gTimerLayoutFrame);
@@ -626,6 +1025,7 @@ notifyLoaded();
 window.addEventListener("focus", onFocus);
 window.addEventListener("blur", onBlur);
 window.addEventListener("pagehide", onPageHide);
+window.addEventListener("pageshow", event => { if (event.isTrusted) mediaPageHidden = false; });
 window.addEventListener("resize", scheduleTimerLayout);
 window.addEventListener("scroll", scheduleTimerLayout);
 document.addEventListener("fullscreenchange", onFullscreenChange);
