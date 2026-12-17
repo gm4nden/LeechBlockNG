@@ -14,9 +14,19 @@ The private package uses the UI assets from the [official LeechBlock NG 1.8 rele
 
 ## Website settings in the private Firefox fork
 
-**Settings** opens the website editor. Change an allowance directly in its restriction row. Use **Preview** to compare saved rules with the draft, including the current usage snapshot. **History → Restore as draft** restores settings, not time spent; nothing takes effect until **Save**.
+**Settings** opens the website editor. Change an allowance directly in its restriction row. Use **Preview** to compare saved rules with the draft, including the current usage snapshot. **History → Restore as draft** restores settings, not time spent. Restored settings take effect when you **Save**.
 
-A fresh install has no website restrictions and no scheduled editing lock. An in-place update keeps the same add-on ID, compatible set and timer identities, counters and explicit protection choices. A delay brought over from Classic still applies separately to each tab and host; a new website entry delay covers the whole visit. All restrictions use one enforcement engine. Block sets with advanced settings appear under **Advanced restrictions**, including those that need the Classic editor for changes. Use **Preview** to simulate these restrictions alongside website rules; a specific page address also tests overlapping website profiles.
+While settings are locked, you can add websites, restrictions on new or existing websites, and shared pools. Configure them in the draft, then choose **Save changes → Save additions**. The confirmation shows when editing reopens. Until then, protected additions can’t be changed or removed. Save edits to existing protected settings separately during an editing window.
+
+Outside an editing window, use an off restriction’s switch and confirm **Turn on**. This applies the saved restriction immediately, across all its websites if shared. Other draft edits stay unsaved. You can’t turn it off again until editing reopens.
+
+In **General settings → Temporary overrides**, set a duration, choose an hourly, daily or weekly limit, and see which rules allow overrides. To opt in, open a restriction’s **Advanced rule settings → Allow temporary override**. You can keep lockdowns firm separately. General settings also controls countdowns, default warnings and subdomain matching. A website’s own warning or subdomain setting takes priority.
+ 
+Use **Protection → Advanced access** for a fallback password or code, password paste restrictions, and daily blackout periods. **General settings → Advanced** contains block-page styling, clock and performance options, and a diagnostics tool that tests addresses against saved restrictions without visiting them.
+
+A fresh install has no website restrictions and no scheduled editing lock. An in-place update keeps the same add-on ID, compatible set and timer identities, counters and explicit protection choices. A delay brought over from Classic still applies separately to each tab and host; a new website entry delay covers the whole visit. All restrictions use one enforcement engine.
+
+Edit existing block sets under **Advanced restrictions**. For a minimum block time, a limit on admission after a delay, or a lock on Firefox pages while blocking, choose **Website → Advanced → Add advanced restriction**. It starts off, with a separate copy of the website’s domain list. Review its matching settings and schedule before switching it on. **Preview** tests it alongside website rules.
 
 Preview compares when a hard block clears and when a filter ends. Enter a web or local file address to test it without opening it. An Advanced restriction can count time on a page even when its title or text exempts it from blocking. In that case the countdown shows the remaining allowance, not when that page will close.
 
@@ -32,13 +42,29 @@ When a block or wait on a local file ends, reopen the file yourself: use Back if
 
 Settings backups contain rules, not browsing time. Importing a matching rule keeps the time already spent in this profile; it cannot recover time from another profile. If you leave Settings with an edited import, reopen it in the same tab. **History → Review retained import** compares your edited draft with the current settings. You must still confirm and save it.
 
-Firefox Sync backups are manual. In **General settings → Browser sync**, **Review synced settings** opens the website backup, or the Classic backup if it is the only one. If both exist, use **Review Classic synced settings** to inspect the Classic copy too. **Upload saved settings** replaces only the website backup, never unsaved edits or the settings and counters used by installations still running Classic.
+Firefox Sync backups are manual. In **General settings → Import & export → Browser sync**, **Review synced settings** opens the website backup, or the Classic backup if it is the only one. If both exist, use **Review Classic synced settings** to inspect the Classic copy too. **Upload saved settings** replaces only the website backup, never unsaved edits or the settings and counters used by installations still running Classic.
 
 Website backups omit passwords and access codes unless you select **Include passwords in export** for a file. Sync always omits them. In General settings, **Review import** and **Review synced settings** keep matching local credentials. If any are missing, enter replacements to use the backup as a draft, or cancel to keep your settings. Replacements stay in this profile.
 
-To update a hosted list without changing its URL, open its block set in **Advanced / Classic settings**. Choose **Show Full Options** if needed, then **Show Advanced Options → Download this list again when I save**. If the download fails or editing is locked, the last saved list stays active.
+To update a hosted list without changing its URL, open **General settings → Advanced → Open classic advanced settings** and select the block set. Choose **Show Full Options** if needed, then **Show Advanced Options → Download this list again when I save**. If the download fails or editing is locked, the last saved list stays active.
 
 Protection applies only to the selected settings and Firefox tabs. It does not make the add-on uninstall-proof. Firefox controls whether an extension can reopen a privileged page or resume media playback; use the supplied reopen or resume instructions when needed.
+
+### Taking a break
+
+Open a time limit’s **Time returns → Change reset pattern**. Choose **Earn time while away** to set a minimum uninterrupted break. At 1 minute earned per 2 minutes away, a 30-minute minimum gives you 15 minutes when you reach it if recovery counts from the start. Choose **After the minimum break** to start earning only then. Returning early loses only pending credit. A zero minimum keeps continuous earning.
+
+For a full refill instead, choose **Reset after an uninterrupted break**. Both methods let you choose whether to leave all matching tabs or simply stop counted use. A shared allowance needs a break across all its websites.
+
+Select **Take a break** (the pause button on a recovery countdown) to leave the site before your time runs out. The same tab shows your remaining allowance, progress toward the minimum and time earned this break. Select **Continue** to return at any time unless another restriction prevents access.
+ 
+If you close the tab or navigate away, open the LeechBlock toolbar popup to check recovery progress. The blocked page also counts as time away. An entry or repeat wait on its own doesn’t count as a break.
+
+**Repeat interruption → Reset after a break** gives you a fresh interval when you stop counted use across all matching tabs for as long as the configured wait. For example, with a 15-minute playback interval and a 60-second wait, pausing for a minute after 14 minutes gives you another 15 minutes. Shorter pauses don’t add up. You can set a different minimum in seconds or choose **Never reset** to keep counting cumulatively. A break doesn’t cancel a wait that’s already due or refund a separate time limit.
+
+New entry delays and repeat interruptions restart the full wait if the waiting page loses focus. To let a wait run in the background, open **Timer starts** and uncheck **Restart the wait when the tab loses focus**.
+
+A low-time warning appears once per restriction. Pausing, switching tabs or navigating does not repeat it. It can warn again after the balance rises above the warning threshold.
 
 **Installed Firefox walkthrough:** [add a restriction](tests/evidence/website-settings/add-restriction.png) → [edit](tests/evidence/website-settings/editable.png) → [preview](tests/evidence/website-settings/draft-preview.png) → [restore as a draft](tests/evidence/website-settings/restore-as-draft.png). Also: [repeat wait](tests/evidence/website-settings/repeat-interruption.png), [shared cap with personal time left](tests/evidence/website-settings/pool-cap-over-repeat.png), [locked editor](tests/evidence/website-settings/locked.png), [upgraded profile](tests/evidence/website-settings/upgraded-profile.png). All screenshots use synthetic data.
 
@@ -80,7 +106,7 @@ Run usage-ordering regression checks with `node --test tests/block-set-ordering.
 
 ## Per-block countdowns
 
-Each block set has a **Countdown Timer** section with its own visibility, size, nine position presets, and signed pixel offsets. Positive X moves right; positive Y moves down. Drag the dotted handle to save a timer's position across pages and browser restarts. Double-click a timer to hide only that timer until the page reloads.
+Each block set has a **Countdown Timer** section with its own visibility, size, nine position presets, and signed pixel offsets. Positive X moves right; positive Y moves down. Drag the dotted handle to save a timer's position across pages and browser restarts. You can move and snap timers even while settings are locked. Double-click a timer to hide only that timer until the page reloads.
 
 New countdown overlays are off by default and use **Medium** size. Existing saved visibility and size choices are preserved.
 
@@ -90,7 +116,7 @@ Click or Tab to a timer's handle to select it. Arrow keys nudge it 1 pixel; Shif
 
 Mouse dragging snaps within 12 pixels of viewport presets and neighboring timers. Neighboring timers can align side-by-side or above/below one another, with their edges touching. Arrow-key nudges do not snap.
 
-Timers with identical presets and offsets stack together, with the shortest countdown at the bottom. Dragging one moves only that timer. Small windows temporarily constrain timers without changing saved offsets. The toolbar badge and countdown threshold remain in General options; hiding an overlay does not disable its badge.
+Timers with identical presets and offsets stack together, with the shortest countdown at the bottom. Dragging one moves only that timer. Timers leave the top 3 pixels clear for page loading bars. Small windows temporarily constrain timers without changing saved offsets. The toolbar badge and countdown threshold remain in General options; hiding an overlay does not disable its badge.
 
 Countdown overlays disappear during page or video fullscreen and return on exit. Countdown updates continue while hidden, and saved visibility and placement do not change.
 

@@ -1,11 +1,11 @@
-import {changes,changeLockReason,settingsKey,windowState,withCurrentAccess,protectionErrors,classicSetName,missingClassicPasswords,classicPasswordProblem} from '../prototype/workspace.mjs';
+import {changes,changeLockReason,settingsKey,windowState,withCurrentAccess,protectionErrors,classicSetName,missingClassicPasswords,classicPasswordProblem,prepareRuleActivation} from '../prototype/workspace.mjs';
 import {sanitizeSchemaOne,validateConfig as validate} from './migration.mjs';
 import {passwordProofs,randomAccessCode} from '../prototype/demo-credentials.mjs';
 import {createEngine,convertCheckpoint} from '../prototype/simulation.mjs';
 import {sameAccounting} from '../prototype/simulation-budget.mjs';
 import {compileInstalledRules,installedUsageSeeds,legacyRuleId} from '../prototype/installed-rules.mjs';
 
-const {MAX_SETS}=globalThis.LeechBlockLegacy;
+const {MAX_SETS,checkTimerOffsetFormat}=globalThis.LeechBlockLegacy;
 export const STATE='websiteSettingsV1', USAGE='websiteUsageV1';
 export function localSecond(epoch) {
   const d=new Date(epoch);
@@ -31,8 +31,8 @@ function ageRetired(old,cp) {
 const statisticsShift=rule=>Number(rule?.classicClockShift ?? (Number(rule?.classicPolicy?.general?.clockOffset)||0)*60_000)||0;
 function accountingRule(rule) {
   const accounting={classicClockShift:statisticsShift(rule)};
-  for(const key of ['id','kind','legacySet','members','amount','period','method','offset',
-    'legacyPeriod','rollover','grants','earn','away','awayBasis']) if(rule[key]!==undefined) accounting[key]=rule[key];
+  for(const key of ['id','kind','legacySet','members','basis','amount','period','method','offset',
+    'legacyPeriod','rollover','grants','earn','away','awayBasis','minBreak','recoveryStart']) if(rule[key]!==undefined) accounting[key]=rule[key];
   return accounting;
 }
 // Keep enough information to retire a former administrator-owned rule even
@@ -480,7 +480,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     validate(cfg,{effectiveLegacyOptions});
     const options=cfg.legacy?.options;
     const problems=missingClassicPasswords(options,config().legacy?.options).map(problem=>`${classicPasswordProblem(options,problem)} ${
-      problem.kind==='set'?'Enter a replacement in History or configure the password in Advanced options.':'Set the password in General settings in Advanced options before saving.'}`);
+      problem.kind==='set'?'Enter a replacement in History or set the password in Advanced restrictions.':'Set the password in the Classic editor under General before saving.'}`);
     if(problems.length) fail(problems.join('\n'));
   }
   function credential() {
@@ -508,17 +508,18 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
   function denyAccess(actor) {
     const p=policy(); if(p.readReason) fail(p.readReason);
     if(challenge(actor)) fail('Unlock website settings before making this change.');
+    return p;
   }
-  function lockedRules() {
-    const bindings=new Set(policy().lockedRuleIds ?? []);
+  function lockedRules(p=policy()) {
+    const bindings=new Set(p.lockedRuleIds ?? []);
     const lockable=new Set(effectiveConfig().rules.filter(rule=>rule.lockWhileBlocked).map(rule=>rule.id));
     for (const site of Object.values(live.snapshot())) for (const binding of site.protectionBindings ?? []) if(lockable.has(binding.id)) bindings.add(binding.id);
     return bindings;
   }
-  function authorize(actor,diff,{protectionRepair=false}={}) {
+  function authorize(actor,diff,{protectionRepair=false,additions}={}) {
     denyAccess(actor);
     const current=config(), p=policy(), locked=lockedRules();
-    const reason=changeLockReason(current,localSecond(clock()),protectionRepair?diff.filter(d=>d.entity!=='protection'):diff,{unlockedWith:settingsKey(current.protection),lockedRuleIds:locked});
+    const reason=changeLockReason(current,localSecond(clock()),protectionRepair?diff.filter(d=>d.entity!=='protection'):diff,{unlockedWith:settingsKey(current.protection),lockedRuleIds:locked,additions});
     if(reason) fail(reason+' Your draft is retained.');
     if(diff.some(d=>{
       if(p.generalLocked && (d.surfaces.includes('general') || d.surfaces.includes('protection'))) return true;
@@ -529,6 +530,15 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     })) fail('A blocking classic set protects these settings. Your draft is retained.');
     if(diff.some(d=>d.entity==='sites' && [...p.lockedSets ?? []].some(n=>current.legacy?.members?.[n]?.includes(d.id)))) fail('This website belongs to a protected classic block set.');
     if (diff.some(d=>d.entity==='rules' && d.id===null) && current.rules.some(r=>r.lockWhileBlocked && locked.has(r.id))) fail('Locked restrictions cannot be reordered.');
+  }
+  function authorizeActivation(activation,p) {
+    const {rule}=activation;
+    if (p.lockedSets?.has(rule.legacySet) ||
+        !effectiveConfig().rules.some(r=>r.id===rule.id && !r.classicPolicy && r.enabled===false))
+      fail('This restriction is not an editable website restriction under the current Classic or managed settings.');
+    const access={unlockedWith:settingsKey(config().protection),lockedRuleIds:lockedRules(p)};
+    const reason=activation.lockReason(localSecond(clock()),access);
+    if(reason) fail(reason+' Your draft is retained.');
   }
   function status(actor,includeData=false) {
     const capturedAt=clock(),second=localSecond(capturedAt), p=policy();
@@ -664,11 +674,57 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
     }
     if(retired!==record.retired) record={...record,retired};
   }
-  async function commit({actor,base,draft,allowLossy=false,notices,imported=false,classicBefore}) {
+  // Called inside both queues. Keep History, the settings revision and usage
+  // checkpoint atomic even for a presentation-only change.
+  async function writeVersion({draft,summary,nextEffective,checkpoint,retired=record.retired,installed=record.installed,notices,activation,actor}) {
+    const revision=record.workspace.revision+1;
+    const version={revision,date:new Date(clock()).toISOString(),summary,config:withCurrentAccess(draft)};
+    const workspace={format:2,revision,config:draft,versions:[...record.workspace.versions,version]};
+    const next={...record,workspace,retired,installed,notices:notices ?? record.notices};
+    const patch={...project(draft),[STATE]:next,[USAGE]:{revision,checkpoint}};
+    if(activation) authorizeActivation(activation,denyAccess(actor));
+    await storage.set(patch);
+    ++epoch; record=next; effective=nextEffective; durableRetired=retired; applyClassic(draft);
+  }
+  // The overlay can move a visible timer without settings access. Never take
+  // a draft here: resolve its current owner and write only the three coordinates.
+  function moveTimer(id,{anchor,offsetX,offsetY}) {
+    return serial(async()=>{
+      if(typeof anchor!=='string' || !/^[0-8]$/.test(anchor) || !checkTimerOffsetFormat(offsetX) || !checkTimerOffsetFormat(offsetY)) return false;
+      const rule=effective.rules.find(r=>r.id===id);
+      if(!rule?.enabled || !rule.timer?.visible || rule.classicPolicy?.managed) return false;
+      const current=config(), {timer}=rule;
+      if(timer.anchor===anchor && timer.offsetX===offsetX && timer.offsetY===offsetY) return true;
+      let draft;
+      if(rule.classicPolicy) {
+        const n=rule.legacySet, legacy=current.legacy;
+        if(legacy?.options['timerId'+n]!==timer.id) return false;
+        const options={...legacy.options,['timerAnchor'+n]:anchor,['timerOffsetX'+n]:offsetX,['timerOffsetY'+n]:offsetY};
+        draft={...current,legacy:{...legacy,options}};
+      } else {
+        const rules=current.rules.map(r=>r.id===id ? {...r,timer:{...r.timer,anchor,offsetX,offsetY}} : r);
+        draft={...current,rules};
+      }
+      checkDraft(draft,current);
+      const nextEffective=compile(draft);
+      await live.transaction(async checkpoint=>{
+        await writeVersion({draft,summary:[`Moved countdown for ${rule.name}`],nextEffective,checkpoint});
+        return {config:nextEffective,checkpoint,movedTimer:id};
+      });
+      return true;
+    });
+  }
+  const commit=args=>saveVersion(args);
+  const enableRule=(actor,base,ruleId)=>saveVersion({actor,base},{ruleId});
+  async function saveVersion({actor,base,draft,allowLossy=false,notices,imported=false,classicBefore,additionsOnly=false}, activationTarget) {
     return serial(async()=>{
       if(base!==revision()) fail('A newer version was saved. Review the latest settings before saving your draft.');
-      validateCandidate(draft); checkDraft(draft, config());
-      const previous=config(),diff=changes(previous,draft,{classicBefore});
+      const previous=config();
+      const p=activationTarget && denyAccess(actor);
+      const activation=activationTarget && prepareRuleActivation(previous,activationTarget.ruleId);
+      if(activation) {authorizeActivation(activation,p);draft=activation.draft;}
+      validateCandidate(draft); checkDraft(draft, previous);
+      const diff=changes(previous,draft,{classicBefore});
       if(!diff.length) fail('Nothing to save.');
       // An unreachable saved schedule may be repaired outside its native
       // window, but never alongside other changes or a challenge change.
@@ -676,20 +732,20 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       const protectionRepair=!!protectionRecovery && !imported && diff.every(d=>d.entity==='protection') &&
         previous.protection.accessMode===draft.protection.accessMode && previous.protection.accessPassword===draft.protection.accessPassword;
       const authDiff=imported?[{entity:'general',surfaces:['general']},...diff]:diff;
-      authorize(actor,authDiff,{protectionRepair});
+      if(additionsOnly && (imported || classicBefore || protectionRecovery)) fail('Only new website settings can be saved during the lock.');
+      const permissions={protectionRepair,additions:additionsOnly ? draft : undefined};
+      if(!activation) authorize(actor,authDiff,permissions);
       await live.transaction(async cp=>{
-      const converted=conversion(draft,cp);
-      if(converted.notices.length && !allowLossy) fail(converted.notices.join('\n')+' Confirm how existing usage will carry forward before saving.');
-      const retired=retireRules(record.retired,effective,converted.config,cp);
-      // Recheck saved policy after async reconciliation, never the draft's schedule.
-      authorize(actor,authDiff,{protectionRepair});
-      const checkpoint=installedCheckpoint(converted);
-      const version={revision:base+1,date:new Date(clock()).toISOString(),summary:diff.map(d=>d.text),config:withCurrentAccess(draft)};
-      const workspace={format:2,revision:version.revision,config:draft,versions:[...record.workspace.versions,version]};
-      const next={...record,workspace,retired,installed:installedAccounting(converted.config),notices:notices ?? record.notices};
-      await storage.set({...project(draft),[STATE]:next,[USAGE]:{revision:workspace.revision,checkpoint}});
-      ++epoch; record=next; effective=converted.config; durableRetired=next.retired; protectionRecovery=''; applyClassic(draft);
-      return {config:effective,checkpoint};
+        const converted=conversion(draft,cp);
+        if(converted.notices.length && !allowLossy) fail(converted.notices.join('\n')+' Confirm how existing usage will carry forward before saving.');
+        const retired=retireRules(record.retired,effective,converted.config,cp);
+        // Recheck saved policy after async reconciliation, never the draft's schedule.
+        if(!activation) authorize(actor,authDiff,permissions);
+        const checkpoint=installedCheckpoint(converted);
+        await writeVersion({draft,summary:diff.map(d=>d.text),nextEffective:converted.config,checkpoint,retired,
+          installed:installedAccounting(converted.config),notices,activation,actor});
+        protectionRecovery='';
+        return {config:effective,checkpoint};
       });
       return status(actor,true);
     });
@@ -714,7 +770,7 @@ export function createRepository({storage,live,initial,clock=Date.now,legacyPoli
       return !!result?.config;
     });
   }
-  return {start,status,unlock,forget,authorize,denyAccess,commit,config,effectiveConfig,revision,retiredStatistics,restartRetiredStatistics,refreshManagedHosted,
+  return {start,status,unlock,forget,authorize,denyAccess,commit,enableRule,moveTimer,config,effectiveConfig,revision,retiredStatistics,restartRetiredStatistics,refreshManagedHosted,
     label:()=>windowState(config().protection,localSecond(clock())).label,
     inspect(actor,draft,checkpoint){
       denyAccess(actor);validateCandidate(draft);

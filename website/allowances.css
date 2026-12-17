@@ -1,0 +1,33 @@
+/* Shared native shadcn/ui Progress adaptation. License: ../prototype/components.css. */
+.allowances {
+  --earned: #8fd7ae;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.allowances > div + div { border-top: 1px solid var(--line); padding-top: 1rem; margin-top: 1rem; }
+.allowances dt { font-weight: 600; }
+.allowances dd { display: grid; gap: 1rem; margin: .625rem 0 0; }
+.allowances [data-slot=progress] { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; align-items: baseline; }
+.allowances [data-slot=progress-label] { font-size: .875rem; }
+.allowances [data-slot=progress-value] { font-size: 1rem; font-weight: 550; }
+.allowances [data-slot=progress-track] { display: flex; grid-column: 1 / -1; height: .5rem; border-radius: 999px; background: var(--control); overflow: hidden; }
+.allowances [data-slot=progress-indicator] { background: var(--ink); }
+.allowances [data-slot=progress-indicator] + div { background: var(--earned); }
+.allowances .hint { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: .875rem; }
+.allowances .hint:empty { display: none; }
+.allowances .recovery { grid-template-columns: 1fr 1fr; gap: .375rem .75rem; }
+.recovery [data-slot=progress-label], .recovery [data-slot=progress-value], .recovery [data-earned] { grid-column: 1 / -1; text-align: center; }
+.recovery [data-slot=progress-label] { color: var(--muted); }
+.recovery [data-slot=progress-value] { font-size: clamp(2rem, 8vw, 3rem); line-height: 1.05; letter-spacing: -.035em; }
+.recovery [data-earned] { font-size: .9375rem; font-weight: 550; color: var(--earned); margin-bottom: .625rem; }
+.recovery [data-slot=departure], .recovery [data-slot=maximum] { font-size: .8125rem; color: var(--muted); }
+.recovery [data-slot=maximum] { text-align: end; }
+.recovery .hint { margin-top: .25rem; }
+@media (max-width: 28rem) {
+  .allowances [data-slot=progress]:not(.recovery) { grid-template-columns: auto; gap: .25rem; }
+}
+@media (forced-colors: active) {
+  .allowances [data-slot=progress-track] { outline: 1px solid CanvasText; }
+  .allowances [data-slot=progress-indicator] { background: Highlight; forced-color-adjust: none; }
+  .allowances [data-slot=progress-indicator] + div { background: CanvasText; }
+}

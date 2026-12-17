@@ -107,7 +107,7 @@ export function compileInstalledRules(config, options=config.legacy?.options, ma
   const managedKeys = new Set(managedOptionKeys);
   const managed = new Set(managedSets);
   const count = Math.min(MAX_SETS, Math.max(managedKeys.has('numSets') ? 0 : Math.max(0,...managed),Math.floor(Number(effective.numSets)||0)));
-  if (!count && effective.numSets === undefined) return source;
+  if (!count && effective.numSets === undefined && !Object.keys(effective).length) return source;
   const general = fields(GENERAL_OPTIONS,effective);
   general.numSets = String(count);
   const archived = new Set(source.legacy?.sets);
@@ -116,7 +116,9 @@ export function compileInstalledRules(config, options=config.legacy?.options, ma
   for (const rule of source.rules) {
     if (rule.classicPolicy) continue;
     owners.set(rule.id,rule.legacySet);
-    if (!rule.legacySet || rule.legacySet <= count && !managed.has(rule.legacySet)) rules.push(rule);
+    // A sparse options archive has no set-count limit. Only an explicit
+    // count may hide an already converted rule, including a navigation delay.
+    if (!rule.legacySet || !managed.has(rule.legacySet) && (effective.numSets === undefined || rule.legacySet <= count)) rules.push(rule);
   }
   // Reserve archived UUIDs even when their rule is hidden by the current
   // count or was deleted. Neither should change a managed slot's identity.
@@ -165,27 +167,28 @@ export function compileInstalledRules(config, options=config.legacy?.options, ma
     if (i < 0) rules.push(rule); else rules.splice(i,0,rule);
   }
   const shift = (Number(general.clockOffset)||0)*60_000;
+  const warningSeconds = Number(general.warnSecs);
+  // Only inherited warnings obey the General navigation-only suppression.
+  const defaultWarning = warningSeconds > 0 && Number.isFinite(warningSeconds) &&
+    {warningSeconds,warnImmediate:general.warnImmediate};
   const result = {...source,classicGeneral:general,sites:sites.map(site => {
-    if (site.classicPolicy || !site.legacyMatch || !archive) return site;
-    const owning = rules.filter(rule=>rule.legacySet && !rule.classicPolicy && rule.members.includes(site.id));
-    if (!owning.length) return site;
-    // A changed managed general option updates the inherited matcher flags,
-    // not the authored domains or custom matching expressions.
-    const inherited = {};
-    if (general.matchSubdomains !== archive.matchSubdomains && site.matchSubdomains === archive.matchSubdomains)
-      inherited.matchSubdomains=general.matchSubdomains;
-    if (general.allowLBWebsite !== archive.allowLBWebsite && site.legacyAllowLBWebsite === archive.allowLBWebsite)
-      inherited.legacyAllowLBWebsite=general.allowLBWebsite;
-    if (general.warnSecs !== archive.warnSecs || general.warnImmediate !== archive.warnImmediate) {
-      const warning = options => positive(options.warnSecs) &&
-        owning.some(rule=>!options.warnImmediate || archive[`activeBlock${rule.legacySet}`]!==false)
-        ? Number(options.warnSecs) : undefined;
-      // An explicitly authored warning duration is not a Classic default.
-      const before=warning(archive);
-      if (site.warningSeconds===before || !site.warningSeconds && before===undefined)
-        inherited.warningSeconds=warning(general) ?? 0;
+    if (site.classicPolicy) return site;
+    const warning = site.warningSeconds === undefined && defaultWarning;
+    if (!site.legacyMatch && site.matchSubdomains === undefined && general.matchSubdomains)
+      return {...site,...warning,matchSubdomains:true};
+    if (site.legacyMatch && archive) {
+      // A changed managed general option updates the inherited matcher flags,
+      // not the authored domains or custom matching expressions.
+      const subdomains = general.matchSubdomains !== archive.matchSubdomains && site.matchSubdomains === archive.matchSubdomains;
+      const documentation = general.allowLBWebsite !== archive.allowLBWebsite && site.legacyAllowLBWebsite === archive.allowLBWebsite;
+      if ((subdomains || documentation) && rules.some(rule=>rule.legacySet && !rule.classicPolicy && rule.members.includes(site.id))) {
+        const inherited = {...site,...warning};
+        if (subdomains) inherited.matchSubdomains=general.matchSubdomains;
+        if (documentation) inherited.legacyAllowLBWebsite=general.allowLBWebsite;
+        return inherited;
+      }
     }
-    return Object.keys(inherited).length ? {...site,...inherited} : site;
+    return warning ? {...site,...warning} : site;
   }),rules:rules.map(rule => rule.classicPolicy || !rule.legacySet
     ? rule : {...rule,classicGeneral:general,classicClockShift:shift})};
   compiled.set(result,source);

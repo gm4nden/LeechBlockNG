@@ -22,7 +22,7 @@ async function setup(t,local=storage(),{initial=backup(),managedSets=new Set()}=
     lockedSets:managedSets,lockedRuleIds:config.rules.filter(rule=>managedSets.has(rule.legacySet)).map(rule=>rule.id)
   })});
   t.after(()=>service.live.stop());
-  const send=async(actor,op,fields={})=>structuredClone(await service.request(structuredClone({op,...fields}),{id:browser.runtime.id,url:root+'website/settings.html',frameId:0,tab:{id:actor}}));
+  const send=async(actor,op,fields={},page='website/settings.html')=>structuredClone(await service.request(structuredClone({op,...fields}),{id:browser.runtime.id,url:root+page,frameId:0,tab:{id:actor}}));
   const read=async actor=>(await send(actor,'load')).workspace;
   const commit=(actor,base,draft,importId)=>send(actor,'commit',{base,draft,importId});
   const inspect=(actor,name)=>send(actor,'inspect-import',{text:JSON.stringify(backup(name))});
@@ -31,6 +31,49 @@ async function setup(t,local=storage(),{initial=backup(),managedSets=new Set()}=
   const leave=actor=>browser.tabs.onUpdated.emit(actor,{url:'about:blank'},{id:actor,url:'about:blank',windowId:1,active:true});
   return {send,read,commit,inspect,accept,review,leave,browser,advance:minutes=>{now=initialTime+minutes*60_000;}};
 }
+
+test('only website settings can activate a saved rule; submitted drafts cannot piggyback and staged imports need fresh approval',async t=>{
+  const f=await setup(t), original=await f.read(1), savedRule=budget(original.config);
+  savedRule.enabled=false;
+  original.config.protection={...protection,surfaces:['sites','general']};
+  await f.commit(1,0,original.config);
+  const plan=await f.inspect(1,'Beta'), approved=await f.accept(1,plan), pending=await f.inspect(1,'Gamma');
+  budget(plan.config).amount=39;
+  const fields={base:1,ruleId:savedRule.id,draft:plan.config,importId:approved.importId,allowLossy:true};
+  f.advance(1);
+  await assert.rejects(f.send(1,'enable-rule',fields,'options.html'),/Open website settings/);
+  await assert.rejects(f.send(null,'enable-rule',fields),/Open website settings/);
+  const {workspace,importApproval}=await f.send(1,'enable-rule',fields);
+  assert.equal(workspace.revision,2);
+  assert.equal(importApproval,undefined);
+  savedRule.enabled=true;
+  assert.deepEqual(workspace.config,original.config);
+  await assert.rejects(f.accept(1,pending),/preview is no longer current/i);
+
+  const rebased=withCurrentAccess(plan.config,workspace.config);
+  const forged=structuredClone(rebased);
+  forged.legacy.options.sites1='unreviewed.example';
+  await assert.rejects(f.commit(1,2,rebased,approved.importId),/review the retained import/i);
+  await assert.rejects(f.review(1,approved.importId,2,forged),/review changed classic/i);
+  const reviewed=await f.review(1,approved.importId,2,rebased);
+  await assert.rejects(f.accept(1,reviewed),/locked/i);
+  f.advance(5);
+  const renewed=await f.accept(1,reviewed);
+  const {workspace:imported}=await f.commit(1,2,reviewed.config,renewed.importId);
+  assert.equal(budget(imported.config).amount,39);
+});
+
+test('the activation message does not satisfy a saved settings challenge',async t=>{
+  const f=await setup(t), {config}=await f.read(1), rule=budget(config);
+  config.protection={...protection,surfaces:['sites'],accessMode:'code'};
+  rule.enabled=false;
+  await f.commit(1,0,config);
+  f.advance(1);
+  const fields={base:1,ruleId:rule.id}, challenge=(await f.send(1,'status')).challenge;
+  await assert.rejects(f.send(1,'enable-rule',{...fields,unlockedWith:'code',value:challenge.code}),/Unlock website settings/);
+  await f.send(1,'unlock',{value:challenge.code});
+  assert.equal(budget((await f.send(1,'enable-rule',fields)).workspace.config).enabled,true);
+});
 
 test('an edited import can be explicitly re-reviewed after a concurrent save without replacing its edits or admitting a new archive',async t=>{
   const f=await setup(t), first=await f.inspect(1,'Beta');
@@ -187,7 +230,7 @@ test('Sync replacements require valid local verifiers and restore both native ch
   const values=plan.missingPasswords.map(field=>field.kind==='settings'?settings:website);
   await assert.rejects(accept(values.map(()=>'')),/missing passwords/);
   await assert.rejects(accept(values.map(()=>'plaintext')),/Invalid protection settings/);
-  await assert.rejects(accept(values.map(v=>v===website?'plaintext':v)),/password admission/);
+  await assert.rejects(accept(values.map(v=>v===website?'plaintext':v)),/Alpha: .*password/i);
   assert.deepEqual((await f.read(2)).config,local.config);
   const approved=await accept(values);
   assert.equal((await f.read(2)).revision,2);

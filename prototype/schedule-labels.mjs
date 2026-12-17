@@ -19,7 +19,7 @@ export function clockLabel(time) {
   return `${+hours % 12 || 12}:${minutes}${Number(seconds) ? ':' + seconds : ''} ${+hours < 12 ? 'AM' : 'PM'}`;
 }
 export function scheduleLabel(windows) {
-  if (!windows?.length) return 'No hours set';
+  if (!windows?.length) return 'No schedule';
   const parts = [];
   for (const {days, start, end} of windows) {
     if (!days?.length || days.some(d => !Number.isInteger(d) || d < 0 || d > 6) || new Set(days).size !== days.length || !timePattern.test(start) || !(timePattern.test(end) || end === '24:00')) return 'Incomplete schedule';

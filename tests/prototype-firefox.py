@@ -144,11 +144,11 @@ def walkthrough(browser, url, screenshots):
     assert edit('yt-short-amount').get_property('value') == '50'
     section('Preview')
     assert 'Short-term limit: 5 min → 15 min left' in text('.preview-impact')
-    assert 'Available allowance: 5 min → 15 min' in text('.preview-impact')
+    assert 'Allowance left: 5 min → 15 min' in text('.preview-impact')
     scenario('three')
-    assert '60-second entry wait' in text('.preview-gate-title') and text('.preview-balance h3') == 'Current allowance: 3 min'
+    assert 'Entry delay: 60 s' in text('.preview-gate-title') and text('.preview-balance h3') == 'Allowance left: 3 min'
     assert 'Short-term limit: 5 min → 15 min left' in text('.preview-impact')
-    assert 'stays at 3 min. Daily limit sets that limit' in text('.preview-impact')
+    assert 'Allowance unchanged: 3 min (limited by Daily limit)' in text('.preview-impact')
     assert not css('.preview-comparison').is_displayed()
     shot('compare-allowances','.preview-gate')
     click('[data-preview-detail=rule-details] > summary')
@@ -199,24 +199,25 @@ def walkthrough(browser, url, screenshots):
     print('PASS Discord daily-only change; closing rejected Ctrl+S; reopening retained unsaved draft.')
 
     baseline = many('#content article')[-1]; baseline.find_element(By.TAG_NAME, 'button').click(); click('#dialog-accept')
-    assert 'Unsaved' in text('#draft-status');shot('restore-draft');save(3)
+    assert 'unsaved' in text('#draft-status');shot('restore-draft');save(3)
     nav('YouTube'); assert edit('yt-short-amount').get_property('value') == '40';section('Preview');scenario('canonical-fresh')
-    assert 'entry wait' in text('.preview-gate-title');preview('start-wait');preview('finish-wait');preview('background-audio');preview('advance-15m')
-    assert 'interruption wait' in text('.preview-gate-title') and 'Short-term limit has the least time left: 25 min' in text('.preview-balance')
-    preview('advance-5m');assert '60-second interruption wait' in text('.preview-gate-title');shot('interruption','.preview-gate')
-    preview('canonical-run');assert 'blocked by Short-term limit' in text('.preview-gate-title') and 'Daily limit has 140 min' in text('.preview-balance')
-    preview('reset-steps'); assert 'entry wait' in text('.preview-gate-title') and css('[data-preview-control=scenario]').get_property('value') == 'canonical-fresh'
+    assert 'Entry delay' in text('.preview-gate-title');preview('start-wait');preview('finish-wait');preview('background-audio');preview('advance-15m')
+    assert 'Repeat interruption' in text('.preview-gate-title') and 'Allowance left: 25 min' in text('.preview-balance') and 'Limiting rule: Short-term limit' in text('.preview-balance')
+    preview('advance-5m');assert 'Repeat interruption: 60 s' in text('.preview-gate-title');shot('interruption','.preview-gate')
+    preview('canonical-run');assert 'blocked by Short-term limit' in text('.preview-gate-title') and 'Daily limit: 140 min left' in text('.preview-balance')
+    preview('reset-steps'); assert 'Entry delay' in text('.preview-gate-title') and css('[data-preview-control=scenario]').get_property('value') == 'canonical-fresh'
     print('PASS restore through new version; canonical repeat wait and hard block at 0/140.')
 
     section('Rules'); fact('youtube-add-picker').click()
-    assert 'days and hours' in text('#youtube-add-block-help') and not css('#draft-bar').is_displayed()
+    assert 'even if time remains' in text('#youtube-add-block-help') and not css('#draft-bar').is_displayed()
     edit('youtube-add-budget').click(); added = css(':focus').get_attribute('data-editor-key'); assert added.endswith('-amount') and not added.startswith('yt-short')
     assert edit(added[:-7]+'-period-preset').is_displayed()
     shot('add-restriction', '[data-rule-id="' + added[:-7] + '"]')
     discard(); edit('yt-short-options').click(); fact('yt-short-refill').click(); fact('yt-short-pattern').click()
     examples = explanations('yt-short-method')
     assert all(fragment in examples[method] for method, fragment in {
-        'fixed':'noon', 'rolling':'3:10–3:20', 'anchored':'first use at 1:10', 'regen':'3 minutes away', 'scheduled':'30 at 4 PM',
+        'fixed':'2 hours from midnight', 'rolling':'3:10–3:20', 'anchored':'first use at 1:10', 'regen':'3 minutes away',
+        'break':'one 80-minute break', 'scheduled':'30 at 4 PM',
     }.items())
     assert selected('yt-short-method') == 'fixed' and not css('#draft-bar').is_displayed()
     shot('reset-choices', '#rule-editor-yt-short-method')
@@ -226,10 +227,59 @@ def walkthrough(browser, url, screenshots):
     choice(edit('yt-short-method'), 'anchored'); assert 'after first use' in fact('yt-short-refill').text
     choice(edit('yt-short-method'), 'regen')
     assert not many('[data-editor-key=yt-short-period-preset]') and 'pausing playback' in explanations('yt-short-awayBasis')['inactive']
-    choice(edit('yt-short-awayBasis'), 'inactive'); assert 'without counted use' in fact('yt-short-refill').text
+    recovery_example = '[data-editor-recovery-example=yt-short]'
+    minimum = lambda: edit('yt-short-minBreak')
+    recovery_start = lambda: edit('yt-short-recoveryStart')
+    assert minimum().get_property('value') == '0' and not recovery_start().is_displayed()
+    assert 'full after 120 minutes' in text(recovery_example)
+    enter(edit('yt-short-away'), '2')
+    assert 'full after 80 minutes' in text(recovery_example)
+    enter(minimum(), '30')
+    assert recovery_start().is_displayed() and recovery_start().get_property('value') == 'retroactive'
+    assert 'restores 15 minutes' in text(recovery_example) and '80 minutes in one break' in text(recovery_example)
+    assert 'Breaks shorter than the minimum leave the balance unchanged' in text(recovery_example)
+    shot('break-recovery', '[data-editor-detail=yt-short-refill]')
+    choice(recovery_start(), 'delayed')
+    assert 'restores 0 minutes' in text(recovery_example) and '110 minutes in one break' in text(recovery_example)
+    enter(edit('yt-short-earn'), '2')
+    assert '70 minutes in one break' in text(recovery_example)
+    choice(recovery_start(), 'retroactive'); enter(edit('yt-short-amount'), '10')
+    assert 'restores 10 minutes' in text(recovery_example) and '30 minutes in one break' in text(recovery_example)
+    enter(edit('yt-short-amount'), '40'); enter(edit('yt-short-earn'), '1')
+    choice(edit('yt-short-awayBasis'), 'inactive')
+    assert 'without counted use' in fact('yt-short-refill').text and 'without counted use' in text(recovery_example)
+    enter(minimum(), '10081')
+    assert minimum().get_attribute('aria-invalid') == 'true'
+    assert 'Minimum uninterrupted break: enter a whole number from 0 to 10080' in text('[data-rule-id=yt-short] .ed-errors')
+    enter(minimum(), '0')
+    assert minimum().get_attribute('aria-invalid') is None and not recovery_start().is_displayed()
+    assert 'full after 80 minutes' in text(recovery_example)
+    enter(minimum(), '30'); choice(recovery_start(), 'delayed')
+    choice(edit('yt-short-method'), 'break')
+    assert minimum().get_property('value') == '80' and selected('yt-short-awayBasis') == 'inactive'
+    assert not many('[data-editor-key=yt-short-earn], [data-editor-key=yt-short-recoveryStart]')
+    assert 'after 80 minutes without counted use' in fact('yt-short-refill').text
+    assert 'resets to 40 minutes, even if time remains' in text(recovery_example)
+    enter(minimum(), '0')
+    assert 'Minimum uninterrupted break: enter a whole number from 1 to 10080' in text('[data-rule-id=yt-short] .ed-errors')
+    enter(minimum(), '75'); choice(edit('yt-short-awayBasis'), 'left')
+    assert 'After 75 minutes with no matching tabs open' in text(recovery_example)
     choice(edit('yt-short-method'), 'scheduled')
     assert edit('yt-short-add-grant').is_displayed() and not many('[data-editor-key=yt-short-away]')
-    choice(edit('yt-short-method'), 'regen'); assert selected('yt-short-awayBasis') == 'inactive'
+    choice(edit('yt-short-method'), 'break'); assert minimum().get_property('value') == '75'
+    choice(edit('yt-short-method'), 'regen')
+    assert minimum().get_property('value') == '30' and recovery_start().get_property('value') == 'delayed'
+    assert selected('yt-short-awayBasis') == 'left'
+    choice(edit('yt-short-method'), 'break')
+    section('Preview'); scenario('twenty')
+    rule_details = css('[data-preview-detail=rule-details]')
+    if not rule_details.get_property('open'):
+        rule_details.find_element(By.TAG_NAME, 'summary').click()
+    draft_short_limit = lambda: next(card.text for card in many('.preview-result:last-child .preview-budget') if card.text.startswith('Short-term limit'))
+    assert 'Reset: Full allowance returns after 75 minutes away in one break' in draft_short_limit()
+    preview('close')
+    assert 'Next reset:' in draft_short_limit()
+    section('Rules'); edit('yt-short-options').click(); fact('yt-short-refill').click(); fact('yt-short-pattern').click()
     choice(edit('yt-short-method'), 'rolling')
     fact('youtube-tracking').click(); assert 'silent tabs' in explanations('youtube-basis')['focused-audio']
     choice(edit('youtube-basis'), 'focused-audio'); assert 'playing audio' in fact('youtube-tracking').text
@@ -248,14 +298,17 @@ def walkthrough(browser, url, screenshots):
     assert selected('yt-short-method')=='rolling' and selected('youtube-basis')=='focused-audio'
     fact('yt-short-schedule').click(); assert edit('yt-short-schedule-0-start').get_property('value')=='22:00'
     discard(); edit('yt-short-options').click(); assert selected('yt-short-method')=='fixed'
-    edit('yt-repeat-options').click(); assert 'Same as entry delay (60 seconds)' in fact('yt-repeat-duration').text
+    edit('yt-repeat-options').click(); assert 'Same as entry delay (60 s)' in fact('yt-repeat-duration').text
     fact('yt-repeat-duration').click(); assert 'future changes' in explanations('yt-repeat-inherit')['entry']
     choice(edit('yt-repeat-inherit'), 'independent'); enter(edit('yt-repeat-waitSeconds'), '75')
-    fact('yt-repeat-wait').click(); edit('yt-repeat-focus').click()
+    fact('yt-repeat-wait').click()
+    restart = edit('yt-repeat-focus').is_selected()
+    edit('yt-repeat-focus').click()
+    assert ('restarts on focus loss' in fact('yt-repeat-wait').text) != restart
     fact('yt-repeat-finish').click(); choice(edit('yt-repeat-continue'), 'false')
-    assert '75 seconds' in fact('yt-repeat-duration').text and 'stay on this tab' in fact('yt-repeat-wait').text and 'Click to continue' in fact('yt-repeat-finish').text
+    assert '75 s' in fact('yt-repeat-duration').text and 'Click Continue' in fact('yt-repeat-finish').text
     discard()
-    print('PASS all five reset examples before editing, keyboard selection, preserved method settings, explained tracking, restrictions and waits.')
+    print('PASS all six reset choices, keyboard selection, live recovery math and validation, preserved method settings, explained tracking, restrictions and waits.')
 
     # Keep two tabs with genuine independent drafts. A save from the stale tab must not overwrite the first.
     tab1=browser.current_window_handle
@@ -282,8 +335,12 @@ def walkthrough(browser, url, screenshots):
     shot('narrow-editor')
     edit('yt-daily-options').click(); no_overflow(); shot('narrow-daily-limit', '[data-rule-id=yt-daily]')
     fact('yt-daily-refill').send_keys(Keys.ENTER); no_overflow()
-    fact('yt-daily-pattern').click(); assert len(explanations('yt-daily-method')) == 5
+    fact('yt-daily-pattern').click(); assert len(explanations('yt-daily-method')) == 6
     no_overflow(); shot('narrow-reset-choices', '#rule-editor-yt-daily-method')
+    choice(edit('yt-daily-method'), 'regen')
+    enter(edit('yt-daily-minBreak'), '30')
+    assert edit('yt-daily-recoveryStart').is_displayed()
+    no_overflow(); shot('narrow-break-recovery', '[data-editor-detail=yt-daily-refill]')
     section('Preview');no_overflow();section('Rules');discard()
     nav('Protection'); assert not css('#domains').is_displayed() and css('#schedule-track').is_displayed()
     no_overflow(); click('#protection-surfaces > summary'); assert 'about:debugging' in text('#content')
@@ -291,7 +348,7 @@ def walkthrough(browser, url, screenshots):
     selected_surfaces = [e.get_attribute('data-surface') for e in many('#protection-surfaces input[data-surface]') if e.is_selected() and e.get_attribute('data-surface').startswith('about:')]
     click('#save'); no_overflow()
     assert text('#dialog-accept') == 'Save and turn off'
-    assert all(target in text('#dialog-body') for target in selected_surfaces) and 'would be locked if protection were enabled' in text('#dialog-body')
+    assert all(target in text('#dialog-body') for target in selected_surfaces) and 'not locked by this schedule' in text('#dialog-body')
     shot('narrow-turn-off', '#confirm'); css('#confirm button[value=cancel]').click()
     nav('Review guide'); assert css('#draft-bar').is_displayed() and 'Review decisions' in text('#content'); discard()
     assert not css('.toolbar').is_displayed()
@@ -302,8 +359,9 @@ def walkthrough(browser, url, screenshots):
     enter(css('#matching-remote-url'),url+'test-blocklist.txt');click('#matching-remote-load')
     wait(lambda:css('#dialog-accept').is_enabled() and 'Refresh' in text('#matching-remote-load'))
     click('#dialog-accept'); fact('linkedin-blocking-options').click(); fact('linkedin-response').click();choice(edit('linkedin-blockAction'),'filter')
-    choice(edit('linkedin-filter'),'grayscale');edit('linkedin-mute').click()
+    choice(edit('linkedin-filter'),'grayscale');enter(edit('linkedin-filterIntensity'),'45');edit('linkedin-mute').click()
     edit('li-block-options').click();fact('li-block-advanced').click();edit('li-block-allowOverride').click()
+    edit('li-block-allowOverLock').click()
     section('Preview')
     def show_preview_detail(name):
         panel=css(f'details[data-preview-detail="{name}"]')
@@ -314,6 +372,7 @@ def walkthrough(browser, url, screenshots):
         return css(f'.preview-gate-{state}').is_displayed()
     test_address('https://example.test/work/report');assert draft_state('allowed')
     test_address('https://example.test/watch');assert draft_state('blocked') and 'grayscale' in text('.preview-gate').lower()
+    assert css('.preview-sample').value_of_css_property('filter') == 'grayscale(0.45)'
     assert '→ Access filtered' in text('.preview-impact')
     show_preview_detail('rule-details'); assert css('.preview-result:first-child .preview-state-allowed').is_displayed()
     show_preview_detail('timed-access');enter(css('[data-preview-control=timer-minutes]'),'1');preview('timer-override')
@@ -843,42 +902,42 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
             return text(f'#{root} .preview-comparison')
 
         root='reset-wait'
-        assert '60 seconds left' in gate_title(root) and allowance(root)=='Current allowance: 1 min'
+        assert '60 s remaining' in gate_title(root) and allowance(root)=='Allowance left: 1 min'
         control(root,'finish-wait').click()
-        assert 'Access allowed' in gate_title(root) and allowance(root)=='Current allowance: 15 min'
+        assert 'Access allowed' in gate_title(root) and allowance(root)=='Allowance left: 15 min'
 
         root='linked-wait'
-        assert 'Start the 20-second entry wait' in gate_title(root) and allowance(root)=='Current allowance: 1 min'
+        assert gate_title(root)=='Entry delay: 20 s' and allowance(root)=='Allowance left: 1 min'
         advance_seconds(root,30)
-        assert 'Start the 20-second entry wait' in gate_title(root) and allowance(root)=='Current allowance: 2 min'
-        assert 'Shared limit has the least time left: 2 min. Hourly limit has 15 min left.' in text(f'#{root} .preview-balance')
+        assert gate_title(root)=='Entry delay: 20 s' and allowance(root)=='Allowance left: 2 min'
+        assert 'Limiting rule: Shared limit. Hourly limit: 15 min left.' in text(f'#{root} .preview-balance')
         control(root,'start-wait').click()
-        assert '20 seconds left' in gate_title(root) and allowance(root)=='Current allowance: 2 min'
+        assert '20 s remaining' in gate_title(root) and allowance(root)=='Allowance left: 2 min'
         control(root,'finish-wait').click()
-        assert 'The wait is over' in gate_title(root) and allowance(root)=='Current allowance: 2 min'
+        assert 'Entry delay complete' in gate_title(root) and allowance(root)=='Allowance left: 2 min'
         advance_seconds(root,40)
-        assert 'The wait is over' in gate_title(root) and allowance(root)=='Current allowance: 10 min'
+        assert 'Entry delay complete' in gate_title(root) and allowance(root)=='Allowance left: 10 min'
         control(root,'continue').click()
-        assert 'Access allowed' in gate_title(root) and allowance(root)=='Current allowance: 10 min'
+        assert 'Access allowed' in gate_title(root) and allowance(root)=='Allowance left: 10 min'
 
         root='classic-navigation'
         control(root,'advance-15m').click()
-        assert 'Access allowed' in gate_title(root) and allowance(root)=='Current allowance: 0 min'
+        assert 'Access allowed' in gate_title(root) and allowance(root)=='Allowance left: 0 min'
         details=comparison(root)
-        assert details.count('this limit is checked on navigation, not continuously')==2 and 'earlier use' not in details, details
+        assert details.count('checked only on navigation')==2 and 'expiring from the rolling limit' not in details, details
         test_page(root,'https://example.test/new-page')
-        assert 'Access allowed' in gate_title(root) and allowance(root)=='Current allowance: 0 min'
+        assert 'Access allowed' in gate_title(root) and allowance(root)=='Allowance left: 0 min'
         details=comparison(root)
-        assert details.count('post-load grace period is delaying')==2 and 'earlier use' not in details, details
+        assert details.count('post-load grace period delays')==2 and 'expiring from the rolling limit' not in details, details
         advance_seconds(root,30)
         assert 'is blocked by Classic hourly limit' in gate_title(root)
         details=comparison(root)
-        assert 'grace period is delaying' not in details and 'checked on navigation' not in details, details
+        assert 'grace period delays' not in details and 'checked only on navigation' not in details, details
 
         root='rolling-zero'
-        assert 'Access allowed' in gate_title(root) and allowance(root)=='Current allowance: 0 min'
+        assert 'Access allowed' in gate_title(root) and allowance(root)=='Allowance left: 0 min'
         details=comparison(root)
-        assert details.count('earlier use is dropping out of the rolling limit now')==2, details
+        assert details.count('Earlier use is expiring from the rolling limit')==2, details
 
         open_detail('converted','rule-details')
         draft_budget='#converted .preview-comparison > section:last-child .preview-budget'
@@ -891,41 +950,41 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
 
         assert 'Draft allowance: now applies' in text('#excepted .preview-impact')
         test_page('excepted','https://example.test/free/lesson')
-        assert 'No matching restrictions apply to this tab' in text('#excepted .preview-gate')
+        assert 'Access allowed · outside restriction scope' in gate_title('excepted')
         assert 'now applies' not in text('#excepted .preview-gate')
         open_detail('excepted','rule-details')
         assert 'Outside page or tab scope' in text('#excepted .preview-budget')
         control('excepted','close').click()
-        assert 'Site closed' in text('#excepted .preview-gate-title')
+        assert 'Tab closed' in text('#excepted .preview-gate-title')
         assert 'Would block on return' not in text('#excepted .preview-comparison')
         control('excepted','return').click()
-        assert 'Normal browsing' in text('#excepted .preview-gate-title')
+        assert 'Access allowed · outside restriction scope' in gate_title('excepted')
 
         for root in ('auto-return','manual-return'):
             manual=root=='manual-return'
             gate=text(f'#{root} .preview-gate')
-            assert any('Hard block clears on the original page:' in line and local_time(21) in line for line in gate.splitlines()), gate
-            wait='click Start wait to begin the 10-second entry wait' if manual else 'starts a 10-second entry wait automatically'
+            assert any('Original page hard block clears:' in line and local_time(21) in line for line in gate.splitlines()), gate
+            wait='select Start wait for the entry delay (10 s)' if manual else 'Returning starts the entry delay (10 s)'
             assert wait in gate and 'Earliest access' not in gate, gate
             if manual:
-                assert 'Click Continue once the wait ends' in gate, gate
+                assert 'Select Continue after the wait' in gate, gate
             control(root,'advance-1m').click()
-            assert 'No hard block predicted if you return' in text(f'#{root} .preview-gate')
+            assert 'No hard block predicted on return now' in text(f'#{root} .preview-gate')
             control(root,'return').click()
             if manual:
-                assert 'Start the 10-second entry wait' in text(f'#{root} .preview-gate-title')
+                assert gate_title(root)=='Entry delay: 10 s'
                 control(root,'start-wait').click()
-            assert '10 seconds left' in text(f'#{root} .preview-gate-title')
+            assert '10 s remaining' in gate_title(root)
             control(root,'finish-wait').click()
             if manual:
-                assert 'The wait is over' in text(f'#{root} .preview-gate-title')
+                assert 'Entry delay complete' in gate_title(root)
                 control(root,'continue').click()
             assert 'Access allowed' in text(f'#{root} .preview-gate-title')
 
         for root in ('filter-return','grace-return'):
             test_page(root,'https://example.test/article')
             gate=text(f'#{root} .preview-gate')
-            assert 'Hard block clears on the original page' in gate and 'entry wait' not in gate, gate
+            assert 'Original page hard block clears' in gate and 'entry delay' not in gate, gate
             control(root,'advance-1m').click()
             control(root,'return').click()
             assert ('is filtered' if root=='filter-return' else 'Access allowed') in text(f'#{root} .preview-gate-title')
@@ -936,12 +995,12 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
 
         root='expiring-return'
         gate=text(f'#{root} .preview-gate')
-        assert 'starts a 120-second entry wait' in gate and 'the page may open sooner' in gate, gate
-        assert 'Click Continue only if it appears' in gate and 'Click Continue once the wait ends' not in gate, gate
+        assert 'Returning starts the entry delay (120 s)' in gate and 'Access may resume sooner' in gate, gate
+        assert 'Select Continue if shown' in gate and 'Select Continue after the wait' not in gate, gate
         shot('preview-expiring-wait','#expiring-return .preview-gate')
         control(root,'advance-1m').click()
         control(root,'return').click()
-        assert '120 seconds left' in text(f'#{root} .preview-gate-title')
+        assert '120 s remaining' in gate_title(root)
         control(root,'advance-1m').click()
         assert 'Access allowed' in text(f'#{root} .preview-gate-title')
         assert not browser.find_elements(By.CSS_SELECTOR,f'#{root} [data-preview-control=continue]')
@@ -950,14 +1009,14 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
         test_page(root,'https://example.test/article','Lesson')
         advance_seconds(root,35)
         gate=text(f'#{root} .preview-gate')
-        assert 'Accounting only: 25 s left' in gate and 'This profile does not block this page' in gate, gate
-        assert 'Headline limit timer has 25 s left' in gate and 'will block access' not in gate, gate
+        assert '25 s left (usage tracking only)' in gate, gate
+        assert 'Headline limit timer expires at' in gate and 'blocks access' not in gate, gate
         shot('preview-accounting-only','#title-timer .preview-gate')
         open_detail(root,'rule-details')
         comparison=text(f'#{root} .preview-comparison')
-        assert comparison.count('Accounting only: 25 s left')==2 and 'No active time limit' not in comparison, comparison
+        assert comparison.count('25 s left (usage tracking only)')==2 and 'No active time limit' not in comparison, comparison
         advance_seconds(root,25)
-        assert 'Normal browsing' in text(f'#{root} .preview-gate-title')
+        assert 'Access allowed · outside restriction scope' in gate_title(root)
         assert not browser.find_elements(By.CSS_SELECTOR,f'#{root} .preview-gate .preview-warning')
 
         test_page('selected-lock','https://example.test/article')
@@ -972,7 +1031,7 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
 
         test_page('file-return','file:///lesson.html')
         gate=text('#file-return .preview-gate')
-        assert 'Firefox cannot automatically reopen a local file' in gate and 'Automatic retry' not in gate, gate
+        assert 'Firefox cannot reopen local files automatically' in gate and 'Automatic retry' not in gate, gate
         advance_seconds('file-return',6)
         assert 'Tab redirected' in text('#file-return .preview-gate-title')
         control('file-return','return').click()
@@ -1016,7 +1075,7 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
     assert 'Page access:' in impact and page_return in impact and filter_end in impact and 'Unfiltered access:' not in impact, impact
     css('#predictions [data-preview-detail=rule-details] > summary').click()
     saved=text('#predictions .preview-comparison > section:first-child')
-    assert 'Earliest possible access:' in saved and page_return in saved
+    assert 'Earliest access:' in saved and page_return in saved
     assert 'Earliest unfiltered access:' in saved and filter_end in saved
     css('#predictions [data-preview-control=advance-10m]').click()
     assert 'If Firefox can apply the filter, the page is accessible now' in text('#predictions .preview-gate')
@@ -1030,7 +1089,7 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
     assert css('#blank-response [data-preview-control=password-submit]').is_displayed()
 
     # The blank destination is unchanged, but the source opening moves.
-    revisit='Hard block clears on the original page:'
+    revisit='Original page hard block clears:'
     changed_opening=local_time(60)
     impact=text('#blank-opening .preview-impact')
     assert 'Original page hard block clears:' in impact and page_return in impact and changed_opening in impact, impact
@@ -1043,7 +1102,7 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
     shot('preview-blank-revisit','#blank-opening .preview-gate')
     advance_seconds('blank-opening',40*60)
     assert css('#blank-opening [aria-label="Simulated blank page"]').is_displayed()
-    assert 'Showing a blank page' in text('#blank-opening .preview-comparison > section:first-child')
+    assert 'Blank page' in text('#blank-opening .preview-comparison > section:first-child')
     control('blank-opening','return').click()
     assert 'Access allowed' in text('#blank-opening .preview-gate-title')
 
@@ -1051,14 +1110,14 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
     test_page('redirected-opening','https://example.test/article')
     gate=text('#redirected-opening .preview-gate')
     assert 'The destination is blocked' in gate and 'https://break.test/' in gate, gate
-    assert any('Earliest possible access to the destination:' in line and filter_end in line for line in gate.splitlines()), gate
+    assert any('Earliest access to the destination:' in line and filter_end in line for line in gate.splitlines()), gate
     assert any(revisit in line and page_return in line for line in gate.splitlines()), gate
     assert 'Automatic retry' not in gate
     open_detail('redirected-opening','rule-details')
     saved=text('#redirected-opening .preview-comparison > section:first-child')
-    assert 'No end to the hard block predicted for the original page.' in saved, saved
+    assert 'No end predicted for the original page hard block.' in saved, saved
     impact=text('#redirected-opening .preview-impact')
-    assert 'Original page hard block clears: no predicted release →' in impact and page_return in impact, impact
+    assert 'Original page hard block clears: no predicted opening →' in impact and page_return in impact, impact
     shot('preview-redirect-revisit','#redirected-opening .preview-gate')
     control('redirected-opening','advance-15m').click()
     assert 'The destination is blocked' in text('#redirected-opening .preview-gate-title')
@@ -1069,14 +1128,14 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
     test_page('custom-retry','https://example.test/article')
     gate=text('#custom-retry .preview-gate')
     assert revisit in gate and local_time(21) in gate, gate
-    assert 'Automatic retry from the custom block page:' in gate and local_time(21,2) in gate, gate
+    assert 'Automatic retry (custom block page):' in gate and local_time(21,2) in gate, gate
     shot('preview-custom-retry','#custom-retry .preview-gate')
     advance_seconds('custom-retry',3)
     assert 'Tab redirected' in text('#custom-retry .preview-gate-title')
     advance_seconds('custom-retry',2)
     assert 'Access allowed' in text('#custom-retry .preview-gate-title')
 
-    assert 'Start the 20-second entry wait' in text('#waits .preview-gate-title')
+    assert text('#waits .preview-gate-title')=='Entry delay: 20 s'
     css('#waits [data-preview-control=start-wait]').click()
     assert '20 s' in text('#waits [data-preview-control=finish-wait]')
     css('#waits [data-preview-control=finish-wait]').click()
@@ -1087,7 +1146,7 @@ def preview_parity(browser, url, screenshots, *, presentation=False):
     cards=browser.find_elements(By.CSS_SELECTOR,'#shared-roles .preview-comparison > section')
     assert len(cards)==2
     for card in cards:
-        assert 'Reading limit — Next possible opening' in card.text and 'Reading limit — Earliest filter end' in card.text
+        assert 'Reading limit — Earliest opening' in card.text and 'Reading limit — Earliest filter end' in card.text
     css('#excluded-filter [data-preview-detail=page-test] > summary').click()
     css('#excluded-filter [data-preview-control=page-url]').send_keys('https://example.test?mode=lb-custom')
     css('#excluded-filter [data-preview-control=page-test-submit]').click()

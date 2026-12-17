@@ -278,6 +278,105 @@ test('a period edit re-encodes the effective offset unless Classic explicitly ed
   assert.equal(classicPeriod.options.limitOffset1,'23','a Classic-side period edit must also carry the effective native reset offset');
 });
 
+test('Classic conversion carries website presentation and lockdown preferences without applying them to ordinary saves',()=>{
+  const config=profile(), site=config.sites[0], rule=config.rules[0];
+  Object.assign(site,{customMsg:'Study first.\nTry again later.',reloadSecs:45,addHistory:true});
+  Object.assign(rule,{allowOverride:true,allowOverLock:false});
+  const previous=config.legacy.options;
+  const saved=classicDraft(config,previous,{...previous,setName1:'Renamed'},compile,now);
+  assert.deepEqual(saved.losses,[]);
+  assert.deepEqual(saved.draft.sites,[site]);
+  assert.equal(saved.draft.rules[0].allowOverLock,false);
+  for(const key of ['customMsg','reloadSecs','addHistory','allowOverride','allowOverLock']) {
+    assert.equal(saved.draft.legacy.options[key+1],previous[key+1]);
+  }
+
+  const forceClassic={closeTab1:false,minBlock1:'1'};
+  const {options,losses}=convert(config,forceClassic);
+  assert.deepEqual(losses,[]);
+  assert.equal(options.customMsg1,site.customMsg);
+  assert.equal(options.reloadSecs1,'45');
+  assert.equal(options.addHistory1,true);
+  assert.equal(options.allowOverride1,true);
+  assert.equal(options.allowOverLock1,false);
+  const explicit=convert(config,{...forceClassic,customMsg1:'Classic message',reloadSecs1:'60'});
+  assert.equal(explicit.options.customMsg1,'Classic message');
+  assert.equal(explicit.options.reloadSecs1,'60');
+
+  const archived=profile({allowOverLock1:false});
+  archived.rules[0].allowOverride=true;
+  assert.equal(convert(archived,forceClassic).options.allowOverLock1,true,
+    'the Website rule defaults to allowing override during lockdown, irrespective of a dormant Classic choice');
+});
+
+test('Classic conversion uses filter presets when exact and custom CSS for other strengths',()=>{
+  for(const [filter,intensity,custom,preset,css] of [
+    ['blur',undefined,undefined,'blur (16px)',''],
+    ['blur',8,undefined,'blur (8px)',''],
+    ['fade',80,undefined,'fade (80%)',''],
+    ['fade',0,undefined,'custom','opacity(100%)'],
+    ['grayscale',45,undefined,'custom','grayscale(45%)'],
+    ['sepia',undefined,undefined,'sepia',''],
+    ['custom',undefined,'contrast(120%) sepia(25%)','custom','contrast(120%) sepia(25%)'],
+  ]) {
+    const config=profile();
+    Object.assign(config.sites[0],{blockAction:'filter',filter,filterIntensity:intensity,filterCustom:custom,mute:true});
+    const {options,losses}=convert(config,{closeTab1:false,minBlock1:'1'});
+    assert.deepEqual(losses,[]);
+    assert.equal(options.applyFilter1,true);
+    assert.equal(options.filterName1,preset);
+    assert.equal(options.filterCustom1,css);
+    assert.equal(options.filterMute1,true);
+  }
+});
+
+test('a shared rule discloses distinct website controls rather than applying one site’s values to both',()=>{
+  const config=profile(), [first]=config.sites;
+  Object.assign(first,{blockAction:'filter',filter:'blur',filterIntensity:2,customMsg:'Read first',reloadSecs:15,addHistory:true});
+  const second={...first,id:'second',name:'Other site',patterns:['other.example'],
+    filterIntensity:4,customMsg:'Work first',reloadSecs:30,addHistory:false};
+  config.sites.push(second);
+  config.rules[0].members.push(second.id);
+  const forceClassic={closeTab1:false,minBlock1:'1'};
+  const {options,losses}=convert(config,forceClassic);
+  assert.equal(options.applyFilter1,true,'the shared response is still representable');
+  assert.match(losses.join('\n'),/blocked-page message.*automatic retry.*blocked-visit history.*page filter/i);
+
+  const explicit=convert(config,{...forceClassic,filterName1:'custom',filterCustom1:'blur(6px)'});
+  assert.equal(explicit.options.filterCustom1,'blur(6px)');
+  assert.doesNotMatch(explicit.losses.join('\n'),/page filter/i);
+});
+
+test('Classic conversion carries keyword expressions while disclosing the change to usage accounting',()=>{
+  const config=profile();
+  Object.assign(config.sites[0],{regexKeyword:'\\bpractice\\b',keywordMode:'allow',keywordScope:'title'});
+  const {options,losses}=convert(config);
+  assert.equal(options.regexpKeyword1,'\\bpractice\\b');
+  assert.equal(options.allowKeywords1,true);
+  assert.equal(options.titleOnly1,true);
+  assert.match(losses.join('\n'),/keyword usage accounting/i);
+  assert.doesNotMatch(losses.join('\n'),/custom website matching/i);
+
+  const explicit=convert(config,{regexpKeyword1:'lecture'});
+  assert.equal(explicit.options.regexpKeyword1,'lecture');
+  assert.doesNotMatch(explicit.losses.join('\n'),/keyword usage accounting/i);
+});
+
+test('Classic conversion warns about explicit site warning values without changing general settings',()=>{
+  for(const [general,website,disclosesLoss] of [
+    ['45',undefined,false],
+    ['45',0,true],
+    ['',0,true],
+    ['45',45,true],
+  ]) {
+    const config=profile({warnSecs:general});
+    if(website!==undefined) config.sites[0].warningSeconds=website;
+    const {options,losses}=convert(config);
+    assert.equal(options.warnSecs,general);
+    assert.equal(losses.some(message=>/website-specific advance warning/i.test(message)),disclosesLoss);
+  }
+});
+
 test('Classic conversion previews the actual accounting loss from tab activity scope',()=>{
   for(const [scope,basis,focused,mode,charges] of [
     ['active','open',false,'1',60],

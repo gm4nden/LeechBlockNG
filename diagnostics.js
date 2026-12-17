@@ -2,140 +2,71 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-function log(message) { console.log("[LBNG] " + message); }
-function warn(message) { console.warn("[LBNG] " + message); }
+const form = document.getElementById("form");
+const input = document.getElementById("url");
+const submit = document.getElementById("testURL");
+const results = document.getElementById("results");
+const status = document.getElementById("diagnostic-status");
+const invalidURL = "Enter a complete HTTP, HTTPS, or file URL.";
+const outcomes = {
+	"match": "Matches for blocking",
+	"no-match": "Does not match for blocking",
+	"conditional": "Match depends on page or navigation details",
+	"count-only": "Allowed and eligible to count toward usage",
+};
+const privacyScope = {normal: "Non-private tabs only", private: "Private tabs only", any: "Any privacy mode"};
+const tabScope = {active: "Active tabs only", background: "Background tabs only", any: "Any tab"};
+const singleLine = text => text.replace(/[\r\n]+/g, " ");
 
-var gOptions;
-
-// Initialize form
-//
-function initForm() {
-	//log("initForm");
-
-	// Set up JQuery UI widgets
-	$("#testURL").button();
-	$("#testURL").click(testURL);
-	$("#url").keydown(
-		function (event) {
-			if (event.which == 13) {
-				testURL();
-			}
-		}
-	);
-
-	// Clear text fields
-	$("#url").val("");
-	$("#results").val("");
+function describe(row) {
+	const heading = row.source === "advanced" ? `Advanced block set: ${singleLine(row.ruleName)}` :
+		`Website restriction: ${singleLine(row.ruleName)} · Website: ${singleLine(row.siteName)}`;
+	const lines = [heading, row.enabled ? outcomes[row.result] : "Disabled for enforcement"];
+	if (row.referrer) lines.push(`Referrer unresolved: a matching referrer can ${row.referrer === "allow" ? "exempt the page" : "target the page"}.`);
+	if (row.keyword) {
+		const scope = row.keyword.scope === "title" ? "the page title" : "the page title and text";
+		lines.push(`Keyword unresolved: a match in ${scope} ${row.keyword.mode === "allow" ? "can exempt the page" : "is required"}.`);
+	}
+	lines.push(`Scope: ${privacyScope[row.privacy]} · ${tabScope[row.tabScope]}`);
+	return lines.join("\n");
 }
 
-// Initialize page
-//
-function initializePage() {
-	//log("initializePage");
+input.addEventListener("input", () => {
+	results.value = "";
+	status.textContent = "";
+	input.removeAttribute("aria-invalid");
+});
 
-	browser.storage.local.get("sync").then(onGotSync, onError);
-
-	function onGotSync(options) {
-		if (options["sync"]) {
-			browser.storage.sync.get().then(onGot, onError);
+form.addEventListener("submit", async event => {
+	event.preventDefault();
+	if (submit.disabled) return;
+	const url = input.value;
+	results.value = "";
+	input.removeAttribute("aria-invalid");
+	submit.disabled = true;
+	status.textContent = "Testing saved restrictions…";
+	try {
+		const {rows} = await browser.runtime.sendMessage({type: "website-settings", op: "diagnose", url});
+		if (input.value !== url) return;
+		results.value = rows.map(describe).join("\n\n");
+		status.textContent = rows.length ? "URL test complete." : "No saved website restrictions or advanced block sets to test.";
+	} catch (error) {
+		if (input.value !== url) return;
+		const message = error?.message;
+		if (message === invalidURL) {
+			status.textContent = invalidURL;
+			input.setAttribute("aria-invalid", "true");
+			input.focus();
+		} else if (message === "Unlock website settings before making this change.") {
+			status.textContent = "Unlock website settings before opening Diagnostics.";
+		} else if (message === "Classic access prevention is active. Try again outside its blocked hours.") {
+			status.textContent = message;
 		} else {
-			browser.storage.local.get().then(onGot, onError);
+			status.textContent = "Could not test the URL against saved restrictions.";
 		}
-	}
-
-	function onGot(options) {
-		gOptions = options;
-
-		cleanOptions(gOptions);
-
-		// Initialize form
-		initForm();
-
-		setTheme(gOptions["theme"]);
-
-		$("#form").show();
-	}
-
-	function onError(error) {
-		warn("Cannot get options: " + error);
-		$("#alertRetrieveError").dialog("open");
-	}
-}
-
-// Test URL
-//
-function testURL() {
-	if (!gOptions) return;
-
-	let url = $("#url").val();
-
-	// Check URL format
-	if (!getParsedURL(url).page) {
-		$("#alertBadTestURL").dialog("open");
-		return;
-	}
-
-	// Generate results for regexp matches
-	let results = "";
-	let numSets = gOptions["numSets"];
-	for (let set = 1; set <= numSets; set++) {
-		// Add header
-		let setName = gOptions[`setName${set}`];
-		let header = setName
-			? `====== Block Set ${set} (${setName})\n`
-			: `====== Block Set ${set}\n`;
-		results += header;
-
-		// Add result for block
-		let blockRE = gOptions[`regexpBlock${set}`] || gOptions[`blockRE${set}`];
-		if (blockRE) {
-			let res = new RegExp(blockRE, "i").exec(url);
-			if (res) {
-				results += `BLOCK: ${res[0]}\n`;
-			} else {
-				results += "BLOCK: -\n";
-			}
-		}
-
-		// Add result for allow
-		let allowRE = gOptions[`regexpAllow${set}`] || gOptions[`allowRE${set}`];
-		if (allowRE) {
-			let res = new RegExp(allowRE, "i").exec(url);
-			if (res) {
-				results += `ALLOW: ${res[0]}\n`;
-			} else {
-				results += "ALLOW: -\n";
-			}
-		}
-
-		// Add result for refer
-		let referRE = gOptions[`referRE${set}`];
-		if (referRE) {
-			let res = new RegExp(referRE, "i").exec(url);
-			if (res) {
-				results += `REFER: ${res[0]}\n`;
-			} else {
-				results += "REFER: -\n";
-			}
-		}
-
-		results += "\n";
-	}
-
-	$("#results").val(results);
-	$("#results").effect({ effect: "highlight" });
-}
-
-/*** STARTUP CODE BEGINS HERE ***/
-
-// Initialize alert dialogs
-$("div[id^='alert']").dialog({
-	autoOpen: false,
-	modal: true,
-	width: 500,
-	buttons: {
-		OK: function () { $(this).dialog("close"); }
+	} finally {
+		submit.disabled = false;
 	}
 });
 
-document.addEventListener("DOMContentLoaded", initializePage);
+submit.disabled = false;

@@ -21,6 +21,52 @@ test('ordinary domains match safely by hostname and respect schemes, ports and p
   assert.equal(matches(target, 'https://example.com/news/a/b/page'), true);
 });
 
+test('subdomain matching expands literal hosts on label boundaries without weakening URL constraints', () => {
+  const target = site({patterns: ['www.example.org', 'https://example.net:444/video/'], matchSubdomains: true});
+  assert.deepEqual(targetErrors(target), []);
+  assert.equal(matches(target, 'https://example.org'), true);
+  assert.equal(matches(target, 'https://deep.sub.example.org'), true);
+  assert.equal(matches(target, 'https://notexample.org'), false);
+  assert.equal(matches(target, 'https://example.org.evil.test'), false);
+  assert.equal(matches(target, 'https://sub.example.net:444/video/clip'), true);
+  assert.equal(matches(target, 'http://sub.example.net:444/video/clip'), false);
+  assert.equal(matches(target, 'https://sub.example.net/video/clip'), false);
+  assert.equal(matches(target, 'https://sub.example.net:444/news/clip'), false);
+  assert.equal(matches({...target, matchSubdomains: false}, 'https://sub.example.org'), false);
+  assert.equal(matches({...target, matchSubdomains: false}, 'https://www.example.org'), true);
+});
+
+test('subdomain matching applies to exceptions and referrers from both local and hosted lists', () => {
+  const remoteURL = 'https://lists.example/list.txt';
+  const target = site({
+    exceptions: ['learn.example.org'], referrers: ['publisher.example'],
+    remoteURL, remoteSnapshotURL: remoteURL, remotePatterns: ['hosted.example'],
+    remoteExceptions: ['learn.hosted.example'], remoteReferrers: ['source.example'],
+  });
+  const expanded = {...target, matchSubdomains: true};
+  assert.equal(matches(expanded, 'https://news.hosted.example'), true);
+  assert.equal(matches(target, 'https://news.hosted.example'), false);
+  for (const host of ['learn.example.org', 'learn.hosted.example']) {
+    const url = `https://course.${host}/`, page = {referrer: 'https://publisher.example'};
+    assert.equal(matches(expanded, url, page), false);
+    assert.equal(matches(target, url, page), true);
+  }
+  for (const host of ['publisher.example', 'source.example']) {
+    const page = {referrer: `https://news.${host}/`};
+    assert.equal(matches(expanded, 'https://unrelated.example', page), true);
+    assert.equal(matches(target, 'https://unrelated.example', page), false);
+    assert.equal(matches({...expanded, referrerMode: 'allow'}, 'https://example.org', page), false);
+  }
+});
+
+test('subdomain matching does not broaden hostname wildcard patterns', () => {
+  const target = site({patterns: ['my*.example.org', '*.example.net'], matchSubdomains: true});
+  assert.equal(matches(target, 'https://www.mynews.example.org'), true);
+  assert.equal(matches(target, 'https://deep.mynews.example.org'), false);
+  assert.equal(matches(target, 'https://deep.sub.example.net'), true);
+  assert.equal(matches(target, 'https://example.net'), false);
+});
+
 test('all-web catchall does not target non-web URLs and exceptions take precedence', () => {
   const target = site({patterns: ['*'], exceptions: ['*.example.org', 'example.com/learning/']});
   assert.deepEqual(targetErrors(target), []);
@@ -39,8 +85,8 @@ test('custom block and allow regexes replace respective domain lists', () => {
   assert.equal(matches(target, 'https://video.example/watch?topic=EDUCATION'), false);
   assert.equal(matches(target, 'https://example.org/news'), false);
   assert.deepEqual(targetErrors(site({patterns: [], regexBlock: '^https:'})), []);
-  assert.ok(targetErrors(site({regexBlock: '['})).some(error => /Block regular expression/.test(error)));
-  assert.ok(targetErrors(site({regexAllow: '('})).some(error => /Allow regular expression/.test(error)));
+  assert.ok(targetErrors(site({regexBlock: '['})).some(error => /valid block regular expression/.test(error)));
+  assert.ok(targetErrors(site({regexAllow: '('})).some(error => /valid exception regular expression/.test(error)));
 });
 
 test('keywords apply whole-word, phrase and wildcard checks after URL selection', () => {
@@ -56,6 +102,43 @@ test('keywords apply whole-word, phrase and wildcard checks after URL selection'
   assert.equal(matches({...target, keywordScope: 'title'}, 'https://example.org', {title: 'Games'}), true);
   assert.equal(matches({...target, keywordMode: 'allow'}, 'https://example.org', {title: 'Games'}), false);
   assert.equal(matches({...target, keywordMode: 'allow'}, 'https://example.org'), true);
+});
+
+test('a Unicode keyword regex replaces both keyword lists and respects scope and allow mode', () => {
+  const remoteURL = 'https://lists.example/list.txt';
+  const target = site({
+    regexKeyword: '(?:^|\\n)é\\p{Script=Greek}+', keywords: ['local marker'],
+    remoteURL, remoteSnapshotURL: remoteURL, remoteKeywords: ['hosted marker'],
+  });
+  const url = 'https://example.org';
+  assert.deepEqual(targetErrors(target), []);
+  assert.equal(matches(target, url, {title: 'Éβ'}), true);
+  assert.equal(matches(target, url, {title: 'Article', text: 'Éβ'}), true);
+  assert.equal(matches(target, url, {title: 'local marker hosted marker'}), false);
+  assert.equal(matches(target, 'https://unrelated.example', {title: 'Éβ'}), false);
+  assert.equal(matches({...target, keywordScope: 'title'}, url, {text: 'Éβ'}), false);
+  assert.equal(matches({...target, keywordMode: 'allow'}, url, {title: 'Éβ'}), false);
+  assert.equal(matches({...target, keywordMode: 'allow'}, url, {title: 'local marker'}), true);
+  assert.equal(matches({...target, regexKeyword: ''}, url, {title: 'local marker'}), true);
+  assert.equal(matches({...target, regexKeyword: undefined}, url, {title: 'hosted marker'}), true);
+});
+
+test('a standalone keyword regex preserves significant spaces and can match empty text', () => {
+  const url = 'https://example.org';
+  const title = site({regexKeyword: ' ', keywordScope: 'title'});
+  assert.equal(matches(title, url, {title: 'one word'}), true);
+  assert.equal(matches(title, url, {title: 'oneword'}), false);
+  assert.equal(matches({...title, regexKeyword: '^$'}, url), true);
+  assert.equal(matches({...title, regexKeyword: '^$', keywordMode: 'allow'}, url), false);
+});
+
+test('keyword regex validation rejects Unicode syntax errors and non-string values', () => {
+  for (const regexKeyword of ['[', '\\q', 42, null]) {
+    assert.ok(targetErrors(site({regexKeyword})).some(error => /valid keyword regular expression/.test(error)));
+  }
+  const invalid = site({regexKeyword: '\\q', keywords: ['q']});
+  assert.equal(matches(invalid, 'https://example.org', {title: 'q'}), false);
+  assert.equal(matches({...invalid, keywordMode: 'allow'}, 'https://example.org', {title: 'other'}), false);
 });
 
 test('referrer block mode adds targets and allow mode exempts targets, without bypassing exceptions', () => {
@@ -74,13 +157,14 @@ test('referrer block mode adds targets and allow mode exempts targets, without b
 
 test('target validation also rejects malformed local match data and remote caches', () => {
   for (const pattern of ['not a URL', 'invalid', 'ftp://example.org', 'https://-example.org', 'example.org:65536']) {
-    assert.ok(targetErrors(site({patterns: [pattern]})).some(error => /Enter at least one domain/.test(error)));
+    assert.ok(targetErrors(site({patterns: [pattern]})).some(error => /Provide a domain or HTTP\(S\) URL pattern/.test(error)));
   }
-  assert.ok(targetErrors(site({exceptions: ['not a URL']})).some(error => /Each exception must be a domain/.test(error)));
-  assert.ok(targetErrors(site({keywordMode: 'ignore'})).some(error => /matching keywords/.test(error)));
+  assert.ok(targetErrors(site({exceptions: ['not a URL']})).some(error => /Use domains or HTTP\(S\) URL patterns for exceptions/.test(error)));
+  assert.ok(targetErrors(site({keywordMode: 'ignore'})).some(error => /keyword match action/.test(error)));
+  assert.ok(targetErrors(site({matchSubdomains: 'false'})).some(error => /subdomain matching option/.test(error)));
   assert.ok(targetErrors(site({remoteURL: 'https://lists.example/new.txt'})).some(error => /Load the hosted list/.test(error)));
   assert.ok(targetErrors(site({remoteURL: 'https://lists.example/new.txt', remoteSnapshotURL: 'https://lists.example/old.txt', remotePatterns: ['*']})).some(error => /Load the hosted list/.test(error)));
-  assert.ok(targetErrors(site({remoteURL: 'https://lists.example/list.txt', remoteSnapshotURL: 'https://lists.example/list.txt', remotePatterns: ['not a listing']})).some(error => /cached hosted list is invalid/.test(error)));
+  assert.ok(targetErrors(site({remoteURL: 'https://lists.example/list.txt', remoteSnapshotURL: 'https://lists.example/list.txt', remotePatterns: ['not a listing']})).some(error => /Refresh the hosted list/.test(error)));
 });
 
 test('hosted list parses and validates all legacy token types before matching', () => {

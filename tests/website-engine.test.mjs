@@ -21,16 +21,17 @@ const advance = (engine, minutes, options) => engine.advanceTo(engine.time + min
 const ledger = engine => engine.snapshot().yt;
 const balance = (engine, id) => ledger(engine).budgets.find(b => b.id === id).balance;
 const persisted = engine => JSON.parse(JSON.stringify(engine.checkpoint()));
+const earnedSeconds = engine => ledger(engine).budgets[0].recovery.earnedSeconds;
 
 const youtube = config([budget('short'), budget('daily', {amount: 180, period: 1440}), entry, repeat]);
 
 test('D8: incremental browser engine matches the complete canonical replay at each observation', () => {
-  const actions = [open(), action('click'), {type: 'advance', seconds: 60}, {type: 'advance', seconds: 480}, action('activity', {audio: false}), {type: 'advance', seconds: 600}, action('activity', {audio: true, focused: false}), {type: 'advance', seconds: 420}, {type: 'advance', seconds: 300}, action('click'), {type: 'advance', seconds: 60}, {type: 'advance', seconds: 900}, action('click'), {type: 'advance', seconds: 60}, {type: 'advance', seconds: 600}];
+  const actions = [open(), action('click'), {type: 'advance', seconds: 60}, {type: 'advance', seconds: 480}, action('activity', {audio: false}), {type: 'advance', seconds: 600}, action('activity', {audio: true, focused: false}), {type: 'advance', seconds: 900}, {type: 'advance', seconds: 300}, action('click'), {type: 'advance', seconds: 60}, {type: 'advance', seconds: 900}, action('click'), {type: 'advance', seconds: 60}, {type: 'advance', seconds: 120}];
   const engine = createEngine(youtube, {start});
   const rows = new Map([
     [2, ['allowed', 40, 180]], [3, ['allowed', 32, 172]], [5, ['allowed', 32, 172]],
-    [7, ['click', 25, 165]], [8, ['click', 25, 165]], [10, ['allowed', 25, 165]],
-    [11, ['click', 10, 150]], [13, ['allowed', 10, 150]], [14, ['blocked', 0, 140]],
+    [7, ['click', 17, 157]], [8, ['click', 17, 157]], [10, ['allowed', 17, 157]],
+    [11, ['click', 2, 142]], [13, ['allowed', 2, 142]], [14, ['blocked', 0, 140]],
   ]);
   for (let i = 0; i < actions.length; i++) {
     engine.apply(actions[i]);
@@ -40,7 +41,94 @@ test('D8: incremental browser engine matches the complete canonical replay at ea
   assert.deepEqual([ledger(engine).state, balance(engine, 'short'), balance(engine, 'daily')], ['blocked', 0, 140]);
 });
 
-test('restore retains repeat progress and obligation; opening after all tabs leave is a fresh visit', () => {
+test('partial repeats reset only after one uninterrupted break, without refunding other limits', () => {
+  const engine = createEngine(config([budget('daily'), {...repeat, waitSeconds: 60}]), {start});
+  engine.apply(open());
+  advance(engine, 14);
+  const pause = () => engine.apply(action('activity', {audio: false}));
+  const resume = () => engine.apply(action('activity', {audio: true}));
+  pause();
+  engine.advanceTo(engine.time + 59_999);
+  resume();
+  pause();
+  engine.advanceTo(engine.time + 59_999);
+  assert.equal(ledger(engine).repeats[0].countedMinutes, 14);
+  engine.advanceTo(engine.time + 1);
+  assert.equal(ledger(engine).repeats[0].countedMinutes, 0);
+  resume();
+  advance(engine, 1);
+  assert.equal(ledger(engine).state, 'allowed');
+  assert.equal(ledger(engine).repeats[0].countedMinutes, 1);
+  assert.equal(balance(engine, 'daily'), 25);
+  advance(engine, 14);
+  assert.equal(ledger(engine).gate, 'repeat');
+  engine.apply(action('close'));
+  advance(engine, 5);
+  engine.apply(open());
+  assert.equal(ledger(engine).gate, 'repeat');
+});
+
+test('each repeat follows its own break minimum, counting basis and cumulative option', () => {
+  const c = config([
+    {...repeat, waitSeconds: 60, resetAfterSeconds: 20},
+    {...repeat, id: 'cumulative', name: 'Cumulative', waitSeconds: 60, resetAfterSeconds: 0},
+    {...repeat, id: 'focus', waitSeconds: 30, basis: 'focused'},
+  ]);
+  let engine = createEngine(c, {start});
+  const counts = () => ledger(engine).repeats.map(r => r.countedMinutes * 60);
+  engine.apply(open());
+  advance(engine, 14);
+  engine.apply(action('activity', {audio: false}));
+  engine.advanceTo(engine.time + 10_000);
+  engine = engine.reconfigure(c);
+  engine.advanceTo(engine.time + 10_000);
+  assert.deepEqual(counts(), [0, 840, 860]);
+  engine.apply(action('close'));
+  advance(engine, 5);
+  assert.deepEqual(counts(), [0, 840, 0]);
+  engine.apply(open());
+  advance(engine, 1);
+  assert.equal(ledger(engine).gateName, 'Cumulative');
+  assert.equal(ledger(engine).repeats[1].countedMinutes, 15);
+});
+
+test('a break spans checkpoints and closed tabs, but wall corrections cannot finish it', () => {
+  const c = config([{...repeat, waitSeconds: 60}]);
+  let engine = createEngine(c, {start});
+  engine.apply(open());
+  advance(engine, 14);
+  engine.apply(action('close'));
+  engine.advanceTo(engine.time + 10 * minute, {elapsed: 27_000});
+  const saved = persisted(engine);
+  engine = createEngine(c, {checkpoint: saved, start: engine.time + 32_999});
+  assert.equal(ledger(engine).repeats[0].countedMinutes, 14);
+  engine.advanceTo(engine.time + 1);
+  engine.apply(open());
+  advance(engine, 1);
+  assert.equal(ledger(engine).state, 'allowed');
+  assert.equal(ledger(engine).repeats[0].countedMinutes, 1);
+});
+
+test('the default break minimum follows the active entry delay for a linked repeat', () => {
+  const shorter = {...entry, id: 'shorter', seconds: 20};
+  const later = {...entry, schedule: [{days, start: '12:15', end: '14:00'}]};
+  const engine = createEngine(config([shorter, later, repeat]), {start});
+  engine.apply(open());
+  engine.apply(action('click'));
+  engine.advanceTo(start + 14 * minute);
+  engine.apply(action('activity', {audio: false}));
+  engine.advanceTo(start + 14 * minute + 20_000);
+  assert.equal(ledger(engine).repeats[0].countedMinutes, 0);
+  engine.apply(action('activity', {audio: true}));
+  engine.advanceTo(start + 15 * minute);
+  engine.apply(action('activity', {audio: false}));
+  engine.advanceTo(start + 16 * minute - 1);
+  assert.equal(ledger(engine).repeats[0].countedMinutes, 40 / 60);
+  engine.advanceTo(start + 16 * minute);
+  assert.equal(ledger(engine).repeats[0].countedMinutes, 0);
+});
+
+test('short restart preserves repeat progress, entry waits are not breaks and a due wait survives a long exit', () => {
   let engine = createEngine(youtube, {start});
   engine.apply(open('yt', {url: 'https://yt.example/private-video', title: 'Private video title'}));
   engine.apply(action('click'));
@@ -48,7 +136,7 @@ test('restore retains repeat progress and obligation; opening after all tabs lea
   advance(engine, 8);
   const first = persisted(engine);
   assert.doesNotMatch(JSON.stringify(first), /private-video|Private video title|https:|"tabs"/);
-  engine = createEngine(youtube, {checkpoint: first, start: engine.time + 10 * minute});
+  engine = createEngine(youtube, {checkpoint: first, start: engine.time + 59_000});
   engine.apply(open());
   assert.equal(ledger(engine).gate, 'entry');
   engine.apply(action('click'));
@@ -166,27 +254,265 @@ test('shared usage is a union under rule-specific basis and atomic tab samples p
   assert.equal(balance(engine, 'open'), 35);
 });
 
-test('a real gate does not spend after automatic wait completion or earn inactivity credit just by stopping audio', () => {
-  const c = config([entry, budget('regen', {method: 'regen', amount: 2, earn: 1, away: 3, awayBasis: 'inactive'})]);
+test('discarding time after a full break requires another break and does not strand the allowance', () => {
+  const c = config([budget('reset', {method: 'break', minBreak: 30, awayBasis: 'inactive'})]);
   const engine = createEngine(c, {start});
-  engine.apply(open('yt', {gated: true}));
-  engine.apply(action('click'));
-  advance(engine, 2);
-  assert.equal(balance(engine, 'regen'), 2);
-  assert.equal(ledger(engine).countedMinutes, 0);
-  engine.apply(action('activity', {gated: false}));
-  advance(engine, 2);
-  assert.equal(ledger(engine).state, 'blocked');
-  engine.apply(action('activity', {gated: true, audio: false}));
-  advance(engine, 6);
-  assert.equal(balance(engine, 'regen'), 0);
+  engine.apply(open());
+  advance(engine, 10);
+  engine.apply(action('activity', {audio: false}));
+  advance(engine, 30);
+  assert.equal(balance(engine, 'reset'), 40);
+  assert.equal(earnedSeconds(engine), 600);
+  assert.equal(engine.allowanceCommand('reset', 'discard-time'), true);
+  assert.equal(earnedSeconds(engine), 0);
   engine.apply(action('close'));
+  advance(engine, 29);
+  assert.equal(balance(engine, 'reset'), 0);
+  assert.equal(earnedSeconds(engine), 0);
+  advance(engine, 1);
+  assert.equal(balance(engine, 'reset'), 40);
+  assert.equal(earnedSeconds(engine), 2400);
+});
+
+for (const awayBasis of ['left','inactive']) test(`entry alone cannot earn ${awayBasis} credit, even after its wait auto-completes`, () => {
+  const c = config([entry,budget('regen',{method:'regen',amount:2,earn:1,away:3,awayBasis})]);
+  const engine = createEngine(c,{start,requireGate:true,seeds:{regen:{balance:1}}});
+  engine.apply(open('yt',{gated:true,waitGate:true,audio:false}));
+  engine.apply(action('click'));
+  advance(engine,2);
+  assert.equal(balance(engine,'regen'),1);
+  assert.equal(ledger(engine).countedMinutes,0);
+  engine.apply(action('close'));
+  advance(engine,3);
+  assert.equal(balance(engine,'regen'),2);
+});
+
+for (const awayBasis of ['left','inactive']) {
+  test(`confirmed hard pages are away for all ${awayBasis} matches but a separate live tab still interrupts`, () => {
+    const recovery = budget('regen',{method:'regen',amount:2,earn:1,away:2,minBreak:1,awayBasis,members:['yt','news']});
+    const c = config([rule('hard','block'),recovery],
+      [{...site(),blockAction:'password'},{...site('news','open'),patterns:['news.example','yt.example']}]);
+    const engine = createEngine(c,{start,requireGate:true,seeds:{regen:{balance:0.5}}});
+    const pages = [open('yt',{tab:1}),open('news',{tab:1,url:open().url})];
+    engine.applyAll(pages);
+    assert.equal(ledger(engine).budgets[0].recovery.earning,false);
+    engine.applyAll(pages.map(({site,tab})=>({type:'activity',site,tab,gated:true,waitGate:true,audio:false})));
+    advance(engine,0.5);
+    assert.equal(ledger(engine).budgets[0].recovery.elapsedSeconds,30);
+    engine.apply(open('news',{tab:2}));
+    assert.equal(ledger(engine).budgets[0].recovery.earning,false);
+    assert.equal(ledger(engine).budgets[0].recovery.elapsedSeconds,0);
+    engine.apply(action('close',{tab:2},'news'));
+    advance(engine,1);
+    assert.equal(balance(engine,'regen'),1);
+  });
+}
+
+test('opening onto an unconfirmed depleted gate does not erase progress or earn before delivery', () => {
+  const c = config([budget('regen',{method:'regen',amount:1,earn:1,away:2,minBreak:2,awayBasis:'left'})]);
+  const engine = createEngine(c,{start,requireGate:true,seeds:{regen:{spent:1}}});
+  advance(engine,1);
+  engine.apply(open());
+  let allowance = ledger(engine).budgets[0];
+  assert.equal(allowance.recovery.elapsedSeconds,60);
+  assert.equal(allowance.recovery.earning,false);
+  engine.apply(action('activity',{gated:true,waitGate:true,recoveryGate:true,audio:false}));
+  advance(engine,1);
+  allowance = ledger(engine).budgets[0];
+  assert.equal(allowance.balance,1);
+  assert.equal(allowance.recovery.elapsedSeconds,120);
+  engine.apply(action('activity',{gated:false,waitGate:false,recoveryGate:false,audio:true}));
+  advance(engine,0.5);
+  assert.equal(balance(engine,'regen'),0.5);
+});
+
+test('the recovery snapshot separates earned balance from debt, preexisting time, and caps', () => {
+  for (const [method, spent, delayed, atMinimum, earnedAtMinimum, earnedOneMinuteLater] of [
+    ['regen',4.5,false,0,0,0], ['regen',3,false,0.5,30,60], ['regen',1,false,2,60,60],
+    ['regen',1.5,true,0.5,0,30], ['break',3,false,2,120,120],
+  ]) {
+    const c = config([budget('refill',{method, amount:2,minBreak:3,earn:1,away:2,awayBasis:'left',
+      recoveryStart:delayed?'delayed':'retroactive'})]);
+    const engine = createEngine(c,{start,seeds:{refill:{spent}}});
+    advance(engine,2);
+    assert.deepEqual(ledger(engine).budgets[0].recovery,{
+      earning:true,minimumSeconds:180,elapsedSeconds:120,earnedSeconds:0,atMinimum,
+      ...(method==='regen' && {earn:1,away:2}),delayed,awayBasis:'left',
+    });
+    advance(engine,1);
+    assert.equal(balance(engine,'refill'),atMinimum);
+    assert.equal(earnedSeconds(engine),earnedAtMinimum);
+    advance(engine,1);
+    assert.equal(earnedSeconds(engine),earnedOneMinuteLater);
+  }
+});
+
+test('continuous recovery tracks fractional credit after navigation and resets on an instant pool interruption', () => {
+  const c = config([budget('regen', {method: 'regen', amount: 2, earn: 1, away: 4, members: ['yt', 'news']})],
+    [site(), site('news')]);
+  let engine = createEngine(c, {start});
+  engine.apply(open());
+  advance(engine, 1);
+  engine.apply(action('activity', {url: 'https://outside.example', navigate: true}));
+  assert.equal(earnedSeconds(engine), 0);
+  engine.advanceTo(engine.time + 2000);
+  assert.equal(earnedSeconds(engine), 0.5);
+
+  engine = createEngine(c, {checkpoint: persisted(engine), start: engine.time + 2000});
+  assert.equal(balance(engine, 'regen'), 61 / 60);
+  assert.equal(earnedSeconds(engine), 1);
+
+  engine.apply(open('news'));
+  assert.equal(earnedSeconds(engine), 0);
+  engine.apply(action('close', {}, 'news'));
+  advance(engine, 4);
+  assert.equal(balance(engine, 'regen'), 2);
+  assert.equal(earnedSeconds(engine), 59);
+});
+
+test('capacity edits do not count as earning and eligibility edits start a new break', () => {
+  const regen = budget('regen', {method: 'regen', amount: 10, earn: 1, away: 2, minBreak: 2, awayBasis: 'left'});
+  let engine = createEngine(config([regen]), {start});
+  engine.apply(open());
+  advance(engine, 7);
+  engine.apply(action('close'));
+  advance(engine, 4);
+  assert.equal(balance(engine, 'regen'), 5);
+  assert.equal(earnedSeconds(engine), 120);
+
+  for (const [amount, balanceAfterEdit, earnedAfterEdit] of [[15,10,120], [6,1,60], [8,3,60]]) {
+    engine = engine.reconfigure(config([{...regen, amount}]));
+    assert.equal(balance(engine, 'regen'), balanceAfterEdit);
+    assert.equal(earnedSeconds(engine), earnedAfterEdit);
+  }
+  engine = engine.reconfigure(config([{...regen, amount: 8, recoveryStart: 'delayed'}]));
+  assert.equal(balance(engine, 'regen'), 3);
+  assert.equal(ledger(engine).budgets[0].recovery.elapsedSeconds, 0);
+  assert.equal(earnedSeconds(engine), 0);
   advance(engine, 3);
-  assert.equal(balance(engine, 'regen'), 1);
+  assert.equal(balance(engine, 'regen'), 3.5);
+  assert.equal(earnedSeconds(engine), 30);
+});
+
+test('restoring recovery without saved earning preserves qualification but does not invent credit', () => {
+  const c = config([budget('regen', {method: 'regen', earn: 1, away: 2, minBreak: 2})]);
+  const engine = createEngine(c, {start, seeds: {regen: {spent: 5}}});
+  advance(engine, 3);
+  const checkpoint = persisted(engine);
+  delete checkpoint.budgets.regen.recovery.earned;
+  const restored = createEngine(c, {checkpoint, start: engine.time});
+  assert.equal(balance(restored, 'regen'), 36.5);
+  assert.equal(ledger(restored).budgets[0].recovery.elapsedSeconds, 120);
+  assert.equal(earnedSeconds(restored), 0);
+  advance(restored, 1);
+  assert.equal(balance(restored, 'regen'), 37);
+  assert.equal(earnedSeconds(restored), 30);
+});
+
+test('activity on any idle pool member interrupts pending regeneration without erasing banked credit', () => {
+  const c = config([budget('pool', {method: 'regen', earn: 1, away: 2, awayBasis: 'inactive', minBreak: 30,
+    members: ['yt', 'news']})], [site(), site('news')]);
+  const engine = createEngine(c, {start});
+  engine.apply(open());
+  advance(engine, 40);
+  engine.apply(action('activity', {audio: false}));
+  advance(engine, 29);
+  // Even a qualifying open/close without elapsed time interrupts the break.
+  engine.apply(open('news'));
+  engine.apply(action('close', {}, 'news'));
+  advance(engine, 1);
+  assert.equal(balance(engine, 'pool'), 0);
+  advance(engine, 29);
+  assert.equal(balance(engine, 'pool'), 15);
+  advance(engine, 6);
+  engine.apply(action('activity', {audio: true}));
+  advance(engine, 3);
+  assert.equal(balance(engine, 'pool'), 15);
+  engine.apply(action('activity', {audio: false}));
+  advance(engine, 29);
+  assert.equal(balance(engine, 'pool'), 15);
+  engine.apply(action('activity', {audio: true}));
+  advance(engine, 1);
+  assert.equal(balance(engine, 'pool'), 14);
+});
+
+test('pending retroactive recovery survives a capacity edit, civil jump, restart and seed replay', () => {
+  const regen = budget('regen', {method: 'regen', earn: 1, away: 2, awayBasis: 'left', minBreak: 30});
+  let engine = createEngine(config([regen]), {start});
+  engine.apply(open());
+  advance(engine, 28);
+  engine.apply(action('close'));
+  advance(engine, 20);
+  engine.advanceTo(engine.time + 120 * minute, {elapsed: 0});
+  const smaller = config([{...regen, name: 'Renamed', amount: 35}]);
+  engine = engine.reconfigure(smaller);
+  assert.equal(balance(engine, 'regen'), 7);
+  assert.equal(ledger(engine).budgets[0].nextTime, engine.time + 10 * minute);
+  const checkpoint = persisted(engine);
+  const seedStart = start + 24 * 60 * minute;
+  const seeded = createEngine(smaller, {start: seedStart, seeds: JSON.parse(JSON.stringify(engine.seeds()))});
+  advance(seeded, 10);
+  assert.equal(balance(seeded, 'regen'), 22);
+  assert.equal(earnedSeconds(seeded), 900);
+  const restored = createEngine(smaller, {checkpoint, start: engine.time + 9 * minute});
+  assert.equal(balance(restored, 'regen'), 7);
+  assert.equal(ledger(restored).budgets[0].nextTime, restored.time + minute);
+  advance(restored, 1);
+  assert.equal(balance(restored, 'regen'), 22);
+  assert.equal(earnedSeconds(restored), 900);
+  advance(restored, 26);
+  assert.equal(balance(restored, 'regen'), 35);
+  assert.equal(earnedSeconds(restored), 1680);
+  assert.deepEqual(engine.checkpoint(), checkpoint);
+});
+
+test('break resets partial use only after the selected uninterrupted away interval, including idle and restore', () => {
+  for (const awayBasis of ['left', 'inactive']) {
+    const c = config([budget('break', {method: 'break', minBreak: 30, awayBasis})]);
+    let engine = createEngine(c, {start});
+    engine.apply(open());
+    advance(engine, 36);
+    advance(engine, 10, {idle: true});
+    assert.equal(balance(engine, 'break'), 4);
+    assert.equal(ledger(engine).budgets[0].nextTime, null);
+    if (awayBasis === 'left') engine.apply(action('close'));
+    else engine.apply(action('activity', {audio: false}));
+    const threshold = engine.time + 30 * minute;
+    const forecast = ledger(engine).budgets[0];
+    assert.deepEqual([forecast.nextTime, forecast.nextFiveTime, forecast.nextFullTime], [threshold, threshold, threshold]);
+    advance(engine, 21, {idle: true});
+    engine = createEngine(c, {checkpoint: persisted(engine), start: threshold - 1});
+    assert.equal(balance(engine, 'break'), 4);
+    engine.advanceTo(threshold);
+    assert.equal(balance(engine, 'break'), 40);
+    engine.apply(open());
+    advance(engine, 6);
+    assert.equal(balance(engine, 'break'), 34);
+  }
+});
+
+test('recovery conversion carries over-cap debit without importing a previous break', () => {
+  const regen = budget('usage', {method: 'regen', earn: 1, away: 2, awayBasis: 'left', minBreak: 30});
+  let engine = createEngine(config([regen]), {start});
+  engine.apply(open());
+  advance(engine, 35);
+  engine.apply(action('close'));
+  advance(engine, 20);
+  const fullBreak = config([budget('usage', {method: 'break', amount: 20, minBreak: 30, awayBasis: 'left'})]);
+  const {checkpoint} = convertCheckpoint(persisted(engine), fullBreak);
+  engine = engine.reconfigure(fullBreak, checkpoint);
+  assert.equal(ledger(engine).budgets[0].spent, 35);
+  assert.equal(balance(engine, 'usage'), 0);
+  const threshold = engine.time + 30 * minute;
+  assert.equal(ledger(engine).budgets[0].nextTime, threshold);
+  engine.advanceTo(threshold - 1);
+  assert.equal(balance(engine, 'usage'), 0);
+  engine.advanceTo(threshold);
+  assert.equal(balance(engine, 'usage'), 20);
 });
 
 test('long restart and sleep gaps bulk-age allowances, prevent phantom spend and deduplicate grants', () => {
-  const c = config([budget('fixed', {rollover: true}), budget('grant', {method: 'scheduled', amount: 45, grants: [{days, time: '10:00', amount: 20}, {days, time: '16:00', amount: 30}]}), budget('anchor', {method: 'anchored'}), repeat]);
+  const c = config([budget('fixed', {rollover: true}), budget('grant', {method: 'scheduled', amount: 45, grants: [{days, time: '10:00', amount: 20}, {days, time: '16:00', amount: 30}]}), budget('anchor', {method: 'anchored'}), {...repeat, waitSeconds: 60}]);
   let engine = createEngine(c, {start: time('2026-12-07T10:00')});
   engine.apply(open());
   advance(engine, 10);
@@ -205,7 +531,8 @@ test('long restart and sleep gaps bulk-age allowances, prevent phantom spend and
   assert.equal(balance(engine, 'grant'), 45);
   engine.apply(open());
   advance(engine, 5);
-  assert.equal(ledger(engine).gate, 'repeat');
+  assert.equal(ledger(engine).gate, null);
+  assert.equal(ledger(engine).repeats[0].countedMinutes, 5);
   assert.equal(balance(engine, 'grant'), 40);
 });
 

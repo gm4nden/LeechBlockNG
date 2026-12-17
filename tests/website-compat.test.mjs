@@ -660,6 +660,26 @@ async function closeArticle(p) {
   await p.flush();
 }
 
+test('the toolbar shows one shared recovery after leaving and removes it on interruption or refill',async t=>{
+  const time=clock(t),p=await launch(t,{numSets:'1',oa:'0'},[],{},{time});
+  const draft=structuredClone(p.api.repo.config());
+  draft.sites.push({id:'article',name:'Articles',patterns:['limits.example'],exceptions:[],basis:'open'},
+    {id:'other',name:'Other',patterns:['other.example'],exceptions:[],basis:'open'});
+  draft.rules.push({id:'shared',kind:'budget',name:'Reading',members:['other','article'],shared:true,enabled:true,
+    schedule:[{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],method:'regen',awayBasis:'left',amount:5,earn:1,away:2});
+  await editorOp(p,'commit',{base:p.api.repo.revision(),draft});
+  const recoveries=async()=> (await p.send({type:'website-settings',op:'toolbar-status'})).recoveries;
+  await openArticle(p);await p.elapse(30);
+  assert.deepEqual(await recoveries(),[]);
+  await closeArticle(p);await p.elapse(20);
+  const rows=await recoveries();
+  assert.deepEqual(rows.map(b=>[b.name,b.shared,b.balance*60,b.recovery.earnedSeconds]),[['Reading',true,280,10]]);
+  await p.visit({...tab(),url:'https://other.example/'});
+  assert.deepEqual(await recoveries(),[]);
+  await closeArticle(p);await p.elapse(40);
+  assert.deepEqual(await recoveries(),[]);
+});
+
 for(const all of [false,true]) test(`Statistics resets an archived numbered row via ${all?'Restart All':'its own button'} without refunding spending`,async t=>{
   const time=clock(t),saved=retirementProfile({timedata2:usage(900,600,0,1800)});
   const p=await launch(t,saved,[],{}, {time});

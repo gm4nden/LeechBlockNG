@@ -14,7 +14,7 @@
 <div class="layout">
 <aside><button type="button" id="browse" aria-controls="sidebar" aria-expanded="false">Browse settings</button><nav aria-label="Settings navigation" id="sidebar"></nav></aside>
 <main>
-<section class="clock" aria-label="Editing window simulation"><div class="clockface"><strong id="window-status">Loading…</strong><span>Preview clock: <span id="clock-now">Monday · 10:05</span></span><button type="button" id="settings-access" hidden>Unlock settings</button></div>
+<section class="clock" aria-label="Editing window simulation"><div class="clockface" aria-live="polite" aria-atomic="true"><strong id="window-status">Loading…</strong><span>Preview clock: <span id="clock-now">Monday · 10:05</span></span><button type="button" id="settings-access" hidden>Unlock settings</button></div>
 <details id="clock-tools"><summary>Move clock</summary><div class="clock-panel"><p class="muted">Changes the editing window only, not the usage preview.</p><div class="row"><label>Local weekday<span data-slot="native-select-wrapper"><select id="clock-day"></select></span></label><label>Local time<input type="time" step="1" id="clock-time" value="10:05:00" required></label><button id="apply-clock" type="button">Set clock</button><button id="next-boundary" type="button">Next boundary</button></div></div></details>
 </section>
 <div id="workspace" hidden><header class="viewhead"><h1 tabindex="-1" id="view-title"></h1><button type="button" id="domains" aria-haspopup="dialog" hidden></button></header>

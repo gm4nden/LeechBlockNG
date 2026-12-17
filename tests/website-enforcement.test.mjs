@@ -191,7 +191,7 @@ test('entry, background audio, overlap, repeat waits and a winning cap share the
   api.change(1,{audible:true}); await flush();
   await step(8*60);
   api.change(1,{audible:false}); await flush();
-  await step(10*60);
+  await step(59);
   api.change(2,{audible:true}); await flush();
   await step(7*60);
   assert.deepEqual(balances(live),[25,165]);
@@ -215,6 +215,29 @@ test('entry, background audio, overlap, repeat waits and a winning cap share the
   await api.gateAction(1,'start');
   assert.equal(live.snapshot().youtube.state,'blocked');
   assert(!JSON.stringify(live.checkpoint()).includes('youtube.com'));
+});
+
+test('the playback countdown resets after a full break across all matching tabs',async t=>{
+  const config=fixture(), repeat=config.rules.find(r=>r.kind==='repeat');
+  config.rules=[{...repeat,waitSeconds:60,timer:{visible:true}}];
+  const api=browserFixture([tab(1,yt,{audible:true}),tab(2,other,{audible:true})]);
+  const {step,flush}=await setup(t,config,api);
+  const seconds=()=>api.messages.findLast(m=>m.id===1&&m.type==='website-timer').timers[0].secsLeft;
+  await step(13*60);
+  api.change(1,{audible:false}); await flush();
+  await step(60);
+  assert.equal(seconds(),60,'background playback keeps the same interval running');
+  api.change(2,{audible:false}); await flush();
+  await step(59);
+  assert.equal(seconds(),60);
+  await step(1);
+  assert.equal(seconds(),900);
+  api.change(1,{audible:true}); await flush();
+  await step(60);
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.equal(seconds(),840);
+  await step(14*60);
+  assert.equal((await api.gateAction(1,'status')).repeat,true);
 });
 
 test('a transient blank tab snapshot preserves playback, but navigating away cancels it',async t=>{
@@ -1157,6 +1180,106 @@ test('site-free protection redirects selected management pages at the boundary a
   assert.equal(api.tabsById.get(3).url,'https://example.invalid');
 });
 
+test('one rolling warning survives audio changes, page changes, new tabs and background restart until the balance recovers',async t=>{
+  const config=fixture();
+  const site=config.sites[0], rule=config.rules[0];
+  Object.assign(site,{basis:'audio',warningSeconds:240});
+  Object.assign(rule,{amount:40,method:'rolling',period:120});
+  config.rules=[rule];
+  const api=browserFixture([tab(1,yt,{audible:true})]);
+  const alerts=()=>api.messages.filter(m=>m.type==='website-alert' && m.text);
+  const {live,step,flush,clock}=await setup(t,config,api);
+  await step(36*60);
+  assert.equal(alerts().length,1);
+  assert.match(alerts()[0].text,/4:00 remaining/);
+  api.change(1,{audible:false});
+  await step(10);
+  api.change(1,{audible:true});
+  await step(5);
+  api.navigate(1,other,true);
+  api.navigate(1,thirdRoute);
+  api.navigate(1,thirdRoute);
+  api.open(tab(2,yt,{audible:true}));
+  api.activate(2);
+  await flush();
+  assert.equal(alerts().length,1);
+  api.change(1,{audible:false});
+  api.change(2,{audible:false});
+  await flush();
+  const checkpoint=live.checkpoint();
+  await live.stop();
+
+  const restarted=await setup(t,config,api,{start:clock(),checkpoint});
+  api.change(2,{audible:true});
+  await restarted.step(5);
+  assert.equal(alerts().length,1,'restoring an event page cannot redisplay a delivered warning');
+  api.change(2,{audible:false});
+  await restarted.flush();
+  // All prior use has now fallen outside the rolling window.
+  await restarted.step(120*60);
+  api.change(2,{audible:true});
+  await restarted.step(36*60);
+  assert.deepEqual(alerts().map(m=>m.id),[1,2],'only the focused matching tab receives the next warning');
+});
+
+test('credit equal to the warning threshold is not enough to rearm it, and another restriction can still warn',async t=>{
+  const config=fixture(), [short,daily]=config.rules.filter(r=>r.kind==='budget');
+  Object.assign(config.sites[0],{basis:'audio',warningSeconds:30});
+  Object.assign(short,{amount:1,method:'regen',earn:1,away:1,awayBasis:'inactive'});
+  Object.assign(daily,{amount:2,method:'fixed',period:1440});
+  config.rules=[short,daily];
+  const api=browserFixture([tab(1,yt,{audible:true})]);
+  const {step,flush}=await setup(t,config,api);
+  const messages=()=>api.messages.filter(m=>m.type==='website-alert' && m.text).map(m=>m.text.split(' will')[0]);
+  await step(40);
+  assert.deepEqual(messages(),[short.name]);
+  api.change(1,{audible:false});
+  await step(10);
+  api.change(1,{audible:true});
+  await flush();
+  assert.deepEqual(messages(),[short.name]);
+  api.change(1,{audible:false});
+  await step(30);
+  api.change(1,{audible:true});
+  await step(30);
+  assert.deepEqual(messages(),[short.name,short.name]);
+  api.change(1,{audible:false});
+  await step(30);
+  api.change(1,{audible:true});
+  await step(20);
+  assert.deepEqual(messages(),[short.name,short.name,daily.name]);
+});
+
+test('a background-only warning follows the allowance when its tab moves in and out of scope',async t=>{
+  const config=fixture();
+  Object.assign(config.sites[0],{tabScope:'background',warningSeconds:30});
+  config.rules=[{...config.rules[0],amount:1}];
+  const api=browserFixture([tab(1,'https://elsewhere.example/'),tab(2,yt,{audible:true})]);
+  const {step,flush}=await setup(t,config,api);
+  await step(35);
+  api.activate(2);
+  await flush();
+  api.activate(1);
+  await step(1);
+  assert.deepEqual(api.messages.filter(m=>m.type==='website-alert' && m.text).map(m=>m.id),[2]);
+});
+
+test('a missing warning receiver does not consume the warning for the next document',async t=>{
+  const config=fixture();
+  config.sites[0].warningSeconds=30;
+  config.rules=[{...config.rules[0],amount:1,method:'fixed',period:120}];
+  const api=browserFixture([tab(1,yt,{audible:true})]);
+  const deliver=api.tabs.sendMessage;
+  let ready=false;
+  api.tabs.sendMessage=(id,message)=>message.type==='website-alert' && !ready ? undefined : deliver(id,message);
+  const {step,flush}=await setup(t,config,api);
+  await step(31);
+  ready=true;
+  api.navigate(1,other);
+  await flush();
+  assert.equal(api.messages.filter(m=>m.type==='website-alert' && m.text).length,1);
+});
+
 test('an accounting warning changes to a block warning when the title starts matching',async t=>{
   const {config}=migrateLegacy({numSets:'1',sites1:'example.test ~News',titleOnly1:true,days1:Array(7).fill(true),
     activeBlock1:true,countFocus1:true,limitMins1:'1',limitPeriod1:'3600',warnSecs:'30',timerVisible1:true},
@@ -1169,6 +1292,67 @@ test('an accounting warning changes to a block warning when the title starts mat
   api.change(1,{title:'News'});
   await flush();
   assert.match(alert(),/will block access soon.*0:25/);
+});
+
+function requestBreak(api,ruleId,documentId=api.documentId(1),frameId=0) {
+  const page=api.tabsById.get(1);
+  return Promise.all(api.runtime.onMessage.emit({type:'website-take-break',ruleId,url:page.url,documentId},
+    {id:api.runtime.id,frameId,tab:page,url:page.url})).then(replies=>replies.find(Boolean));
+}
+
+test('a voluntary break parks only its tab and still enforces a block that starts during recovery',async t=>{
+  const config=fixture();
+  config.rules=config.rules.filter(r=>r.kind==='budget');
+  const [short,daily]=config.rules;
+  Object.assign(short,{method:'regen',amount:10,earn:1,away:2,awayBasis:'left',timer:{visible:true}});
+  daily.timer={visible:true};
+  config.rules.push({id:'meeting',name:'Meeting',kind:'block',members:['youtube'],enabled:true,
+    schedule:[{days:[0,1,2,3,4,5,6],start:'14:12',end:'14:13'}]});
+  const api=browserFixture([tab(1,yt,{audible:true}),tab(2,other)]);
+  const {step,flush}=await setup(t,config,api);
+  await step(60);
+  const rows=api.messages.findLast(m=>m.id===1 && m.type==='website-timer').timers;
+  assert.deepEqual(rows.map(r=>[r.ruleId,r.canTakeBreak]),[[short.id,true],[daily.id,false]]);
+  assert.deepEqual(await requestBreak(api,daily.id),{started:false});
+  assert.deepEqual(await requestBreak(api,short.id,'stale'),{started:false});
+  assert.deepEqual(await requestBreak(api,short.id,api.documentId(1),1),{started:false});
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.deepEqual(await requestBreak(api,short.id),{started:true});
+  const parked=api.tabsById.get(1).url;
+  assert.equal(gate(parked).url,yt);
+  assert.equal(gate(parked).media[0].seconds,37);
+  assert.equal(api.tabsById.get(2).url,other);
+  const waiting=await api.gateAction(1,'status');
+  assert.equal(waiting.state,'continue');
+  assert.equal(waiting.budgets[0].recovery.earning,false,'another matching tab is still open');
+  await api.tabs.remove(2);await flush();
+  await step(60);
+  const blocked=await api.gateAction(1,'continue');
+  assert.equal(blocked.state,'blocked');
+  assert.equal(blocked.budgets[0].recovery.earnedSeconds,30);
+  assert.equal(api.tabsById.get(1).url,parked);
+  await step(60);
+  const ready=await api.gateAction(1,'status');
+  assert.equal(ready.state,'continue');
+  assert.equal(ready.budgets[0].balance,10);
+  assert.equal(ready.budgets[0].recovery.earnedSeconds,60);
+  assert.equal(ready.budgets[1].balance,179);
+  await api.gateAction(1,'continue');await flush();
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.ok(api.messages.some(m=>m.type==='website-resume-media' && m.media[0].seconds===37));
+});
+
+test('a refused voluntary break releases playback instead of closing the page',async t=>{
+  const config=fixture();
+  config.rules=[{...config.rules[0],method:'break',minBreak:5,awayBasis:'left',timer:{visible:true}}];
+  const api=browserFixture([tab(1,yt,{audible:true})]);
+  const {step,live}=await setup(t,config,api);
+  api.tabs.update=async()=>{throw Error('navigation refused');};
+  assert.deepEqual(await requestBreak(api,config.rules[0].id),{started:false});
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.ok(api.messages.some(m=>m.type==='website-release-media' && m.documentId===api.documentId(1)));
+  await step(60);
+  assert.equal(live.snapshot().youtube.budgets[0].balance,39);
 });
 
 test('visible countdowns, badge eligibility and authorized position changes are independent',async t=>{
@@ -2498,11 +2682,11 @@ test('password admission covers follow-up matching navigation and tabs, not a ne
   assert.equal(live.snapshot().youtube.passwordGranted,false);
 });
 
-test('a converted entry delay admits only the tab and host that completed it',async t=>{
+test('a converted entry delay without a focus requirement admits only the tab and host that completed it',async t=>{
   const config=fixture();
   Object.assign(config.sites[0],{basis:'open',exceptions:['www.youtube.com/excluded']});
   config.rules=config.rules.filter(rule=>rule.kind==='entry'||rule.id==='yt-short');
-  config.rules.find(rule=>rule.kind==='entry').legacyEntry=true;
+  Object.assign(config.rules.find(rule=>rule.kind==='entry'),{legacyEntry:true,requireFocus:false});
   const api=browserFixture([tab(1,yt)]);
   const {live,step,flush}=await setup(t,config,api);
   await api.gateAction(1,'start'); await step(60);

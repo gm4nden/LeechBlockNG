@@ -38,19 +38,33 @@ function tabActivity(actions) {
 const excluded = site => site?.tabCount > 0 && site.matchedTabCount === 0;
 const mainTab = site => site?.tabs?.find(tab => tab.id === 'main');
 const responseLabels = {block: 'Block access', close: 'Close tab', redirect: 'Redirect', blank: 'Blank page', password: 'Password challenge', filter: 'Filter page'};
-const filterLabels = {blur: 'Blur', grayscale: 'Grayscale', fade: 'Fade'};
-const filterLabel = value => Object.hasOwn(filterLabels,value) ? filterLabels[value] : value ?? 'Unknown';
+const filterLabels = {blur: 'Blur', grayscale: 'Grayscale', fade: 'Fade', invert: 'Invert', sepia: 'Sepia', custom: 'Custom', none: 'None'};
+function filterLabel({filter, filterIntensity}) {
+  const name = Object.hasOwn(filterLabels,filter) ? filterLabels[filter] : filter ?? 'Unknown';
+  return filterIntensity === undefined ? name : `${name} (${filterIntensity}${filter === 'blur' ? 'px' : '%'})`;
+}
+
+// Preview only built-in filters. Never apply arbitrary CSS or load a resource
+// from an imported setting in the extension's settings document.
+function sampleFilter({filter, filterIntensity}) {
+  const blur = /^blur \((1|2|4|8|16|32)px\)$/.exec(filter);
+  const fade = /^fade \((80|90|100)%\)$/.exec(filter);
+  if (blur || filter === 'blur') return `blur(${blur?.[1] ?? filterIntensity ?? 16}px)`;
+  if (fade || filter === 'fade') return `opacity(${100 - (fade?.[1] ?? filterIntensity ?? 90)}%)`;
+  if (filter === 'grayscale' || filter === 'invert' || filter === 'sepia') return `${filter}(${filterIntensity ?? 100}%)`;
+  return 'none';
+}
 
 function warningText(warning, now, accountingOnly = false) {
   if (!warning || warning.time <= now) return null;
+  if (accountingOnly) return `Advance warning: ${warning.ruleName} timer expires at ${clock(warning.time)}.`;
   const seconds = Math.ceil((warning.time - now) / 1000);
-  const message = accountingOnly ? `timer has ${seconds} s left` : `will block access in ${seconds} s`;
-  return `Advance warning: ${warning.ruleName} ${message} (${clock(warning.time)}).`;
+  return `Advance warning: ${warning.ruleName} blocks access in ${seconds} s (${clock(warning.time)}).`;
 }
 
 function accountingText({id, seconds}, config) {
   const name = config.sites.find(site => site.id === id)?.name ?? id;
-  return `${name} · Accounting only: ${duration(seconds / 60)} left. This profile does not block this page.`;
+  return `${name} · ${duration(seconds / 60)} left (usage tracking only).`;
 }
 
 function timerText(site, {time:now, sites, visit}, siteId, name) {
@@ -63,13 +77,13 @@ function timerText(site, {time:now, sites, visit}, siteId, name) {
   }
   let otherUntil = 0;
   for (const id of visit.profiles) if (id !== siteId) otherUntil = Math.max(otherUntil, sites[id].lockdownUntil ?? 0);
-  if (otherUntil > now) messages.push(`${visit.departure ? 'Destination' : 'Matching profile'} lockdown active until ${clock(otherUntil)}.`);
+  if (otherUntil > now) messages.push(`${visit.departure ? 'Destination' : 'Other matching'} lockdown active until ${clock(otherUntil)}.`);
   if (overrideUntil > now) messages.push(`Temporary override active until ${clock(overrideUntil)}.`);
   if (site?.overrideUntil > now && site.overrideUntil !== overrideUntil) {
-    messages.push(`Site-specific override active until ${clock(site.overrideUntil)}.`);
+    messages.push(`Website override active until ${clock(site.overrideUntil)}.`);
   }
   if (overrideUntil > now || site?.overrideUntil > now) {
-    messages.push(site?.overrideApplied ? 'This visit bypasses opted-in restrictions; other restrictions still apply.' : 'No restriction bypassed on this page.');
+    messages.push(site?.overrideApplied ? 'Only eligible restrictions are bypassed.' : 'No restriction bypassed on this page.');
   }
   return messages.join(' ');
 }
@@ -88,46 +102,55 @@ function clock(time) {
   return clockFormat.format(new Date(time));
 }
 
+function recoveryText(rule) {
+  const {earning, minimumSeconds, elapsedSeconds, atMinimum, awayBasis} = rule.recovery;
+  if (rule.balance >= rule.capacity) return 'Allowance full.';
+  if (!earning) return awayBasis === 'left'
+    ? 'Break paused: leave all matching pages.'
+    : 'Break paused: stop counted use in all matching tabs.';
+  if (elapsedSeconds < minimumSeconds)
+    return `Break: ${duration(elapsedSeconds / 60)} of ${duration(minimumSeconds / 60)} · ${duration(atMinimum)} available at the minimum.`;
+  return 'Allowance increasing.';
+}
+
 function stateText(site) {
-  if (!site) return 'Not saved yet';
   switch (site.state) {
     case 'allowed':
-      if (excluded(site)) return 'Normal browsing · outside selected policy';
+      if (excluded(site)) return 'Access allowed · outside restriction scope';
       if (site.passwordGranted) return 'Access granted · password';
       if (site.overrideApplied) return 'Access granted · temporary override';
       return 'Access allowed';
     case 'blocked': return site.response?.action === 'filter' ? 'Access filtered' :
       site.response && site.response.action !== 'block' ? `Blocked · ${responseLabels[site.response.action]}` : 'Blocked';
-    case 'click': return `Click to start · ${Math.ceil(site.waitSeconds)} s wait`;
-    case 'waiting': return `Waiting · ${Math.ceil(site.waitSeconds)} s left`;
-    case 'continue': return 'Wait finished · click Continue';
-    case 'closed': return site.response?.action === 'close' ? 'Blocked · tab closed automatically' : 'Site closed';
-    case 'departed': return site.departure.response.action === 'blank' ? 'Showing a blank page' : 'Tab redirected';
+    case 'click': return `Wait not started · ${Math.ceil(site.waitSeconds)} s`;
+    case 'waiting': return `Waiting · ${Math.ceil(site.waitSeconds)} s remaining`;
+    case 'continue': return site.gate === 'recovery' ? 'Ready to return' : 'Wait complete';
+    case 'closed': return site.response?.action === 'close' ? 'Blocked · tab closed' : 'Tab closed';
+    case 'departed': return site.departure.response.action === 'blank' ? 'Blank page' : 'Tab redirected';
     default: return site.state;
   }
 }
 
-const departureText = ({response,to}) => response.action === 'blank'
-  ? 'The block response replaced the simulated document with a blank page.'
-  : `The simulated tab redirected to ${to}. Preview did not open the address in Firefox.`;
+const waitName = gate => gate === 'repeat' ? 'Repeat interruption' : gate === 'entry' ? 'Entry delay' : 'Wait';
+const filterUnavailableText = 'Firefox cannot filter this address. The block page appears instead.';
 
 function revisitText({revisitTime, retryTime, returnWait, manualFileReturn}, now) {
-  let text = revisitTime == null ? 'No end to the hard block predicted for the original page.'
-    : revisitTime <= now ? 'No hard block predicted if you return to the original page now.'
-    : `Hard block clears on the original page: ${clock(revisitTime)}.`;
+  let text = revisitTime == null ? 'No end predicted for the original page hard block.'
+    : revisitTime <= now ? 'No hard block predicted on return now.'
+    : `Original page hard block clears: ${clock(revisitTime)}.`;
   if (returnWait) {
     if (returnWait.seconds > 0) {
-      const wait = `${Math.ceil(returnWait.seconds)}-second ${returnWait.kind === 'repeat' ? 'interruption' : 'entry'} wait`;
-      text += returnWait.autoStart ? ` Returning starts a ${wait} automatically.` : ` After returning, click Start wait to begin the ${wait}.`;
-      if (returnWait.requireFocus) text += ' The tab must stay focused for the wait.';
-    } else if (!returnWait.autoStart) text += ' After returning, click Start wait.';
+      const wait = `${waitName(returnWait.kind).toLowerCase()} (${Math.ceil(returnWait.seconds)} s)`;
+      text += returnWait.autoStart ? ` Returning starts the ${wait}.` : ` After returning, select Start wait for the ${wait}.`;
+      if (returnWait.requireFocus) text += ' Keep the tab focused during the wait.';
+    } else if (!returnWait.autoStart) text += ' After returning, select Start wait.';
     if (returnWait.scheduleChangeTime != null) {
-      text += ` A wait requirement changes at ${clock(returnWait.scheduleChangeTime)}; the page may open sooner.`;
-      if (!returnWait.autoContinue) text += ' Click Continue only if it appears.';
-    } else if (!returnWait.autoContinue) text += returnWait.seconds > 0 ? ' Click Continue once the wait ends.' : ' Click Continue to finish.';
+      text += ` Wait requirements change at ${clock(returnWait.scheduleChangeTime)}. Access may resume sooner.`;
+      if (!returnWait.autoContinue) text += ' Select Continue if shown.';
+    } else if (!returnWait.autoContinue) text += returnWait.seconds > 0 ? ' Select Continue after the wait.' : ' Select Continue to finish.';
   }
-  if (manualFileReturn) text += ' Firefox cannot automatically reopen a local file. Use Return to revisit it in Preview.';
-  else if (retryTime != null) text += ` Automatic retry from the custom block page: ${clock(retryTime)}.`;
+  if (manualFileReturn) text += ' Firefox cannot reopen local files automatically. Use Return to test access.';
+  else if (retryTime != null) text += ` Automatic retry (custom block page): ${clock(retryTime)}.`;
   return text;
 }
 
@@ -138,7 +161,7 @@ const budgetApplies = (site, rule) => site.profiles.length > 0 && rule.active;
 const limitingBudgets = site => site.budgets.filter(rule => budgetApplies(site,rule) && sameBalance(rule.balance, site.remainingMinutes));
 
 function draftImpact(before, after, limiting) {
-  if (!before) return ['This website is new in your draft.'];
+  if (!before) return ['New website in draft.'];
   const lines = [];
   if (stateText(before) !== stateText(after)) lines.push(`Access: ${stateText(before)} → ${stateText(after)}.`);
   if (before.departure && after.departure && before.departure.to !== after.departure.to)
@@ -146,7 +169,7 @@ function draftImpact(before, after, limiting) {
   if (before.departure || after.departure) {
     const oldTime = originalOpening(before), newTime = originalOpening(after);
     if (oldTime !== undefined && newTime !== undefined && oldTime !== newTime) {
-      lines.push(`Original page hard block clears: ${oldTime == null ? 'no predicted release' : clock(oldTime)} → ${newTime == null ? 'no predicted release' : clock(newTime)}.`);
+      lines.push(`Original page hard block clears: ${openingTime(oldTime)} → ${openingTime(newTime)}.`);
     }
   }
   if (before.state === 'blocked' && after.state === 'blocked' && Boolean(before.departure) === Boolean(after.departure)) {
@@ -168,9 +191,9 @@ function draftImpact(before, after, limiting) {
   }
   for (const rule of active.values()) lines.push(`${rule.name} no longer applies.`);
   if (!sameBalance(before.remainingMinutes, after.remainingMinutes)) {
-    lines.push(`Available allowance: ${duration(before.remainingMinutes)} → ${duration(after.remainingMinutes)}.`);
+    lines.push(`Allowance left: ${duration(before.remainingMinutes)} → ${duration(after.remainingMinutes)}.`);
   } else if (lines.length > accessChanges && limiting.length) {
-    lines.push(`Available allowance stays at ${duration(after.remainingMinutes)}. ${limiting.map(rule => rule.name).join(' and ')} ${limiting.length === 1 ? 'sets' : 'set'} that limit.`);
+    lines.push(`Allowance unchanged: ${duration(after.remainingMinutes)} (limited by ${limiting.map(rule => rule.name).join(' and ')}).`);
   }
   return lines;
 }
@@ -179,17 +202,17 @@ function nextAccess(site) {
   if (site.state !== 'blocked') return null;
   const page = site.departure ? 'destination' : 'page';
   const target = site.departure ? ' to the destination' : '';
-  if (site.nextTime == null) return `No ${page} opening predicted with the current settings and tab activity. Time away or a different schedule may be needed.`;
-  if (site.nextTime === site.unfilteredTime) return `Earliest possible access${target}: ${clock(site.nextTime)} (other restrictions may still apply).`;
+  if (site.nextTime == null) return `No ${page} opening predicted under these conditions.`;
+  if (site.nextTime === site.unfilteredTime) return `Earliest access${target}: ${clock(site.nextTime)} (other restrictions may apply).`;
   const pageAccess = site.response?.action === 'filter' ? `If Firefox can apply the filter, the ${page} is accessible now.`
-    : `Earliest possible access${target}: ${clock(site.nextTime)} if Firefox can apply the filter.`;
-  const unfiltered = site.unfilteredTime == null ? `No unfiltered access${target} predicted with the current settings.`
-    : `Earliest unfiltered access${target}: ${clock(site.unfilteredTime)} (other restrictions may still apply).`;
+    : `Earliest access${target}: ${clock(site.nextTime)} if Firefox can apply the filter.`;
+  const unfiltered = site.unfilteredTime == null ? `No unfiltered access${target} predicted.`
+    : `Earliest unfiltered access${target}: ${clock(site.unfilteredTime)} (other restrictions may apply).`;
   return `${pageAccess} ${unfiltered}`;
 }
 
 function zeroAllowanceText(site, row, config) {
-  if (site.passwordGranted || site.overrideApplied) return 'No time stored, but an access grant permits this visit.';
+  if (site.passwordGranted || site.overrideApplied) return 'The access grant permits this visit without remaining allowance.';
   const limiting = limitingBudgets(site);
   for (const budget of limiting) {
     const rule = config.rules.find(rule => rule.id === budget.id);
@@ -200,30 +223,27 @@ function zeroAllowanceText(site, row, config) {
     // interrupt this document. Use the replayed tab, not just the policy.
     if (!profile.protectionBindings.some(binding => binding.id === budget.id)) continue;
     const tab = mainTab(profile);
-    if (tab.admitted) return 'No time stored, but completing the wait permits this visit.';
-    if (tab.checkAt != null) return 'No time stored. The post-load grace period is delaying this limit’s blocking check.';
-    if (!policy.activeBlock) return 'No time stored. The current page can stay open because this limit is checked on navigation, not continuously.';
+    if (tab.admitted) return 'Completing the wait grants access without remaining allowance.';
+    if (tab.checkAt != null) return 'The post-load grace period delays the blocking check.';
+    if (!policy.activeBlock) return 'This limit is checked only on navigation.';
     if (policy.general.processActiveTabs && !(tab.browserActive ?? tab.active ?? tab.focused))
-      return 'No time stored. Blocking checks for this limit only run on the active tab.';
+      return 'This limit is checked only on the active tab.';
   }
   if (limiting.some(rule => rule.method === 'rolling' && rule.spent === rule.capacity && rule.nextTime === row.time))
-    return 'No time stored, but earlier use is dropping out of the rolling limit now.';
+    return 'Earlier use is expiring from the rolling limit.';
   return null;
 }
 
 function limitText(site) {
-  if (site.state === 'closed' && site.response?.action !== 'close') return 'No simulated page is open.';
+  if (site.state === 'closed' && site.response?.action !== 'close') return null;
   if (site.bindings.length) {
     const label = site.state === 'closed' ? 'Would block on return' : site.response?.action === 'filter' ? 'Filtering now'
-      : site.bindings.some(rule => rule.filterOnly) ? 'Restrictions now' : 'Blocking now';
+      : site.bindings.some(rule => rule.filterOnly) ? 'Active restrictions' : 'Blocking now';
     return `${label}: ${[...new Set(site.bindings.map(rule => rule.name))].join(' · ')}`;
   }
-  if (!site.profiles.length && site.tabOpen) return site.accounting.length ?
-    'No matching restrictions block this page.' : 'No matching restrictions apply to this tab.';
-  if (site.overrideApplied || site.passwordGranted) return 'Access grant active; firm restrictions still apply.';
-  if (site.remainingMinutes == null) return 'No time limit currently applies.';
+  if (site.overrideApplied || site.passwordGranted || site.remainingMinutes == null) return null;
   const limiting = limitingBudgets(site);
-  return limiting.length ? `Least time left: ${limiting.map(rule => rule.name).join(' · ')}` : 'An active time limit applies';
+  return limiting.length ? `Limiting ${limiting.length === 1 ? 'rule' : 'rules'}: ${limiting.map(rule => rule.name).join(' · ')}` : null;
 }
 
 // The simulation records boundary events for replay. Use familiar settings
@@ -238,7 +258,7 @@ function eventText(label) {
     .replace(/: (schedule boundary|allowance boundary|wait elapsed|fixed reset|first-use period expired|seed debit released|hard block)(?= · |$)/g, (_, event) => `: ${eventLabels[event]}`)
     .replace(/(: [^·]+) threshold(?= · |$)/g, '$1 — interruption due')
     .replace(/: grant (\d+(?:\.\d+)? min)(?= · |$)/g, ': $1 added')
-    .replace(/^Advance (\d+(?:\.\d+)?(?: min|s))$/, 'Advance clock by $1');
+    .replace(/^(Advance \d+(?:\.\d+)?)s$/, '$1 s');
 }
 
 function canonicalActions(site) {
@@ -246,9 +266,9 @@ function canonicalActions(site) {
   const sixtySeconds = () => advance(60);
   return [
     open(site), click(), sixtySeconds(),
-    advance(8 * 60), activity(site, true, false), advance(10 * 60), activity(site, true, true), advance(7 * 60),
+    advance(8 * 60), activity(site, true, false), advance(10 * 60), activity(site, true, true), advance(15 * 60),
     advance(5 * 60), click(), sixtySeconds(),
-    advance(15 * 60), click(), sixtySeconds(), advance(10 * 60),
+    advance(15 * 60), click(), sixtySeconds(), advance(2 * 60),
   ];
 }
 
@@ -363,10 +383,9 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   function add(...actions) {
     scenario.actions.push(...actions);
   }
-  function section(title, description) {
+  function section(title) {
     const result = el('section', 'card stack preview-panel');
     result.append(el('h3', '', title));
-    if (description) result.append(el('p', 'muted', description));
     return result;
   }
   function disclosure(title, key, description) {
@@ -410,15 +429,16 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   function budgetCard(rule, now, config, site) {
     const item = el('li', 'preview-budget');
     const line = el('div', 'preview-budget-head');
-    const status = !rule.enabled ? 'Off · settings kept' :
-      site.accounting.some(entry=>entry.budgetId === rule.id) ? 'Accounting only · does not block this page' :
+    const status = !rule.enabled ? 'Off' :
+      site.accounting.some(entry=>entry.budgetId === rule.id) ? 'Usage tracking only' :
       !site.profiles.length ? site.tabOpen ? 'Outside page or tab scope' : 'No open page' : rule.active ? 'Applies now' : 'Outside schedule';
     line.append(el('strong', '', rule.name), el('span', 'muted', status));
     item.append(line);
     const configured = config.rules.find(candidate => candidate.id === rule.id);
     const classic=!!configured.classicPolicy;
     const allowance=classic ? `${duration(configured.amount)} per ${duration(configured.period)}` : allowanceText(configured);
-    const refill = `${configured.method === 'fixed' ? 'Reset' : 'Time returns'}: ${classic ? `Every ${duration(configured.period)} (Classic alignment${configured.offset ? `, offset ${duration(configured.offset)}` : ''})${configured.rollover?' · Unused time carries over':''}` : refillText(configured)}`;
+    const resetAfterBreak = configured.method === 'break';
+    const refill = `${configured.method === 'fixed' || resetAfterBreak ? 'Reset' : 'Time returns'}: ${classic ? `Every ${duration(configured.period)} (Classic alignment${configured.offset ? `, offset ${duration(configured.offset)}` : ''})${configured.rollover?' · Unused time carries over':''}` : refillText(configured)}`;
     item.append(el('p', '', `${duration(rule.balance)} left · ${['regen','scheduled'].includes(rule.method) ? `${duration(rule.spent)} below maximum` : `${duration(rule.spent)} used`}`),
       el('p', 'muted', `${allowance} · ${refill}`),
       el('p', 'muted', `${configured.combine === 'and' || configured.combine === 'or' ? 'Block schedule' : 'Applies'}: ${scheduleLabel(configured.schedule)}`));
@@ -427,21 +447,22 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       item.append(el('p', 'muted', `Shared allowance: ${names.join(', ')}`));
     }
     if (rule.enabled) {
+      if (rule.recovery) item.append(el('p', 'muted', recoveryText(rule)));
       const future = [];
       if (rule.nextTime != null && !rule.nextGrant) {
-        const next = rule.method === 'fixed' || rule.method === 'anchored' ? 'Next reset' : 'More time available';
-        future.push(rule.nextTime <= now ? 'Time is returning now' : `${next}: ${clock(rule.nextTime)}`);
+        const next = rule.method === 'fixed' || rule.method === 'anchored' || resetAfterBreak ? 'Next reset' : 'More time available';
+        future.push(rule.nextTime <= now ? resetAfterBreak ? 'Allowance resets now' : 'Time is returning now' : `${next}: ${clock(rule.nextTime)}`);
       }
-      if (rule.nextFiveTime != null && rule.nextFiveTime > now) future.push(`5 min available: ${clock(rule.nextFiveTime)}`);
-      if (rule.nextFullTime != null && rule.nextFullTime > now) future.push(`Full allowance available: ${clock(rule.nextFullTime)}`);
+      if (!resetAfterBreak && rule.nextFiveTime != null && rule.nextFiveTime > now) future.push(`5 min available: ${clock(rule.nextFiveTime)}`);
+      if (!resetAfterBreak && rule.nextFullTime != null && rule.nextFullTime > now) future.push(`Full allowance available: ${clock(rule.nextFullTime)}`);
       if (future.length) item.append(el('p', 'muted', future.join(' · ')));
       if (rule.nextGrant) {
         const grant = rule.nextGrant;
-        item.append(el('p', 'muted', `Next time added: ${duration(grant.amount)} at ${clock(grant.time)} · ${duration(grant.balance)} left afterward if unused until then`));
+        item.append(el('p', 'muted', `Next addition: ${duration(grant.amount)} at ${clock(grant.time)} · ${duration(grant.balance)} left if unused until then`));
       }
     }
     if (rule.seedNote) {
-      const release = rule.assumedDebitUntil == null ? '' : ` The assumed prior use counts until ${clock(rule.assumedDebitUntil)}.`;
+      const release = rule.assumedDebitUntil == null ? '' : ` Assumed prior use counts until ${clock(rule.assumedDebitUntil)}.`;
       item.append(el('p', 'muted', `${rule.seedNote}${release}`));
     }
     return item;
@@ -450,38 +471,38 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     const card = el('section', 'card stack preview-result');
     card.append(el('h3', '', title));
     if (!site) {
-      card.append(el('p', 'muted', tab.url ? 'No matching profile in the saved version.' : 'This site is not in the saved version.'));
+      card.append(el('p', 'muted', tab.url ? 'No match in saved settings.' : 'Website not in saved settings.'));
       if (timers) card.append(el('p', 'preview-binding', timers));
       return card;
     }
     const now = row.time;
     card.append(el('span', `preview-state preview-state-${site.state}`, stateText(site)));
-    if (site.remainingMinutes != null || !site.accounting.length)
-      card.append(el('div', 'preview-amount', duration(site.remainingMinutes)), el('p', 'muted', 'Time left in active allowances'));
+    if (site.remainingMinutes != null)
+      card.append(el('div', 'preview-amount', duration(site.remainingMinutes)), el('p', 'muted', 'Allowance left'));
+    else if (!site.accounting.length) card.append(el('div', 'preview-amount', duration(null)));
     accountingDetails(card,site,now,config);
     if (site.state === 'allowed' && site.remainingMinutes === 0) {
       const explanation = zeroAllowanceText(site,row,config);
       if (explanation) card.append(el('p', 'muted', explanation));
     }
-    card.append(el('strong', 'preview-reason', limitText(site)));
+    const limit = site.state === 'blocked' ? null : limitText(site);
+    if (limit) card.append(el('strong', 'preview-reason', limit));
     const contextTab = mainTab(site);
-    const configuredSite = config.sites.find(candidate => candidate.id === siteId);
-    if (contextTab && (tab.url || excluded(site) || tab.private || configuredSite?.tabScope && configuredSite.tabScope !== 'any' || configuredSite?.privacy && configuredSite.privacy !== 'any')) {
-      const match = contextTab.countOnly ? 'The selected profile counts time without blocking this page.' : 'Page and tab match the selected website policy.';
-      card.append(el('p', 'preview-binding', contextTab.matched ? match : `Excluded from the selected profile: ${contextTab.excludedReason}`));
-    }
+    if (contextTab && !contextTab.matched && contextTab.excludedReason)
+      card.append(el('p', 'preview-binding', `Excluded from selection: ${contextTab.excludedReason}`));
     const profiles = profileNames(site,config);
-    if (profiles.length>1 || profiles.length && !site.profiles.includes(siteId)) card.append(el('p', 'preview-binding', `Matching profiles: ${profiles.join(' · ')}`));
+    if (profiles.length>1 || profiles.length && !site.profiles.includes(siteId)) card.append(el('p', 'preview-binding', `Matches: ${profiles.join(' · ')}`));
     if (timers) card.append(el('p', 'preview-binding', timers));
     const warning = warningText(site.warning, now);
     if (warning) card.append(el('p', 'preview-warning', warning));
-    if (site.departure) card.append(el('p', 'preview-binding', departureText(site.departure)), el('p', '', revisitText(site.departure,now)));
-    if (site.response?.action === 'filter') card.append(el('p', 'preview-binding', `Filter: ${filterLabel(site.response.filter)} · ${site.response.muted ? 'Audio muted' : 'Audio not muted'}`));
+    if (site.departure) departureDetails(card,site.departure,now);
+    if (site.response?.action === 'filter')
+      card.append(el('p', 'preview-binding', `Filter: ${filterLabel(site.response)} · ${site.response.muted ? 'Audio muted' : 'Audio not muted'}`));
     else if (site.response?.muted) card.append(el('p', 'preview-binding', 'Audio muted.'));
-    if (site.response?.filterUnavailable) card.append(el('p', 'preview-binding', 'Firefox cannot filter this address. It would show the block page instead.'));
+    if (site.response?.filterUnavailable) card.append(el('p', 'preview-binding', filterUnavailableText));
     for (const reason of site.bindings) {
-      const end = reason.nextTime == null ? reason.filterOnly ? 'No predicted end to this filter' : 'No predicted opening' :
-        `${reason.filterOnly ? 'Earliest filter end' : 'Next possible opening'}: ${clock(reason.nextTime)}`;
+      const end = reason.nextTime == null ? reason.filterOnly ? 'No predicted filter end' : 'No predicted opening' :
+        `${reason.filterOnly ? 'Earliest filter end' : 'Earliest opening'}: ${clock(reason.nextTime)}`;
       card.append(el('p', 'preview-binding', `${reason.name} — ${end}`));
     }
     const access = nextAccess(site);
@@ -494,75 +515,85 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     return card;
   }
 
+  function departureDetails(container, departure, now) {
+    if (departure.response.action !== 'blank')
+      container.append(el('p', '', `Redirect destination: ${departure.to}`));
+    container.append(el('p', '', revisitText(departure,now)));
+  }
+
   const page = el('div', 'preview-page stack');
   const picker = el('div', 'preview-scenario-bar');
   const comparison = el('div', 'preview-comparison');
   comparison.append(resultCard('Saved rules', previous, savedRow, saved, savedTimers), resultCard('Draft rules', current, draftRow, draft, draftTimers));
   const assumptions=el('details','context-note');
-  assumptions.append(el('summary','','How to read the comparison'),el('p','','Both versions replay the same visit. The time left reflects time limits, not entry waits or scheduled blocks. Predictions assume no further counted use and unchanged tab activity. The usage clock moves only when you advance it, independently of editing windows.'));
-  if(live && snapshotMode) assumptions.append(el('p','','Starting balances and pending interruption accounting are copied from the saved engine snapshot. The simulation never changes real usage, tabs, settings or editing windows.'));
-  else if(!live) assumptions.append(el('p','','Rule editing locks replay saved rules at the editing clock within the visit’s starting week (using a default matching page before the start, or holding the last tab activity after the visit).'));
+  assumptions.append(el('summary','','Assumptions'),
+    el('p','','Both versions replay the same visit. Time left reflects allowances only, not waits or scheduled blocks. Predictions assume no further counted use and unchanged tab activity.'),
+    el('p','','Preview does not save visits to History or change real usage, tabs, settings, or editing windows.'));
+  if(snapshotMode) assumptions.append(el('p','','Starting balances and pending interruptions come from saved usage.'));
+  else if(!live) assumptions.append(el('p','','Editing locks use saved rules and the editing clock within the visit’s starting week. Before the visit, a matching page is assumed. After the visit, the last tab activity is reused.'));
   if (projection?.notices) for (const notice of projection.notices) assumptions.append(el('p','preview-warning',notice));
-  const breakdown = disclosure('Compare saved and draft rule details', 'rule-details');
+  const breakdown = disclosure('Rule comparison', 'rule-details');
   breakdown.body.append(comparison, assumptions);
 
-  const interaction = section('Visit controls', 'All matching profiles contribute to this simulated visit.');
+  const interaction = section('Visit controls');
   const gate = el('section', `preview-gate preview-gate-${current.state} stack`);
-  const visitName = current.departure ? 'the destination' : name;
-  let gateHeading = `${name}: ${stateText(current)}`, gateMessage = '';
-  if (current.state === 'click' || current.state === 'waiting' || current.state === 'continue') {
-    const reason = current.gate === 'repeat' ? 'interruption' : current.gate === 'entry' ? 'entry' : 'access';
-    gateHeading = current.state === 'click' ? `Start the ${Math.ceil(current.waitSeconds)}-second ${reason} wait to ${reason === 'repeat' ? 'resume' : 'open'} ${visitName}.`
-      : current.state === 'waiting' ? `${current.departure ? 'Waiting on the destination' : `${name} is waiting`}: ${Math.ceil(current.waitSeconds)} seconds left.`
-      : `The wait is over. Continue to ${visitName}.`;
-    gateMessage = current.state === 'waiting' ? 'Advance the simulated clock to finish the wait. Waiting doesn’t spend your allowance.'
-      : !current.focused && current.state === 'click' ? 'If the wait requires focus, bring the tab into focus to start.' : '';
+  let gateHeading = `${name}: ${stateText(current)}`, gateMessage;
+  if (current.state === 'continue' && current.gate === 'recovery') {
+    gateMessage = 'Allowance recovery can continue until the visit resumes.';
+  } else if (current.state === 'click' || current.state === 'waiting' || current.state === 'continue') {
+    const wait = waitName(current.gate);
+    gateHeading = current.state === 'continue' ? `${wait} complete`
+      : `${wait}: ${Math.ceil(current.waitSeconds)} s${current.state === 'waiting' ? ' remaining' : ''}`;
+    gateMessage = current.state === 'waiting' ? 'Waiting does not use allowance.'
+      : !current.focused && current.state === 'click' ? 'If focus is required, focus the tab to start the wait.' : null;
   } else if (current.state === 'blocked') {
     const action = current.response?.action ?? 'block';
-    const outcome = {
-      block: current.response?.filterUnavailable ? 'Firefox cannot filter this address. It would show the block page instead.' :
-        `${current.departure ? 'The destination' : name} would stop access and playback now.`,
-      password: current.passwordAvailable ? `${live?'A correct password':'A sample password'} can grant simulated access for the currently binding, opted-in rules.` : 'Password access is unavailable. A firm restriction, lockdown or missing verifier prevents it.',
-      filter: 'Firefox would apply the filter if this page permits it; otherwise it shows the block page.',
-    };
     const reasons = current.bindings.filter(rule => Boolean(rule.filterOnly) === (action === 'filter'));
     gateHeading = `${current.departure ? 'The destination' : name} is ${action === 'filter' ? 'filtered' : 'blocked'}${reasons.length ? ` by ${reasons.map(rule => rule.name).join(' and ')}` : ''}.`;
-    gateMessage = `${outcome[action] ?? outcome.block} ${nextAccess(current) ?? ''}`;
+    if (current.response?.filterUnavailable) gateMessage = filterUnavailableText;
+    else if (action === 'password' && !current.passwordAvailable)
+      gateMessage = 'Password access is unavailable because of a firm restriction, lockdown, or missing password configuration.';
   } else if (current.state === 'closed') {
-    gateMessage = current.response?.action === 'close'
-      ? `The configured block response${current.bindings.length ? ` (${current.bindings.map(rule=>rule.name).join(' and ')})` : ''} closed the simulated tab automatically. Return to test access again.`
-      : 'The simulated tab is closed. Time away does not complete an unstarted wait. Return to see which restrictions apply.';
+    if (current.response?.action === 'close' && current.bindings.length)
+      gateHeading += ` by ${current.bindings.map(rule => rule.name).join(' and ')}`;
+    else if (current.response?.action !== 'close') gateMessage = 'Time away does not complete an unstarted wait.';
   } else if (!current.departure && excluded(current)) {
-    gateMessage = `${mainTab(current)?.excludedReason ?? 'The simulated page is excluded'}. ${limitText(current)}`;
+    const reason = mainTab(current)?.excludedReason;
+    if (reason) gateMessage = `Excluded from selection: ${reason}`;
   }
   const gateTitle = el('h2', 'preview-gate-title', gateHeading);
   gateTitle.tabIndex = -1;
   gate.append(gateTitle);
   if (gateMessage) gate.append(el('p', '', gateMessage));
-  if (current.departure) {
-    const returnHint = current.departure.manualFileReturn ? '' : ' Use Return to revisit the original page.';
-    gate.append(el('p', '', departureText(current.departure) + returnHint), el('p', '', revisitText(current.departure,currentRun.end)));
-  } else if (tab.url || tab.private) gate.append(el('p', 'muted preview-context', `${tab.private ? 'Private tab' : 'Normal tab'} · ${current.url || tab.url || 'Synthetic page'}`));
+  const access = nextAccess(current);
+  if (access) gate.append(el('p', '', access));
+  if (current.state === 'blocked' && ['block','password'].includes(current.response?.action)) {
+    if (current.response.customMsg) gate.append(el('p', 'preview-custom-message', current.response.customMsg));
+    if (current.response.reloadSecs > 0) gate.append(el('p', 'muted', `Firefox retries after ${current.response.reloadSecs} s without bypassing rules.`));
+  }
+  if (current.state === 'blocked' || current.gate === 'recovery') {
+    const bindingIds = new Set(current.bindings.filter(rule => !rule.filterOnly).map(rule => rule.id));
+    for (const rule of current.budgets) if (rule.enabled && rule.recovery &&
+      (bindingIds.has(rule.id) || current.gate === 'recovery' && rule.active))
+      gate.append(el('p', 'preview-binding', `${rule.name} — ${recoveryText(rule)}`));
+  }
+  if (current.departure) departureDetails(gate,current.departure,currentRun.end);
+  else if (tab.url || tab.private)
+    gate.append(el('p', 'muted preview-context', `${tab.private ? 'Private tab' : 'Normal tab'} · ${current.url || tab.url || 'Synthetic page (matching assumed)'}`));
+  else gate.append(el('p', 'muted preview-context', 'Synthetic page (matching assumed)'));
   const profiles = profileNames(current,draft);
-  if(profiles.length>1 || profiles.length && !current.profiles.includes(siteId)) gate.append(el('p','preview-binding',`Matching profiles: ${profiles.join(' · ')}`));
-  if(!tab.url && !current.departure) gate.append(el('p','setting-help','The synthetic page assumes a match to the selected profile and its associated restrictions. Enter an address to evaluate actual matching, including other overlapping targets.'));
+  if(profiles.length>1 || profiles.length && !current.profiles.includes(siteId)) gate.append(el('p','preview-binding',`Matches: ${profiles.join(' · ')}`));
   const gateWarning = warningText(current.warning, currentRun.end);
   if (gateWarning) gate.append(el('p', 'preview-warning', gateWarning));
   if (draftTimers) gate.append(el('p', 'preview-binding', draftTimers));
   if (current.response?.action === 'filter') {
-    // Generated sample only: never load the page or its HTML/media, and do
-    // not apply any custom stylesheet from the saved Classic options.
     const sample = el('div', 'preview-surface');
     const filter = current.response.filter;
-    const filtered = el('div', `preview-sample${Object.hasOwn(filterLabels,filter) ? ` preview-filter-${filter}` : ''}`);
-    const blur = /^blur \((1|2|4|8|16|32)px\)$/.exec(filter);
-    const fade = /^fade \((80|90|100)%\)$/.exec(filter);
-    if(blur) filtered.style.filter=`blur(${blur[1]}px)`;
-    else if(fade) filtered.style.opacity=String(1-Number(fade[1])/100);
-    else if(filter==='invert' || filter==='sepia') filtered.style.filter=`${filter}(1)`;
+    const filtered = el('div', 'preview-sample');
+    filtered.style.filter = sampleFilter(current.response);
     filtered.setAttribute('aria-hidden', 'true');
     filtered.append(el('div', 'preview-sample-picture'), el('div', 'preview-sample-heading', 'Sample page'), el('div', 'preview-sample-line'), el('div', 'preview-sample-line preview-sample-line-short'));
-    sample.append(filtered, el('p', 'muted', filter==='custom' ? 'Local sample · Custom filter configured; custom CSS is not applied in Preview.' : `Local sample · ${filterLabel(filter)} filter`));
+    sample.append(filtered, el('p', 'muted', filter==='custom' ? 'Preview does not apply custom CSS.' : `Filter sample: ${filterLabel(current.response)}`));
     gate.append(sample);
   } else if (current.response?.action === 'blank') {
     const blank = el('div', 'preview-blank');
@@ -570,7 +601,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     blank.setAttribute('aria-label', 'Simulated blank page');
     gate.append(blank);
   }
-  if (current.response?.muted || current.response?.action === 'filter') gate.append(el('p', 'muted', current.response.muted ? 'Audio muted by block response.' : 'No mute applied by block response.'));
+  if (current.response?.muted) gate.append(el('p', 'muted', 'Audio muted.'));
   const gates = el('div', 'preview-controls');
   const choose = state => current.state === state ? current : previous?.state === state ? previous : null;
   const click = choose('click');
@@ -585,7 +616,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   if (gates.childElementCount) gate.append(gates);
   if (current.passwordAvailable || previous?.passwordAvailable) {
     const form = el('form', 'preview-controls preview-custom-step');
-    const samplePassword = field(live?'Website password (simulation only)':'Sample password', 'sample-password', 'password', '', {autocomplete: 'off'});
+    const samplePassword = field(live?'Website password':'Sample password', 'sample-password', 'password', '', {autocomplete: 'off'});
     const submit = el('button', 'primary', `Submit password${!current.passwordAvailable ? ' (saved)' : ''}`);
     submit.type = 'submit';
     submit.dataset.previewControl = 'password-submit';
@@ -618,37 +649,37 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
           if(classicAccepted) classicAdmissions.set(action,authorized);
           add(action);
         });
-        else status.textContent = 'Password not accepted by either version.';
+        else status.textContent = 'Neither version accepted the password.';
       } catch {
-        status.textContent = 'Could not check the password.';
+        status.textContent = 'Password check failed. Try again.';
       } finally {
         submit.disabled = false;
       }
     });
-    gate.append(form, el('p', 'setting-help', live?'This checks the password in the simulation only. It cannot admit a real tab or unlock editing.':'Use a sample password only. Admission is limited to rules allowing password access for this visit.'));
+    gate.append(form, el('p', 'setting-help', live ? 'A password grants access only in Preview and only for eligible rules. It does not unlock editing.' :
+      'Use a sample password only. Only rules that allow password access can be bypassed.'));
   }
   if ([click, waiting, toContinue, returning].some(site => site && site !== current)) {
-    gate.append(el('p', 'muted', 'Actions marked (saved) still replay in both versions; they cannot bypass a restriction in the draft.'));
+    gate.append(el('p', 'muted', 'Actions marked (saved) replay in both versions without bypassing draft restrictions.'));
   }
   const limiting = limitingBudgets(current);
   const impact = draftImpact(previous, current, limiting);
   const balance = el('div', 'preview-balance');
   if (current.remainingMinutes != null) {
-    balance.append(el('h3', '', `Current allowance: ${duration(current.remainingMinutes)}`));
-    if (['click','waiting','continue'].includes(current.state))
-      balance.append(el('p', 'muted', 'This balance may change before the page opens.'));
+    balance.append(el('h3', '', `Allowance left: ${duration(current.remainingMinutes)}`));
+    if (['click','waiting','continue'].includes(current.state) && current.gate !== 'recovery')
+      balance.append(el('p', 'muted', 'The allowance may change before access resumes.'));
     if (limiting.length && !impact.length) {
       const names = limiting.map(rule => rule.name).join(' and ');
       const other = current.budgets.reduce((next, rule) => rule.active && !sameBalance(rule.balance, current.remainingMinutes) && (!next || rule.balance < next.balance) ? rule : next, null);
-      const why = limiting.length > 1 ? `${names} are tied at ${duration(current.remainingMinutes)}.`
-        : `${names} has ${other ? 'the least time left: ' : ''}${duration(current.remainingMinutes)}${other ? '' : ' left'}.`;
-      balance.append(el('p', 'muted', other ? `${why} ${other.name} has ${duration(other.balance)} left.` : why));
+      const why = `${limiting.length > 1 ? 'Tied limits' : 'Limiting rule'}: ${names}.`;
+      balance.append(el('p', 'muted', other ? `${why} ${other.name}: ${duration(other.balance)} left.` : why));
     }
-  } else if (!current.accounting.length && !excluded(current)) balance.append(el('p', '', 'No time allowance limits this visit.'));
+  } else if (!current.accounting.length && !excluded(current) && current.tabOpen) balance.append(el('p', '', 'No active time limit.'));
   accountingDetails(balance,current,currentRun.end,draft);
   if (impact.length) {
     const delta = el('div', 'preview-impact');
-    delta.append(el('h3', '', 'What your draft changes'), ...impact.map(text => el('p', '', text)));
+    delta.append(el('h3', '', 'Draft changes'), ...impact.map(text => el('p', '', text)));
     balance.append(delta);
   }
   if (balance.childElementCount) gate.append(balance);
@@ -658,20 +689,20 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   if (scenario.preset === 'canonical-fresh') {
     playback.append(button('Replay interruption example', 'canonical-run', () => { scenario.actions = canonicalActions(siteId); }));
   }
-  if (current.tabOpen || previous?.tabOpen) playback.append(button(`Close ${current.departure ? 'simulated tab' : name}${!current.tabOpen ? ' (saved)' : ''}`, 'close', () => add({type: 'close', site: siteId})));
+  if (current.tabOpen || previous?.tabOpen) playback.append(button(`Close tab${!current.tabOpen ? ' (saved)' : ''}`, 'close', () => add({type: 'close', site: siteId})));
   interaction.append(playback);
 
-  const activityLabel = el('h4', '', 'What are you doing in the tab?');
+  const activityLabel = 'Tab activity';
   const basis = draftSite.basis;
-  const basisText = {open: 'while the page is open', focused: 'while the page is focused', audio: 'while audio is playing, including background audio', 'focused-audio': 'only while the page is focused and audio is playing'};
-  interaction.append(activityLabel, el('p', 'setting-help', `For the selected profile, time counts ${basisText[basis]}. Other matching profiles can have different usage settings. Blocked or waiting pages don’t spend time.`));
+  const basisText = {open: 'while the page is open', focused: 'while the tab is focused', audio: 'while audio plays, including in the background', 'focused-audio': 'while the tab is focused and audio plays'};
+  interaction.append(el('h4', '', activityLabel), el('p', 'setting-help', `The selection counts time ${basisText[basis]}. Other matches may count time differently.`));
   const toggle = el('div', 'preview-controls');
   toggle.setAttribute('role', 'group');
-  toggle.setAttribute('aria-label', 'Tab activity to simulate');
+  toggle.setAttribute('aria-label', activityLabel);
   const activityTab = current.tabOpen ? mainTab(current) ?? tab : mainTab(previous) ?? tab;
   for (const [label, key, focused, audio] of [
     ['Focused, audio playing', 'active-audio', true, true], ['Background audio', 'background-audio', false, true],
-    ['Focused, audio paused', 'paused', true, false], ['Silent background', 'silent-background', false, false],
+    ['Focused, audio paused', 'paused', true, false], ['Background, audio paused', 'silent-background', false, false],
   ]) {
     toggle.append(button(label, key, () => add(activity(siteId, focused, audio)), {
       disabled: !current.tabOpen && !previous?.tabOpen, pressed: (!!current.tabOpen || !!previous?.tabOpen) && activityTab.focused === focused && activityTab.audio === audio,
@@ -679,11 +710,11 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   }
   interaction.append(toggle);
 
-  const pageTest = disclosure('Page address, content and tab scope', 'page-test', 'Optional · test an address, title, text or referrer against all matching website and advanced profiles. Leave the address blank for a synthetic page matching the selected profile and its associated restrictions (only tab scope is checked). Nothing is fetched, visited or rendered.');
+  const pageTest = disclosure('Page context', 'page-test', 'A URL checks all matching restrictions. A blank URL assumes the selection and its associated restrictions match, subject to tab scope. Preview does not load pages.');
   const contextForm = el('form', 'stack');
   const contextFields = el('div', 'preview-inputs');
   const url = field('Page URL (HTTP, HTTPS or local file)', 'page-url', 'url', tab.url, {required: false, autocomplete: 'off', placeholder: 'https://example.com/path'});
-  const title = field('Sample page title', 'page-title', 'text', tab.title, {required: false, autocomplete: 'off', spellcheck: false});
+  const title = field('Page title', 'page-title', 'text', tab.title, {required: false, autocomplete: 'off', spellcheck: false});
   const referrer = field('Referrer URL', 'page-referrer', 'url', tab.referrer, {required: false, autocomplete: 'off', placeholder: 'https://example.org/'});
   const privateLabel = el('label', 'preview-context-check');
   const privateInput = el('input');
@@ -692,7 +723,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   privateInput.dataset.previewControl = 'page-private';
   privateLabel.append(privateInput, doc.createTextNode('Private tab'));
   contextFields.append(url.label, title.label, referrer.label, privateLabel);
-  const textLabel = el('label', 'preview-field', 'Sample page text');
+  const textLabel = el('label', 'preview-field', 'Page text');
   const textInput = el('textarea');
   textInput.rows = 3;
   textInput.value = tab.text;
@@ -701,7 +732,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   textInput.dataset.previewControl = 'page-text';
   textLabel.append(textInput);
   const pageTestControls = el('div', 'preview-controls');
-  const testPage = el('button', '', 'Test page context');
+  const testPage = el('button', '', 'Test page');
   testPage.type = 'submit';
   testPage.dataset.previewControl = 'page-test-submit';
   pageTestControls.append(testPage, button('Use synthetic page', 'page-reset', () => add(open(siteId, tab.focused, tab.audio, {url: '', title: '', text: '', referrer: '', private: privateInput.checked}))));
@@ -716,7 +747,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
           if (protocol !== 'https:' && protocol !== 'http:' && !(address === url.input && protocol === 'file:')) throw Error();
           address.value = href;
         } catch {
-          address.setCustomValidity(address === url.input ? 'Enter an absolute HTTP, HTTPS or file URL.' : 'Enter an absolute HTTP or HTTPS referrer.');
+          address.setCustomValidity(address === url.input ? 'Enter an absolute HTTP, HTTPS, or file URL.' : 'Enter an absolute HTTP or HTTPS referrer URL.');
           address.reportValidity();
           return;
         }
@@ -727,7 +758,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   pageTest.body.append(contextForm);
   interaction.append(pageTest.node);
 
-  const temporary = disclosure('Lockdown and temporary override', 'timed-access', 'Starting another lockdown can extend it, not shorten it. An override uses the duration in General settings if one is set; otherwise it uses the duration below. It replaces any previous override, applies only to rules that allow it, and never unlocks editing.');
+  const temporary = disclosure('Lockdown and temporary override', 'timed-access', 'A new lockdown can extend but not shorten an active lockdown. A temporary override uses the duration in General settings when configured. It replaces any active override, applies only to eligible rules, and cannot unlock editing.');
   const timerForm = el('form', 'preview-controls preview-custom-step');
   const minutesField = field('Duration (minutes, up to 7 days)', 'timer-minutes', 'number', scenario.timerMinutes ?? 15, {min: .01, max: 10080, step: 'any'});
   timerForm.append(minutesField.label);
@@ -760,12 +791,12 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     ? [draftNotice && `Draft: ${draftNotice}`,savedNotice && `Saved: ${savedNotice}`].filter(Boolean).join(' ') : draftNotice;
   if (timerNotice) temporary.body.append(el('p', 'preview-binding', timerNotice));
   interaction.append(temporary.node);
-  interaction.append(el('h4', '', 'Advance the usage clock'), el('p', 'setting-help', 'Tab activity continues. A click-to-start wait won’t run until you start it.'));
+  interaction.append(el('h4', '', 'Advance usage clock'), el('p', 'setting-help', 'Advancing time continues tab activity but does not start manual waits.'));
   const steps = el('div', 'preview-controls');
   for (const minutes of [1, 5, 10, 15]) steps.append(button(`+${minutes} min`, `advance-${minutes}m`, () => add(advance(minutes * 60))));
   interaction.append(steps);
   const customStep = el('form', 'preview-controls preview-custom-step');
-  const seconds = field('Advance by seconds (1–86,400)', 'step-seconds', 'number', 60, {min: 1, max: 86400, step: 1});
+  const seconds = field('Duration (seconds, 1–86,400)', 'step-seconds', 'number', 60, {min: 1, max: 86400, step: 1});
   const submit = el('button', '', 'Advance');
   submit.type = 'submit';
   submit.dataset.previewControl = 'step-submit';
@@ -777,22 +808,22 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   interaction.append(customStep);
   page.append(interaction);
 
-  const setup = disclosure('Adjust starting conditions', 'starting-conditions', 'Changing the start time or prior use replays the same visit.');
+  const setup = disclosure('Starting conditions', 'starting-conditions', 'Changing the start date, time, or prior use replays the visit. With a usage snapshot, these edits retain known consumption but discard its timestamps.');
   const inputs = el('div', 'preview-inputs');
   inputs.append(
     field('Start date', 'start-date', 'date', scenario.date, {min: '2000-01-01', max: '2099-12-31'}, input => { detachSnapshot(scenario); scenario.date = input.value; }).label,
     field('Start time (local)', 'start-time', 'time', scenario.time, {step: 1}, input => { detachSnapshot(scenario); scenario.time = input.value; }).label,
   );
   setup.body.append(inputs);
-  const scenarioLabel = el('label', 'preview-field', 'Change scenario');
+  const scenarioLabel = el('label', 'preview-field', 'Scenario');
   const wrapper = el('span');
   wrapper.dataset.slot = 'native-select-wrapper';
   const select = el('select');
   select.dataset.previewControl = 'scenario';
-  const choices = [['clean','Fresh visit · no prior use']];
+  const choices = [['clean','No prior use']];
   if (live) choices.unshift(['snapshot','Current usage snapshot']);
   else if (siteId === 'youtube') choices.push(['twenty','Short-term: 35 min used · Daily: 20 min left'], ['three','Short-term: 35 min used · Daily: 3 min left'], ['canonical-fresh','Interruption example']);
-  if (scenario.preset === 'custom') choices.push(['custom','Custom starting conditions']);
+  if (scenario.preset === 'custom') choices.push(['custom','Custom']);
   for (const [key, label] of choices) {
     const option = el('option', '', label);
     option.value = key;
@@ -814,28 +845,28 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
   picker.append(scenarioLabel, nowBox);
   if (live) {
     picker.append(button('Refresh usage snapshot','snapshot-refresh',()=>{void refreshSnapshot();},{disabled:!refreshSnapshot}));
-    if(snapshotMode) picker.append(el('p','setting-help',`Captured from saved usage at ${clock(snapshot.capturedAt)}. Replay begins with a simulated new visit; your real tabs are unchanged.`));
+    if(snapshotMode) picker.append(el('p','setting-help',`Snapshot captured ${clock(snapshot.capturedAt)}. Replay starts with a new simulated visit.`));
   }
   if (scenario.preset === 'canonical-fresh') {
-    const note = el('p', 'setting-help', 'Replay starts at entry, pauses playback for 10 minutes, then follows the interruptions through the example. Your rules determine when blocking starts.');
+    const note = el('p', 'setting-help', 'The example pauses playback for 10 min and attempts to resume after each interruption. The active rules determine when access is blocked.');
     playback.after(note);
   }
 
   const budgets = new Map([...previewRules(saved,previous,siteId),...previewRules(draft,current,siteId)]
     .filter(rule => rule.kind === 'budget').map(rule => [rule.id, rule]));
   if (budgets.size) {
-    setup.body.append(el('h4', '', 'Prior use'), el('p', 'setting-help', 'Minutes already used apply to both versions. Leave blank for a fresh start. Editing these values or the start time replaces an exact snapshot with custom starting conditions. When precise history is unavailable, the preview conservatively retains known consumption.'));
+    setup.body.append(el('h4', '', 'Prior use'), el('p', 'setting-help', 'Prior use applies to both versions. Leave a field blank for no prior use.'));
     const seedInputs = el('div', 'preview-inputs');
     for (const rule of budgets.values()) {
       const value = scenario.seeds[rule.id]?.spent;
-      const seedField = field(`${rule.name} · minutes already used`, `seed-${rule.id}`, 'number', value ?? '',
-        {min: 0, step: 'any', required: false, placeholder: 'No prior use'}, input => {
+      const seedField = field(`${rule.name} (minutes used)`, `seed-${rule.id}`, 'number', value ?? '',
+        {min: 0, step: 'any', required: false}, input => {
           detachSnapshot(scenario);
           if (input.value === '') delete scenario.seeds[rule.id];
           else scenario.seeds[rule.id] = {spent: input.valueAsNumber};
         });
       seedInputs.append(seedField.label);
-      if (rule.method === 'scheduled') seedField.label.append(el('small', 'muted', 'Blank starts with scheduled time additions only. Entering prior use starts with the maximum allowance minus the minutes used.'));
+      if (rule.method === 'scheduled') seedField.label.append(el('small', 'muted', 'If blank, only scheduled additions count. Otherwise, the starting allowance is the maximum minus prior use.'));
     }
     setup.body.append(seedInputs);
   }
@@ -851,9 +882,10 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
         const item = el('li', 'preview-timeline-event');
         item.append(timeNode(row.time));
         const event = el('div', 'preview-event-body');
-        const gateName = snapshot.gate === 'repeat' ? 'Re-entry interruption · ' : snapshot.gate === 'entry' ? 'Entry delay · ' : '';
+        const gateName = snapshot.gate === 'repeat' || snapshot.gate === 'entry' ? `${waitName(snapshot.gate)} · ` : '';
+        const limit = limitText(snapshot);
         event.append(el('strong', '', eventText(row.label)), el('p', '', `${gateName}${stateText(snapshot)}`),
-          el('p', 'muted', `Time counted: ${duration(snapshot.countedMinutes)} · ${limitText(snapshot)}`));
+          el('p', 'muted', `Time counted: ${duration(snapshot.countedMinutes)}${limit ? ` · ${limit}` : ''}`));
         const timers = timerText(snapshot, row, siteId, siteName);
         if (timers) event.append(el('p', 'muted', timers));
         const warning = warningText(snapshot.warning, row.time);
@@ -901,8 +933,8 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     showPage(0);
     return wrapper;
   }
-  const timeline = section('Timeline', 'Simulated events aren’t saved in configuration history.');
-  timeline.append(el('h4', '', 'Draft timeline'), trace(currentRun,name,draft));
+  const timeline = section('Timeline');
+  timeline.append(el('h4', '', 'Draft events'), trace(currentRun,name,draft));
   if (savedRun) {
     const details = el('details');
     details.open = scenario.savedTimelineOpen ?? false;
@@ -914,7 +946,7 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
       scenario.savedTimelineOpen = details.open;
       showSaved();
     });
-    details.append(el('summary', '', 'Compare saved timeline'));
+    details.append(el('summary', '', 'Saved events'));
     showSaved();
     timeline.append(details);
   }
@@ -928,7 +960,9 @@ export function renderPreview(root, {draft, saved, siteId, snapshot, live = fals
     announcement.setAttribute('role', 'status');
     root.replaceChildren(page, announcement);
   }
-  const allowance = current.remainingMinutes != null || !current.accounting.length ? ` Time left: ${duration(current.remainingMinutes)}.` : '';
+  const allowance = current.remainingMinutes != null ? `Allowance left: ${duration(current.remainingMinutes)}.` :
+    !current.accounting.length && !excluded(current) && current.tabOpen ? 'No active time limit.' : '';
   const accounting = current.accounting.map(entry=>accountingText(entry,draft)).join(' ');
-  announcement.textContent = `${timerNotice ? timerNotice+' ' : ''}${clock(currentRun.end)}. Draft: ${stateText(current)}.${allowance} ${limitText(current)}. ${accounting}`.trim();
+  const limit = limitText(current);
+  announcement.textContent = [timerNotice, `${clock(currentRun.end)}. Draft: ${stateText(current)}.`, allowance, limit && `${limit}.`, accounting].filter(Boolean).join(' ');
 }

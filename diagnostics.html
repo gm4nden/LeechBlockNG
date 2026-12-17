@@ -1,61 +1,34 @@
-<!DOCTYPE html>
-
+<!doctype html>
 <html lang="en">
-
-	<head>
-		<meta charset="utf-8">
-		<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
-		<meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
-		<title>LeechBlock Diagnostics</title>
-		<link href="/jquery-ui/jquery-ui.min.css" rel="stylesheet">
-		<link href="/options.css" rel="stylesheet">
-		<link href="/icons/leechblock32.ico" rel="icon" type="image/x-icon">
-		<link href="/icons/leechblock32.ico" rel="shortcut icon" type="image/x-icon">
-		<link id="themeLink" rel="stylesheet">
-	</head>
-
-	<body>
-
-		<div id="form-container">
-
-			<form id="form" style="display: none;" action="javascript: void(0);">
-
-				<fieldset class="ui-widget ui-widget-content">
-					<legend>LeechBlock Diagnostics</legend>
-					<p>
-						<label>Enter the fully specified URL to test against your current block sets:</label>
-						<div>
-							<input id="url" type="text" size="60" placeholder="https://somesite.com" autocomplete="off">
-							<button id="testURL" type="button">Test URL</button>
-						</div>
-					</p>
-					<p>
-						<strong>Tip:</strong> You can copy/paste from your browser's location bar.
-					</p>
-					<hr>
-					<p>
-						<textarea id="results" cols="80" rows="20" spellcheck="false" readonly="true"></textarea>
-					</p>
-				</fieldset>
-
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>LeechBlock · Diagnostics</title>
+	<link rel="icon" href="/prototype/mark.svg" type="image/svg+xml">
+	<link rel="stylesheet" href="/prototype/style.css">
+	<script defer src="/diagnostics.js"></script>
+</head>
+<body>
+	<header class="mast"><div class="mast-inner"><strong>LeechBlock</strong><span>Diagnostics</span></div></header>
+	<main class="layout" style="display:block;max-width:56rem">
+		<header class="viewhead"><h1>Test a URL</h1></header>
+		<div id="content">
+			<form id="form" class="card stack" novalidate>
+				<label for="url">Website address</label>
+				<div class="row">
+					<input id="url" type="text" inputmode="url" style="flex:1 1 18rem" placeholder="https://example.com" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="url-help">
+					<button id="testURL" type="submit" class="primary" disabled>Test URL</button>
+				</div>
+				<p id="url-help" class="setting-help">Paste a complete HTTP, HTTPS, or file URL. The page is not opened or fetched.</p>
 			</form>
-
+			<section class="card stack settings-transfer">
+				<label for="results">Results</label>
+				<textarea id="results" rows="12" spellcheck="false" readonly aria-describedby="diagnostic-scope"></textarea>
+				<p id="diagnostic-status" class="setting-help" role="status"></p>
+				<p id="diagnostic-scope" class="setting-help">Tests URL matching against saved website restrictions and advanced block sets, not whether the page would be blocked right now. It does not inspect the page, referrer, or live tab. Schedule, time limits, lockdowns, and overrides are not evaluated.</p>
+			</section>
+			<noscript>Enable JavaScript to test a URL.</noscript>
 		</div>
-
-		<div id="alerts" style="display: none;">
-			<div id="alertRetrieveError" title="LeechBlock Diagnostics">
-				<p><strong>Error:</strong> Unable to retrieve options from browser storage.</p>
-			</div>
-			<div id="alertBadTestURL" title="LeechBlock Diagnostics">
-				<p>Please enter the URL in the correct format (as a fully specified URL).</p>
-			</div>
-		</div>
-
-		<script src="/jquery-ui/external/jquery/jquery.js"></script>
-		<script src="/jquery-ui/jquery-ui.min.js"></script>
-	    <script src="/common.js"></script>
-	    <script src="/diagnostics.js"></script>
-
-	</body>
-
+	</main>
+</body>
 </html>

@@ -58,12 +58,21 @@ def package(destination, revision=None, *, managed=None):
     sources['disposable-clock.js'] = ('''let disposableNow=%d,disposableElapsed=0;
 Date.now=()=>disposableNow;
 performance.now=()=>disposableElapsed;
+function setDisposableClock(time) {
+  disposableElapsed+=Math.max(0,time-disposableNow);disposableNow=time;return disposableNow;
+}
 browser.runtime.onMessage.addListener((msg,sender)=>{
   if(sender.id!==browser.runtime.id || !sender.url?.startsWith(browser.runtime.getURL(''))) return;
   if(msg.type==='disposable-counting') return websiteService().then(({live})=>live.snapshot()[msg.site]?.qualifying);
-  if(msg.type==='disposable-clock') {
-    disposableElapsed+=Math.max(0,msg.time-disposableNow);disposableNow=msg.time;return Promise.resolve(disposableNow);
-  }
+  if(msg.type==='disposable-clock') return Promise.resolve(setDisposableClock(msg.time));
+  if(msg.type==='disposable-active-clock') return websiteService().then(async ({live})=>{
+    // Sample in normal heartbeat-sized steps so usage is not treated as sleep.
+    while(disposableNow<msg.time) {
+      setDisposableClock(Math.min(msg.time,disposableNow+5000));
+      await live.flush();
+    }
+    return disposableNow;
+  });
 });''' % millis(CLOCK)).encode()
     if managed is not None:
         sources['disposable-clock.js'] += ('\nbrowser.storage.managed.get=async()=>(' + json.dumps(managed) + ');\n').encode()
@@ -153,6 +162,8 @@ class Media(BaseHTTPRequestHandler):
             changed=self.path.endswith('changed')
             data=player_page((first if changed else second).encode())
             if changed:data+=f'<video id="neighbor" preload="none" src="{second}"></video>'.encode()
+        elif self.path=='/timer-header':
+            data=b'<!doctype html><title>Countdown layout</title><style>body{margin:0;background:#90a09e}header{height:56px;background:#0f0f0f}#loading{height:2px;background:#f03}</style><header><div id="loading"></div></header>'
         elif self.path=='/review-reader':
             data=b'<!doctype html><title>Local article</title><article><h1>Local article</h1>'+b'<p>A local article for the Firefox reading view. Each paragraph has enough text to be read in the simplified view.</p>'*12+b'</article>'
         elif self.path.startswith('/review-wait/'):
@@ -699,7 +710,9 @@ def fresh(w,port):
     def protect(c):
         c['sites']=[];c['rules']=[]
         c['protection']={'enabled':True,'surfaces':['sites','groups','general','protection',*pages],'windows':[{'days':list(range(7)),'start':'10:00','end':'10:20'},{'days':list(range(7)),'start':'12:00','end':'12:20'}]}
-    w.commit(protect);w.settings();w.reach(CLOCK.replace(minute=20));until(lambda:'Locked' in w.text('#window-status'),'open editor did not become read-only');w.shot('locked');assert w.css('.addlink').get_property('disabled')
+    w.commit(protect);w.settings();w.reach(CLOCK.replace(minute=20));until(lambda:'Locked' in w.text('#window-status'),'editing window did not close');w.shot('locked')
+    add_controls=w.b.find_elements(By.CSS_SELECTOR,'#sidebar .addlink')
+    assert len(add_controls)==2 and all(control.is_enabled() for control in add_controls)
     stale=w.op('load')['workspace'];stale['config']['sites'].append(snapshot['workspace']['config']['sites'][0])
     try:w.op('commit',base=stale['revision'],draft=stale['config']);raise AssertionError('Locked commit succeeded')
     except ValueError as error:assert 'lock' in str(error).lower()
@@ -715,6 +728,439 @@ def fresh(w,port):
         print(f'{p}: {"redirected to protection gate" if observed else "closed by Firefox extension"}',flush=True)
     w.tab(ordinary_url);assert w.css('#play').is_displayed() and w.b.get_url()==ordinary_url;w.edit()
     w.reach(CLOCK.replace(hour=12,minute=0));until(lambda:'open' in w.text('#window-status').lower(),'editor did not reopen');print('PASS selected Firefox management targets across closing and on new navigation:',', '.join(pages),'; about:preferences unaffected; stale save rejected and editor reopened',flush=True)
+
+
+def playback_warning(w, port):
+    w.settings()
+    def setup(config):
+        config['sites'] = [dict(id='player', name='Player', patterns=['127.0.0.1'], exceptions=[],
+                                basis='audio', warningSeconds=55)]
+        config['rules'] = [dict(id='short', name='Playback', kind='budget', members=['player'], enabled=True,
+                                schedule=ALL, amount=1, method='rolling', period=2,
+                                timer=dict(id='media-timer', visible=True, label=True, size='1',
+                                           anchor='0', offsetX='2', offsetY='2'))]
+    w.commit(setup)
+    url = f'http://127.0.0.1:{port}/watch'
+    first = w.tab(url)
+    def tick(seconds, remaining, playing=True):
+        handle = w.b.current_window_handle
+        w.edit()
+        until(lambda: w.send({'type':'disposable-counting', 'site':'player'}) == playing,
+              'Firefox did not observe the playback change')
+        w.reach(CLOCK + timedelta(seconds=seconds))
+        w.b.switch_to_window(handle)
+        until(lambda: remaining in w.text('.leechblock-timer-row'), f'countdown did not show {remaining}')
+
+    def warning():
+        return any(node.is_displayed() for node in w.b.find_elements(By.CSS_SELECTOR, '.leechblock-alert-box'))
+
+    w.click('#play')
+    tick(5, '0:55')
+    until(warning, 'first low-time warning missing')
+    w.shot('playback-warning')
+    w.click('.leechblock-alert-box')
+    assert not warning()
+    w.b.execute_script('document.querySelector("video").pause()')
+    tick(8, '0:55', False)
+    w.click('#play')
+    tick(10, '0:53')
+    assert not warning(), 'resuming playback repeated the warning'
+    w.b.execute_script('history.pushState({}, "", "/watch?next")')
+    tick(11, '0:52')
+    assert not warning(), 'same-document navigation repeated the warning'
+    w.b.refresh()
+    w.click('#play')
+    tick(12, '0:51')
+    assert not warning(), 'reload repeated the warning'
+    w.b.navigate(url + '?another')
+    w.click('#play')
+    tick(13, '0:50')
+    assert not warning(), 'navigation repeated the warning'
+    second = w.tab(url + '?second')
+    tick(14, '0:49')
+    assert not warning(), 'another tab repeated the warning'
+    w.b.switch_to_window(first)
+    w.b.close()
+    w.b.switch_to_window(second)
+    tick(150, '1:00', False)
+    w.click('#play')
+    tick(155, '0:55')
+    until(warning, 'a replenished allowance did not warn again')
+    print('PASS Firefox dismissed one rolling warning across pause/resume, SPA navigation, reload, a new page and a second tab; a fresh low balance warned again.', flush=True)
+
+
+def repeat_break(w, port):
+    w.settings()
+
+    def setup(config):
+        config['sites'] = [dict(id='player', name='Local player', patterns=['127.0.0.1/repeat-break'],
+                                exceptions=[], basis='audio')]
+        config['rules'] = [dict(id='repeat', name='Playback break', kind='repeat', members=['player'],
+                                enabled=True, schedule=ALL, interval=1, waitSeconds=5,
+                                autoStart=False, requireFocus=False, autoContinue=False,
+                                timer=dict(id='playback-countdown', visible=True, label=True, size='1',
+                                           anchor='0', offsetX='2', offsetY='2'))]
+
+    # Start with a saved rule from before the setting existed.
+    w.commit(setup)
+    w.settings()
+    options = '[data-editor-key="repeat-options"]'
+    disclosure = '[data-editor-detail="repeat-reset"]'
+    mode = '[data-editor-key="repeat-reset"]'
+    duration = '[data-editor-key="repeat-resetAfterSeconds"]'
+
+    def open_reset():
+        site = '//button[.//span[@class="name" and text()="Local player"]]'
+        until(lambda: w.b.find_element(By.XPATH, site).click() is None, 'could not open Local player')
+
+        def opened():
+            if w.css(options).get_attribute('aria-expanded') == 'false':
+                w.click(options)
+            if not w.css(disclosure).get_property('open'):
+                w.click(disclosure + ' > summary')
+            return w.css(mode).is_displayed()
+
+        until(opened, 'repeat reset setting did not open')
+
+    open_reset()
+    assert w.css(mode).get_property('value') == 'wait'
+    w.click(f'{mode} option[value="custom"]')
+    minimum = w.css(duration)
+    assert minimum.get_property('value') == '5'
+    minimum.clear()
+    minimum.send_keys('12')
+    w.click('#save')
+    until(lambda: w.op('load')['workspace']['revision'] == 2, 'custom break threshold was not saved')
+    saved, = w.op('load')['workspace']['config']['rules']
+    assert saved['resetAfterSeconds'] == 12 and saved['waitSeconds'] == 5, saved
+
+    w.settings()
+    open_reset()
+    assert w.css(mode).get_property('value') == 'custom'
+    assert w.css(duration).get_property('value') == '12'
+    if w.shots:
+        w.b.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'instant'});",
+                           script_args=[w.css(disclosure)])
+        w.shot('repeat-break-settings')
+
+    url = f'http://127.0.0.1:{port}/repeat-break'
+    player = w.tab(url)
+
+    def advance(seconds, playing=None):
+        w.edit()
+        if playing is not None:
+            until(lambda: w.send({'type':'disposable-counting', 'site':'player'}) == playing,
+                  f'Firefox did not observe qualifying playback={playing}')
+        target = millis(CLOCK + timedelta(seconds=seconds))
+        assert w.send({'type':'disposable-active-clock', 'time':target}) == target
+        w.b.switch_to_window(player)
+
+    def timer(seconds, expected, *, playing=True):
+        advance(seconds, playing)
+        until(lambda: w.b.get_url() == url and w.text('.leechblock-timer-time') == expected,
+              f'playback countdown did not show {expected} at +{seconds}s')
+
+    def pause():
+        w.b.execute_script('document.querySelector("video").pause()')
+
+    w.click('#play')
+    timer(15, '0:45')
+    pause()
+    # Eight seconds exceeds the re-entry wait but not the custom threshold.
+    timer(23, '0:45', playing=False)
+    w.click('#play')
+    timer(38, '0:30')
+    pause()
+    timer(49, '0:30', playing=False)
+    timer(50, '1:00', playing=False)
+    w.click('#play')
+    timer(65, '0:45')
+    timer(95, '0:15')
+    advance(110, True)
+
+    def start_available():
+        return (w.b.get_url().startswith(w.root + 'website/gate.html#')
+                and 'Playback break' in w.text('#reason')
+                and 'Start' in w.text('#primary') and w.css('#primary').is_enabled())
+
+    until(start_available, 'the reset interval did not eventually interrupt playback')
+    advance(122)
+    until(start_available, 'a due interruption did not keep its manual wait')
+    w.click('#primary')
+    until(lambda: w.text('#clock') == '0:05', 'manual wait did not start at five seconds')
+    advance(126)
+    until(lambda: w.text('#clock') == '0:01', 'manual wait completed too early')
+    advance(127)
+    until(lambda: w.text('#primary') == 'Continue' and w.css('#primary').is_enabled(),
+          'the completed wait did not offer Continue')
+    w.click('#primary')
+    until(lambda: w.b.get_url() == url and w.css('#play').is_displayed(),
+          'Continue did not return to the player')
+    print('PASS Firefox saved and reopened a custom reset, preserved a short pause, reset on a full pause, and enforced a due wait.', flush=True)
+
+
+def recovery_gate(w, port):
+    w.settings()
+    def instant(minutes, seconds=0):
+        return CLOCK + timedelta(minutes=minutes, seconds=seconds)
+
+    def setup(config):
+        site = dict(patterns=['127.0.0.1/recovery-gate'], exceptions=[], basis='open')
+        config['sites'] = [dict(site, id='reading', name='Local reading'),
+                           dict(site, id='schedule', name='Reading schedule')]
+        config['rules'] = [
+            dict(id='allowance', name='Reading allowance', kind='budget', members=['reading'],
+                 enabled=True, schedule=ALL, method='regen', amount=30, earn=1, away=2,
+                 minBreak=10, recoveryStart='retroactive', awayBasis='left'),
+            dict(id='quiet-hours', name='Quiet hours', kind='block', members=['schedule'], enabled=True,
+                 schedule=[dict(days=list(range(7)), start=instant(42).strftime('%H:%M'),
+                                end=instant(44).strftime('%H:%M'))]),
+        ]
+
+    w.commit(setup)
+    url = f'http://127.0.0.1:{port}/recovery-gate'
+    gate_url = w.root + 'website/gate.html#'
+    tab = w.tab(url)
+    assert w.b.get_url() == url and w.css('#play').is_displayed()
+    w.edit()
+
+    def counting():
+        return w.send({'type':'disposable-counting', 'site':'reading'})
+
+    def balance_seconds():
+        return round(w.op('load')['liveSites']['reading']['budgets'][0]['balance'] * 60)
+
+    def sample_active(minutes, seconds=0):
+        target = millis(instant(minutes, seconds))
+        assert w.send({'type':'disposable-active-clock', 'time':target}) == target
+
+    def reach(minutes, seconds=0, *, active=False):
+        w.edit()
+        if active:
+            sample_active(minutes, seconds)
+        else:
+            w.reach(instant(minutes, seconds))
+        w.b.switch_to_window(tab)
+
+    def gate_shows(allowance, *, elapsed=None, can_continue=False):
+        def check():
+            assert w.b.get_url().startswith(gate_url), w.b.get_url()
+            bars = [('allowance', (allowance, 30 * 60))]
+            if elapsed is not None:
+                bars.append(('break', (elapsed, 10 * 60)))
+            for name, expected in bars:
+                bar = w.css(f'[data-progress="{name}"]')
+                assert bar.is_displayed() and bar.get_attribute('role') == 'progressbar', name
+                actual = tuple(float(bar.get_attribute(f'aria-value{key}')) for key in ('now', 'max'))
+                assert actual == expected, (name, actual, expected)
+            primary = any(button.is_displayed() and button.is_enabled()
+                          for button in w.b.find_elements(By.CSS_SELECTOR, '#primary'))
+            assert primary == can_continue, ('Continue availability', primary, can_continue)
+            return True
+        until(check, f'recovery gate did not show {allowance}s available and {elapsed!r}s of break')
+        if can_continue:
+            assert 'Continue' in w.text('#primary')
+
+    until(counting, 'the installed extension did not begin counting the local page')
+    assert balance_seconds() == 30 * 60
+    # Limit each Marionette request to five simulated minutes of active usage.
+    for minute in (5, 10, 15, 20, 25, 29):
+        sample_active(minute)
+    assert balance_seconds() == 60
+    w.b.switch_to_window(tab)
+    assert w.b.get_url() == url
+
+    reach(30, active=True)
+    gate_shows(0, elapsed=0)
+    assert w.text('#title') and w.text('#reason') and w.css('#close').is_displayed()
+    assert 'Reading allowance' in w.text('#budgets')
+    reach(35)
+    gate_shows(0, elapsed=5 * 60)
+    w.shot('recovery-break')
+    reach(39, 30)
+    gate_shows(0, elapsed=9 * 60 + 30)
+    assert '0:30' in w.text('body')
+
+    reach(40)
+    gate_shows(5 * 60, can_continue=True)
+    w.shot('recovery-available')
+    # A regular sample while Continue is visible earns rather than spends.
+    reach(40, 4, active=True)
+    gate_shows(5 * 60 + 2, can_continue=True)
+
+    reach(42)
+    gate_shows(6 * 60)
+    assert 'Quiet hours' in w.text('#bindings')
+    reach(44)
+    gate_shows(7 * 60, can_continue=True)
+    reach(89)
+    gate_shows(29 * 60 + 30, can_continue=True)
+    reach(90)
+    gate_shows(30 * 60, can_continue=True)
+    reach(92)
+    gate_shows(30 * 60, can_continue=True)
+    w.shot('recovery-full')
+
+    # Firefox has a minimum desktop-window width; zoom to a narrow CSS viewport.
+    w.b.set_window_rect(width=780, height=1200)
+    scale = w.b.execute_script('return window.devicePixelRatio')
+    with w.b.using_context('chrome'):
+        w.b.execute_script('window.ZoomManager.setZoomForBrowser(window.gBrowser.selectedBrowser, 2)')
+    until(lambda: w.b.execute_script('return window.devicePixelRatio') / scale >= 1.99,
+          'the gate did not reach its narrow viewport')
+    width, scroll = w.b.execute_script('return [window.innerWidth, document.documentElement.scrollWidth]')
+    assert scroll <= width <= 400, (width, scroll)
+    w.shot('recovery-narrow')
+
+    w.click('#primary')
+    until(lambda: w.b.get_url() == url and w.css('#play').is_displayed(),
+          'Continue did not return to the original local page')
+    w.edit()
+    until(counting, 'continuing did not resume usage accounting')
+    sample_active(92, 5)
+    assert balance_seconds() == 30 * 60 - 5
+    print('PASS Firefox held the recovery gate through the minimum break, stacked Quiet hours and a full refill; only Continue resumed spending.', flush=True)
+
+
+def voluntary_break(w, port):
+    w.settings()
+    def setup(config):
+        config['sites'] = [dict(id='reading', name='Local reading',
+                                patterns=['127.0.0.1/voluntary-break'], exceptions=[], basis='open')]
+        config['rules'] = [
+            dict(id='allowance', name='Reading allowance', kind='budget', members=['reading'],
+                 enabled=True, schedule=ALL, method='regen', amount=30, earn=1, away=2,
+                 minBreak=10, recoveryStart='retroactive', awayBasis='left',
+                 timer=dict(id='reading-timer', visible=True, label=False, size='3',
+                            anchor='0', offsetX='2', offsetY='2')),
+            dict(id='daily', name='Daily limit', kind='budget', members=['reading'],
+                 enabled=True, schedule=ALL, method='fixed', amount=45, period=1440,
+                 timer=dict(id='daily-timer', visible=True, label=True, size='3',
+                            anchor='0', offsetX='2', offsetY='2')),
+        ]
+
+    w.commit(setup)
+    url = f'http://127.0.0.1:{port}/voluntary-break'
+    gate_url = w.root + 'website/gate.html#'
+    tab = w.tab(url)
+    break_button = '.leechblock-timer-break'
+
+    def instant(minutes):
+        return CLOCK + timedelta(minutes=minutes)
+
+    def counting():
+        return w.send({'type':'disposable-counting', 'site':'reading'})
+
+    def spend(remaining, *minutes):
+        w.edit()
+        until(counting, 'the local page did not start spending')
+        # As in recovery-gate, advance in heartbeat-size steps while spending.
+        for minute in minutes:
+            target = millis(instant(minute))
+            assert w.send({'type':'disposable-active-clock', 'time':target}) == target
+        w.b.switch_to_window(tab)
+        timer = f'.leechblock-timer-row:has({break_button}) .leechblock-timer-time'
+        until(lambda: w.b.get_url() == url and w.text(timer) == remaining,
+              f'the countdown did not show {remaining} left on the original page')
+        until(lambda: w.css(break_button).is_displayed() and w.css(break_button).is_enabled(),
+              'the running recovery countdown did not offer Take a break')
+
+    def reach(minutes, handle):
+        w.edit()
+        w.reach(instant(minutes))
+        w.b.switch_to_window(handle)
+
+    def meter(selector, value, maximum):
+        bar = w.css(selector)
+        assert bar.is_displayed() and bar.get_attribute('role') == 'progressbar', selector
+        actual = tuple(float(bar.get_attribute(f'aria-value{key}')) for key in ('now', 'max'))
+        assert actual == (value, maximum), (selector, actual, (value, maximum))
+
+    def earned_text(selector, value):
+        text = w.text(selector)
+        assert value in text, (selector, text, value)
+        return text
+
+    def gate_shows(allowance_minutes, earned, *, elapsed_minutes=None):
+        def check():
+            assert w.b.current_window_handle == tab and w.b.get_url().startswith(gate_url), w.b.get_url()
+            meter('[data-progress=allowance]', allowance_minutes * 60, 30 * 60)
+            if elapsed_minutes is not None:
+                meter('[data-progress=break]', elapsed_minutes * 60, 10 * 60)
+            primary = w.css('#primary')
+            assert primary.is_displayed() and primary.is_enabled(), 'Continue was not available'
+            return earned_text('[data-earned]', earned)
+        return until(check, f'the same-tab recovery screen did not show {allowance_minutes}:00 and {earned}')
+
+    def resume():
+        w.click('#primary')
+        until(lambda: w.b.get_url() == url and w.css('#play').is_displayed(),
+              'Continue did not restore the original page in the same tab')
+
+    spend('15:00', 5, 10, 15)
+    assert len(w.b.find_elements(By.CSS_SELECTOR, break_button)) == 1
+    assert w.css(break_button).get_attribute('aria-label') == 'Take a break'
+    assert w.b.execute_script('return Array.from(document.querySelectorAll(".leechblock-timer-row"), row=>row.getBoundingClientRect().height)') == [25, 25]
+    w.shot('voluntary-break-countdown')
+    w.click(break_button)
+    gate_shows(15, '+0:00', elapsed_minutes=0)
+    reach(20, tab)
+    gate_shows(15, '+0:00', elapsed_minutes=5)
+    w.shot('voluntary-break-before-minimum')
+    # Leaving before the minimum does not credit the pending five minutes.
+    resume()
+    spend('14:00', 21)
+
+    w.css(break_button).send_keys(Keys.ENTER)
+    gate_shows(14, '+0:00', elapsed_minutes=0)
+    reach(31, tab)
+    gate_shows(19, '+5:00')
+    reach(33, tab)
+    gate_earned = gate_shows(20, '+6:00')
+    assert '14:00' in w.text('[data-slot=departure]')
+    w.shot('voluntary-break-after-minimum')
+    resume()
+    spend('19:00', 34)
+
+    # Ordinary navigation away, not the gate or the Take a break button.
+    w.b.navigate('about:blank')
+    w.edit()
+    until(lambda: not counting(), 'navigating away did not stop spending')
+    popup = w.tab(w.root + 'popup.html')
+
+    def popup_shows(allowance_minutes, earned, *, elapsed_minutes=None):
+        def check():
+            meter('#recoveries [data-progress=allowance]', allowance_minutes * 60, 30 * 60)
+            if elapsed_minutes is not None:
+                meter('#recoveries [data-progress=break]', elapsed_minutes * 60, 600)
+            return earned_text('#recoveries [data-earned]', earned)
+        return until(check, f'the open popup did not show {allowance_minutes}:00 and {earned}')
+
+    reach(39, popup)
+    popup_shows(19, '+0:00', elapsed_minutes=5)
+    reach(44, popup)
+    popup_shows(24, '+5:00')
+    reach(46, popup)
+    assert popup_shows(25, '+6:00') == gate_earned
+    w.shot('voluntary-break-popup')
+
+    # Closing a spending tab also starts a new recovery in the already-open popup.
+    w.b.switch_to_window(tab)
+    w.b.navigate(url)
+    spend('21:00', 50)
+    w.b.close()
+    w.edit()
+    until(lambda: not counting(), 'closing the tab did not stop spending')
+    reach(62, popup)
+    assert popup_shows(27, '+6:00') == gate_earned
+    w.b.switch_to_window(popup)
+    w.b.navigate(url)
+    until(lambda: w.css(break_button).is_displayed(), 'reopening did not offer another break')
+    w.css(break_button).send_keys(Keys.SPACE)
+    until(lambda: w.b.get_url().startswith(gate_url) and w.css('#primary').is_enabled(),
+          'Space did not open the recovery screen')
+    print('PASS Firefox voluntarily recovered before exhaustion, resumed before and after the minimum, '
+          'and showed new live recovery in the popup after navigation and tab closure.', flush=True)
 
 
 def gates(w,port):
@@ -1204,7 +1650,7 @@ def classic_general_lock(w,port):
 
 
 def main():
-    cases=['fresh','upgrade','gates','shared-wait','navigation','resume-route','classic-general-lock','gate-history']
+    cases=['fresh','upgrade','gates','shared-wait','navigation','resume-route','classic-general-lock','gate-history','playback-warning','repeat-break','recovery-gate','voluntary-break']
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--firefox',required=True);p.add_argument('--screenshots',type=Path);p.add_argument('--baseline',default='74010bc6af20c4a12e919968efe8c52e73bd6bfd');p.add_argument('--case',choices=[*cases,'both','all'],default='all');args=p.parse_args()
     with tempfile.TemporaryDirectory() as temp,ThreadingHTTPServer(('127.0.0.1',0),Media) as server,ExitStack() as cleanup:
         Thread(target=server.serve_forever,daemon=True).start();cleanup.callback(server.shutdown);new=Path(temp)/'website.xpi';old=Path(temp)/'classic.xpi';package(new)
@@ -1224,6 +1670,10 @@ def main():
                 elif case=='shared-wait':shared_wait(w,server.server_port,new)
                 elif case=='navigation':w.install(new);navigation(w,server.server_port)
                 elif case=='resume-route':w.install(new);resume_route(w,server.server_port)
+                elif case=='playback-warning':w.install(new);playback_warning(w,server.server_port)
+                elif case=='repeat-break':w.install(new);repeat_break(w,server.server_port)
+                elif case=='recovery-gate':w.install(new);recovery_gate(w,server.server_port)
+                elif case=='voluntary-break':w.install(new);voluntary_break(w,server.server_port)
                 elif case=='gate-history':w.install(new);gate_history(w,server.server_port)
                 elif case=='classic-general-lock':w.install(new);classic_general_lock(w,server.server_port)
                 else:upgrade(w,old,upgrade_build,new,server.server_port,managed)

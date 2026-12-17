@@ -2,7 +2,7 @@ const all = () => [0, 1, 2, 3, 4, 5, 6];
 const window = (start = '00:00', end = '24:00') => ({ days: all(), start, end });
 const common = (id, name, kind, members, enabled = true, schedule = [window()]) => ({ id, name, kind, members, enabled, schedule });
 const budget = (id, name, members, amount, period, enabled = true) => ({ ...common(id, name, 'budget', members, enabled), amount, period, method: 'fixed', offset: 0, rollover: false });
-const entry = (id, members, seconds, enabled = true, autoContinue = true) => ({ ...common(id, 'Entry delay', 'entry', members, enabled), seconds, autoStart: false, requireFocus: false, autoContinue });
+const entry = (id, members, seconds, enabled = true, autoContinue = true) => ({ ...common(id, 'Entry delay', 'entry', members, enabled), seconds, autoStart: false, requireFocus: true, autoContinue });
 const block = (id, name, members, end, enabled = true) => common(id, name, 'block', members, enabled, [window('00:00', end)]);
 
 export function usageSeed(saved, dailyLeft) {
@@ -22,7 +22,7 @@ export function sampleConfig() {
       budget('yt-short', 'Short-term limit', ['youtube'], 40, 120),
       budget('yt-daily', 'Daily limit', ['youtube'], 180, 1440),
       entry('yt-entry', ['youtube'], 60),
-      { ...common('yt-repeat', 'Repeat interruption', 'repeat', ['youtube']), interval: 15, waitSeconds: null, autoStart: false, requireFocus: false, autoContinue: true },
+      { ...common('yt-repeat', 'Repeat interruption', 'repeat', ['youtube']), interval: 15, waitSeconds: null, autoStart: false, requireFocus: true, autoContinue: true },
       budget('reddit-short', 'Short-term limit', ['reddit'], 15, 30),
       entry('reddit-entry', ['reddit'], 45, true, false),
       block('dc-block', 'Morning block', ['discord'], '14:00'),

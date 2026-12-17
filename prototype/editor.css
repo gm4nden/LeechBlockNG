@@ -95,6 +95,12 @@
 .ed-check .ed-hint { display: block; }
 .ed-fields, .ed-members { display: grid; gap: .7rem 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%,11rem),1fr)); align-items: start; }
 .ed-fields { max-width: 40rem; }
+/* In stacked rows a floating range would cover the previous control. */
+.ed-fields > .ed-numeric-field { display: flex; flex-wrap: wrap; align-items: center; column-gap: .65rem; }
+.ed-fields > .ed-numeric-field > label { flex-basis: 100%; }
+.ed-fields > .ed-numeric-field:focus-within:not(:has([aria-invalid=true])) > .ed-range {
+  position: static; padding: 0; border: 0; white-space: normal;
+}
 .ed-options { margin: 0 0 1rem; padding: .2rem .95rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--surface); }
 .ed-options > * + * { border-top: 1px solid var(--line); }
 .ed-options > .ed-detail { padding-block: .35rem; }

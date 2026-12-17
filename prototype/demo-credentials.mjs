@@ -13,7 +13,7 @@ async function verifier(password, salt) {
   return `${prefix}${hex(salt)}:${hex(new Uint8Array(result))}`;
 }
 export async function makePasswordVerifier(password) {
-  if (!password) throw new Error('Enter a sample password first.');
+  if (!password) throw new Error('Enter a password.');
   return verifier(password, crypto.getRandomValues(new Uint8Array(16)));
 }
 export async function passwordProofs(password, candidates) {

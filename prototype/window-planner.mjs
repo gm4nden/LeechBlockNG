@@ -9,7 +9,7 @@ const axisOrder = start => (start - AXIS + DAY) % DAY;
 function duration(from, to) {
   const n = to > from ? to - from : DAY + to - from;
   if (n === DAY) return 'All day';
-  return [[Math.floor(n / 3600), 'hr'], [Math.floor(n / 60) % 60, 'min'], [n % 60, 'sec']]
+  return [[Math.floor(n / 3600), 'h'], [Math.floor(n / 60) % 60, 'min'], [n % 60, 's']]
     .filter(([v]) => v).map(([v, unit]) => `${v} ${unit}`).join(' ') + (to < from ? ' · ends next day' : '');
 }
 
@@ -46,16 +46,18 @@ function dayPicker(w, locked, changed) {
 // rewrites a saved window's weekdays or reorders the underlying configuration.
 export function createWindowPlanner(windows, {locked, getClock, changed}) {
   const section = el('section', undefined, 'window-planner'); section.id = 'protection-windows';
-  const header = el('div', undefined, 'planner-head'), title = el('h2', 'Editing times');
+  const header = el('div', undefined, 'planner-head'), title = el('h2', 'Schedule');
   title.id = 'schedule-times-heading'; header.append(title, el('small','Local time'));
-  const list = el('ol'); list.id = 'intervals'; list.setAttribute('aria-label', 'Editing times');
-  const help = el('p', locked ? 'These are the planned editing times. Open a row’s days to inspect its repeat schedule.' : 'Click empty space to add 30 minutes. Drag the middle to move or an edge to resize in 15-minute steps. For an exact time, type in the row.', 'ed-hint');
+  const list = el('ol'); list.id = 'intervals'; list.setAttribute('aria-label', 'Editing windows');
+  const keyboardHelp = 'Press Enter or Space on a window to focus its row.';
+  const help = el('p', locked ? keyboardHelp :
+    `Click empty space to add a 30-minute window. Drag the center to move or an edge to resize (15-minute steps). Press Esc to cancel a drag. ${keyboardHelp} Enter exact times in Start and End.`, 'ed-hint');
   help.id = 'schedule-format';
   const add = button('Add editing time', () => addWindow(Math.floor((getClock() % DAY + DAY) % DAY / QUARTER) * QUARTER, true));
   add.id = 'protection-add-window'; add.disabled = locked;
   const rows = new Map(); let selected, sequence = 0;
   const timeline = createWindowTimeline({locked,
-    onAdd: sec => addWindow(sec, false), onSelect: select,
+    onAdd: sec => addWindow(sec, false), onSelect: select, onPreview: showDuration,
     onCommit(w, start, end) {
       if (locked || !section.isConnected) return;
       const row = rows.get(w);
@@ -69,16 +71,23 @@ export function createWindowPlanner(windows, {locked, getClock, changed}) {
     row?.node.setAttribute('data-selected', ''); timeline.select(w);
     if (focus && row) (locked ? row.node : row.startInput).focus();
   }
+  function showDuration(row, start = row.start, end = row.end) {
+    const range = start === row.start && end === row.end ? '' : `${stamp(start)}–${stamp(end)} · `;
+    row.summary.textContent = row.valid ? range + duration(start, end) : '';
+  }
   function measure(row) {
     const w = row.key, from = timeValue(w.start), to = timeValue(w.end, true);
     const badStart = !Number.isFinite(from), badEnd = !Number.isFinite(to);
     const equal = !badStart && from === to;
     row.startInput.setAttribute('aria-invalid', String(badStart)); row.endInput.setAttribute('aria-invalid', String(badEnd || equal));
-    const error = badStart ? 'Start: enter a 24-hour time, such as 09:30.' : badEnd ? 'End: enter a time, or 24:00 for the end of the day.' : equal ? 'Start and end must differ. For all day, use 00:00–24:00.' : !w.days.length ? 'Select at least one day.' : '';
+    const error = badStart ? 'Enter a 24-hour start time (HH:MM or HH:MM:SS).' :
+      badEnd ? 'Enter a 24-hour end time, or 24:00 for the end of the day.' :
+      equal ? 'Use different start and end times. Use 00:00–24:00 for a full day.' :
+      !w.days.length ? 'Select at least one day.' : '';
     row.error.textContent = error;
     row.valid = !error;
     if (!badStart && !badEnd && !equal) { row.start = from; row.end = to; }
-    row.summary.textContent = row.valid ? duration(from,to) : '';
+    showDuration(row);
     row.label = dayLabel(w.days);
   }
   function layout() {
@@ -108,7 +117,7 @@ export function createWindowPlanner(windows, {locked, getClock, changed}) {
     function exact(key, caption) {
       const label = el('label', caption), input = el('input');
       input.type = 'text'; input.value = w[key]; input.placeholder = key === 'start' ? '09:00' : '09:30'; input.spellcheck = false;
-      input.autocomplete = 'off'; input.disabled = locked; input.dataset.time = key; input.setAttribute('aria-describedby', `schedule-format ${row.error.id}`);
+      input.autocomplete = 'off'; input.disabled = locked; input.dataset.time = key; input.setAttribute('aria-describedby', row.error.id);
       input.setAttribute('aria-label', `${caption} of editing time ${sequence}`);
       function accept() {
         const normalized = input.value.trim().replace(/^(\d):/, '0$1:');

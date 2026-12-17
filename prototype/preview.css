@@ -51,7 +51,5 @@
 .preview-sample-heading { font-size: .85rem; font-weight: 600; }
 .preview-sample-line { width: 94%; height: .3rem; background: #76919c; border-radius: .2rem; }
 .preview-sample-line-short { width: 58%; }
-.preview-filter-blur { filter: blur(3px); }
-.preview-filter-grayscale { filter: grayscale(1); }
-.preview-filter-fade { opacity: .25; }
+.preview-custom-message { white-space: pre-wrap; overflow-wrap: anywhere; }
 .preview-blank { min-height: 4rem; max-width: 23rem; border: 1px solid var(--line); background: var(--control); border-radius: .3rem; }

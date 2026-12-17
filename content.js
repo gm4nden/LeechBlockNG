@@ -5,6 +5,7 @@
 const TIMER_SIZES = ["10px", "12px", "14px", "16px"];
 const TIMER_SNAP_DISTANCE = 12;
 const TIMER_EDGE_INSET = 2;
+const TIMER_TOP_INSET = 3;
 
 var gTimers = new Map();
 var gTimerGroups = new Map();
@@ -31,11 +32,16 @@ function notifyLoaded() {
 //
 function timerViewport() {
 	let viewport = window.visualViewport;
+	let top = viewport ? viewport.offsetTop : 0;
+	let height = Math.max(1, viewport ? viewport.height : window.innerHeight);
+	// Keep the top loading strip visible without shifting the saved anchor origins.
+	let inset = Math.min(TIMER_TOP_INSET, height - 1);
 	return {
 		left: viewport ? viewport.offsetLeft : 0,
-		top: viewport ? viewport.offsetTop : 0,
+		top, height,
 		width: Math.max(1, viewport ? viewport.width : window.innerWidth),
-		height: Math.max(1, viewport ? viewport.height : window.innerHeight)
+		minTop: top + inset,
+		maxHeight: height - inset
 	};
 }
 
@@ -63,14 +69,14 @@ function snapTimerPosition(left, top, width, height, viewport) {
 		Math.max(viewport.left, right - TIMER_EDGE_INSET)
 	];
 	let ys = [
-		Math.min(bottom, viewport.top + TIMER_EDGE_INSET),
+		viewport.minTop,
 		(viewport.top + bottom) / 2,
-		Math.max(viewport.top, bottom - TIMER_EDGE_INSET)
+		Math.max(viewport.minTop, bottom - TIMER_EDGE_INSET)
 	];
 	let snapped = null;
 	let bestDistance = Infinity;
 	function consider(anchor, x, y) {
-		if (x < viewport.left || x > right || y < viewport.top || y > bottom) return;
+		if (x < viewport.left || x > right || y < viewport.minTop || y > bottom) return;
 		let distance = (left - x) ** 2 + (top - y) ** 2;
 		if (distance <= TIMER_SNAP_DISTANCE ** 2 && distance < bestDistance) {
 			snapped = { anchor: String(anchor), left: x, top: y };
@@ -119,7 +125,10 @@ function createTimer(data) {
 	text.className = "leechblock-timer-text";
 	text.append(name, time);
 	row.append(handle, text);
-	let timer = { data, row, handle, name, time, pending: null, suppressClickUntil: 0 };
+	let timer = {
+		data, row, handle, name, time, pending: null, suppressClickUntil: 0,
+		breakButton: null, breakRequested: false
+	};
 	handle.addEventListener("pointerdown", event => startTimerDrag(event, timer));
 	handle.addEventListener("keydown", event => nudgeTimer(event, timer));
 	handle.addEventListener("blur", () => {
@@ -135,12 +144,20 @@ function createTimer(data) {
 		if (performance.now() < timer.suppressClickUntil) {
 			event.preventDefault();
 			event.stopImmediatePropagation();
+			return;
+		}
+		if (event.target === timer.breakButton) {
+			event.preventDefault();
+			event.stopPropagation();
+			if (event.isTrusted && event.detail <= 1 && !timer.breakRequested) {
+				takeTimerBreak(timer);
+			}
 		}
 	});
 	row.addEventListener("dblclick", event => {
 		event.preventDefault();
 		event.stopPropagation();
-		if (performance.now() < timer.suppressClickUntil) {
+		if (event.target === timer.breakButton || performance.now() < timer.suppressClickUntil) {
 			return;
 		}
 		gHiddenTimers.add(timer.data.id);
@@ -150,6 +167,50 @@ function createTimer(data) {
 		renderTimers();
 	});
 	return timer;
+}
+
+function updateTimerBreak(timer) {
+	if (timer.data.canTakeBreak !== true) {
+		if (timer.breakButton) {
+			timer.breakButton.remove();
+			timer.breakButton = null;
+			timer.breakRequested = false;
+		}
+	} else if (!timer.breakButton) {
+		let button = document.createElement("button");
+		button.type = "button";
+		button.className = "leechblock-timer-break";
+		button.title = browser.i18n.getMessage("gateTakeBreak");
+		button.setAttribute("aria-label", button.title);
+		function activationKey(event) {
+			if (event.key !== "Enter" && event.key !== " ") return;
+			event.stopPropagation();
+			if (event.repeat) event.preventDefault();
+		}
+		button.addEventListener("keydown", activationKey);
+		button.addEventListener("keyup", activationKey);
+		timer.breakButton = button;
+		timer.row.append(button);
+	}
+}
+
+function takeTimerBreak(timer) {
+	let button = timer.breakButton;
+	timer.breakRequested = true;
+	// Keep focus and receive the second click of a double-click without hiding the row.
+	button.setAttribute("aria-disabled", "true");
+	function allowRetry() {
+		if (timer.breakButton === button) {
+			timer.breakRequested = false;
+			button.removeAttribute("aria-disabled");
+		}
+	}
+	browser.runtime.sendMessage({
+		type: "website-take-break", ruleId: timer.data.ruleId,
+		url: location.href, documentId: gWebsiteDocumentId
+	}).then(response => {
+		if (response?.started !== true) allowRetry();
+	}, allowRetry);
 }
 
 // Update rows by stable ID so ticks never replace a dragged or hidden countdown.
@@ -176,6 +237,7 @@ function updateTimer(timers) {
 			timer.handle.setAttribute("aria-label", `Move ${data.name}`);
 		}
 		timer.row.classList.toggle("leechblock-timer-no-label", data.showLabel === false);
+		updateTimerBreak(timer);
 		timer.time.textContent = data.text;
 		timer.row.style.fontSize = TIMER_SIZES[data.size] || TIMER_SIZES[1];
 	}
@@ -192,7 +254,7 @@ function updateTimer(timers) {
 }
 
 function renderTimers() {
-	let focusedHandle = document.activeElement;
+	let focusedControl = document.activeElement;
 	let fullscreen = !!document.fullscreenElement;
 	let groups = new Map();
 	let timers = Array.from(gTimers.values())
@@ -255,7 +317,7 @@ function renderTimers() {
 	for (let group of layoutGroups) {
 		let element = group.element;
 		element.style.maxWidth = viewport.width + "px";
-		element.style.maxHeight = viewport.height + "px";
+		element.style.maxHeight = viewport.maxHeight + "px";
 		let bounds = element.getBoundingClientRect();
 		let width = bounds.width;
 		let height = bounds.height;
@@ -268,7 +330,7 @@ function renderTimers() {
 			top = gTimerDrag.top + gTimerDrag.dy;
 		}
 		left = Math.max(viewport.left, Math.min(left, viewport.left + viewport.width - width));
-		top = Math.max(viewport.top, Math.min(top, viewport.top + viewport.height - height));
+		top = Math.max(viewport.minTop, Math.min(top, viewport.top + viewport.height - height));
 		let snap = null;
 		if (group.dragging && !gTimerDrag.keyboard) {
 			snap = snapTimerPosition(left, top, width, height, viewport);
@@ -295,9 +357,10 @@ function renderTimers() {
 			};
 		}
 	}
-	if (focusedHandle && focusedHandle.classList.contains("leechblock-timer-handle")
-			&& focusedHandle.isConnected && document.activeElement != focusedHandle) {
-		focusedHandle.focus({ preventScroll: true });
+	if (focusedControl && focusedControl.isConnected && document.activeElement != focusedControl
+			&& (focusedControl.classList.contains("leechblock-timer-handle")
+				|| focusedControl.classList.contains("leechblock-timer-break"))) {
+		focusedControl.focus({ preventScroll: true });
 	}
 }
 
@@ -910,20 +973,26 @@ function restoreWebsiteMedia(message) {
 	return true;
 }
 
-function applyWebsiteFilter(name, custom) {
-	const filters = {
-		none:"none", blur:"blur(16px)", fade:"opacity(10%)",
-		"blur (1px)":"blur(1px)", "blur (2px)":"blur(2px)", "blur (4px)":"blur(4px)",
-		"blur (8px)":"blur(8px)", "blur (16px)":"blur(16px)", "blur (32px)":"blur(32px)",
-		"fade (80%)":"opacity(20%)", "fade (90%)":"opacity(10%)", "fade (100%)":"opacity(0%)",
-		grayscale:"grayscale(100%)", invert:"invert(100%)", sepia:"sepia(100%)",
-		custom
-	};
+const WEBSITE_FILTERS = {
+	none:"none", blur:"blur(16px)", fade:"opacity(10%)",
+	"blur (1px)":"blur(1px)", "blur (2px)":"blur(2px)", "blur (4px)":"blur(4px)",
+	"blur (8px)":"blur(8px)", "blur (16px)":"blur(16px)", "blur (32px)":"blur(32px)",
+	"fade (80%)":"opacity(20%)", "fade (90%)":"opacity(10%)", "fade (100%)":"opacity(0%)",
+	grayscale:"grayscale(100%)", invert:"invert(100%)", sepia:"sepia(100%)"
+};
+
+function applyWebsiteFilter(name, custom, intensity) {
 	const root = document.documentElement;
 	if (!root) return false;
-	if (name != null && (!filters[name] || !CSS.supports("filter",filters[name]))) return false;
 	if (name != null) {
-		root.style.setProperty("--leechblock-website-filter", filters[name]);
+		let value;
+		if (name === "custom") value = custom;
+		else if (intensity === undefined) value = WEBSITE_FILTERS[name];
+		else if (name === "blur") value = `blur(${intensity}px)`;
+		else if (name === "fade") value = `opacity(${100 - intensity}%)`;
+		else if (name === "grayscale" || name === "invert" || name === "sepia") value = `${name}(${intensity}%)`;
+		if (!value || !CSS.supports("filter", value)) return false;
+		root.style.setProperty("--leechblock-website-filter", value);
 		root.classList.add("leechblock-website-filter");
 	} else {
 		root.classList.remove("leechblock-website-filter");
@@ -980,7 +1049,7 @@ function handleMessage(message, sender, sendResponse) {
 			break;
 
 		case "website-filter":
-			sendResponse({accepted: applyWebsiteFilter(message.filter,message.custom)});
+			sendResponse({accepted: applyWebsiteFilter(message.filter,message.custom,message.intensity)});
 			break;
 
 	}

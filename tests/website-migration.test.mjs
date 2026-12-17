@@ -450,11 +450,35 @@ test('new format preserves independent settings and all replenishment choices', 
   Object.assign(short,{method:'rolling'});
   config.rules.push({...short,id:'another',method:'anchored',name:'First use'});
   config.rules.push({...short,id:'regen',method:'regen',earn:1,away:3,awayBasis:'left',name:'Earn'});
+  config.rules.push({...short,id:'hybrid',method:'regen',earn:1,away:2,awayBasis:'inactive',minBreak:30,recoveryStart:'retroactive',name:'Earn after a break'});
+  config.rules.push({...short,id:'delayed',method:'regen',earn:1,away:2,awayBasis:'left',minBreak:15,recoveryStart:'delayed',name:'Start earning later'});
+  config.rules.push({...short,id:'reset',method:'break',awayBasis:'inactive',minBreak:80,name:'Full reset after a break'});
   config.rules.push({...short,id:'scheduled',method:'scheduled',grants:[{days:[1,2,3,4,5],time:'10:00',amount:20}],name:'Grant'});
   const next = parseImport(exportSettings(config),{now:NOW});
   assert.deepEqual(next.config,config);
   assert.deepEqual(next.seeds,{});
   assert.deepEqual(next.legacySets,[]);
+});
+
+test('website backups preserve repeat reset modes without copying a previous custom setting into an old file', () => {
+  const config = sampleConfig();
+  const repeat = settings => settings.rules.find(rule => rule.id === 'yt-repeat');
+  const oldBackup = exportSettings(config);
+  for (const seconds of [0, 86400]) {
+    repeat(config).resetAfterSeconds = seconds;
+    const imported = parseImport(exportSettings(config),{now:NOW});
+    assert.equal(repeat(imported.config).resetAfterSeconds, seconds);
+    const old = parseImport(oldBackup,{now:NOW,previous:imported.config});
+    assert.equal(Object.hasOwn(repeat(old.config),'resetAfterSeconds'), false);
+  }
+  for (const value of [null, '', '0', 0.5]) {
+    repeat(config).resetAfterSeconds = value;
+    assert.throws(() => parseImport(exportSettings(config),{now:NOW}), /Minimum break/);
+  }
+
+  delete repeat(config).resetAfterSeconds;
+  config.rules.find(rule => rule.id === 'yt-entry').resetAfterSeconds = 0;
+  assert.throws(() => parseImport(exportSettings(config),{now:NOW}), /only applies to repeat interruptions/);
 });
 
 test('invalid files and forged legacy conversion metadata fail without mutating prior settings', () => {
