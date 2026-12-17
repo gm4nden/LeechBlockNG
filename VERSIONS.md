@@ -1,3 +1,6 @@
+# Version 2.0.3 (private build)
+* Version-only update for Firefox installations already on 2.0.2. Settings and permissions are unchanged.
+
 # Version 2.0.2 (private build)
 * Drag either edge of an editing window in Firefox to resize it. The row shows the new times and duration as you drag.
 * Two stacked countdowns fit in YouTube’s header with 3 pixels above and below, keeping the loading bar visible.
