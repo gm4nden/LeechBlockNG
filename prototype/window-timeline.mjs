@@ -96,8 +96,8 @@ function segment(main) {
   const shortLabel = node('span', '', {'aria-hidden': 'true', 'data-label': 'start'});
   bar.append(label, shortLabel);
   element.append(bar);
-  if (main) element.append(node('span', 'interval-grip', {'data-drag': 'start', title: 'Drag to change start', 'aria-hidden': 'true'}));
-  const endGrip = node('span', 'interval-grip', {'data-drag': 'end', title: 'Drag to change end', 'aria-hidden': 'true'});
+  if (main) element.append(node('span', 'interval-grip', {'data-drag': 'start', title: 'Drag to change start time', 'aria-hidden': 'true'}));
+  const endGrip = node('span', 'interval-grip', {'data-drag': 'end', title: 'Drag to change end time', 'aria-hidden': 'true'});
   element.append(endGrip);
   return {element, bar, label, shortLabel, endGrip};
 }
@@ -108,7 +108,7 @@ function paint(row, start = row.item.start, end = row.item.end) {
   const split = parts.length > 1;
   const range = `${clock(start)}–${clock(end)}`;
   const identity = [item.label, range + (start > end ? ' next day' : '')].filter(Boolean).join(', ');
-  first.bar.setAttribute('aria-label', item.valid ? identity : `Invalid editing time, previously ${identity}`);
+  first.bar.setAttribute('aria-label', item.valid ? identity : `Invalid editing window: ${identity}`);
   for (const {bar} of [first, second]) bar.title = identity;
   block.toggleAttribute('data-invalid', !item.valid);
   block.toggleAttribute('data-full-day', duration(start, end) === DAY);
@@ -125,19 +125,18 @@ function paint(row, start = row.item.start, end = row.item.end) {
   }
 }
 
-export function createWindowTimeline({locked, onAdd, onSelect, onCommit}) {
+export function createWindowTimeline({locked, onAdd, onSelect, onPreview, onCommit}) {
   const isLocked = typeof locked === 'function' ? locked : () => locked;
   const element = node('div', 'schedule-timeline');
   const plot = node('div', 'schedule-plot');
-  const track = node('div', '', {id: 'schedule-track', role: 'group', 'aria-label': 'Daily editing times, local time from 06:00 to 06:00 next day'});
+  const track = node('div', '', {id: 'schedule-track', role: 'group', 'aria-label': 'Editing window timeline, 06:00 to 06:00 the next day (local time)', 'aria-describedby': 'schedule-format'});
   const empty = node('span', 'schedule-empty-cue', {'aria-hidden': 'true'});
-  empty.textContent = '+ Click to add time';
+  empty.textContent = 'No editing windows';
   const placement = node('span', '', {id: 'schedule-placement-time', 'aria-hidden': 'true', hidden: ''});
   plot.style.setProperty('--placement-size', percent(ADD_DURATION));
   plot.append(track, empty, placement);
   element.append(createAxis(), plot);
   const rows = new Map();
-  const byBlock = new WeakMap();
   let selected, press;
 
   function refreshLock() {
@@ -166,7 +165,10 @@ export function createWindowTimeline({locked, onAdd, onSelect, onCommit}) {
     const first = segment(true), second = segment(false);
     block.append(first.element, second.element);
     const row = {item, block, first, second};
-    byBlock.set(block, row);
+    block.addEventListener('pointerdown', event => {
+      const mode = event.target.closest('[data-drag]')?.dataset.drag;
+      if (mode) startPress(event, row, mode);
+    });
     first.bar.addEventListener('focus', () => choose(row, false));
     // Native Enter/Space and assistive-technology activation. Pointer selection
     // is finished on pointerup below (drags must not scroll/focus a row).
@@ -181,14 +183,21 @@ export function createWindowTimeline({locked, onAdd, onSelect, onCommit}) {
     if (!press) return;
     const {row, pointer, capture, start, end, moved, edit, place} = press;
     press = undefined;
+    capture.removeEventListener('pointermove', updatePress);
+    capture.removeEventListener('pointerup', releasePress);
+    window.removeEventListener('pointercancel', cancelPress);
+    window.removeEventListener('lostpointercapture', cancelPress);
+    window.removeEventListener('blur', cancelPress);
+    window.removeEventListener('keydown', escapePress);
     if (capture.hasPointerCapture(pointer)) capture.releasePointerCapture(pointer);
     if (row) {
       row.block.removeAttribute('data-dragging');
-      paint(row);
-      if (!apply) return;
-      if (edit && !refreshLock() && row.item.valid && moved && (start !== row.item.start || end !== row.item.end)) {
+      if (apply && edit && moved && !refreshLock() && row.item.valid && (start !== row.item.start || end !== row.item.end)) {
         onCommit(row.item.key, start, end);
-      } else if (!moved) choose(row, true);
+      } else if (edit && moved) {
+        paint(row);
+        onPreview(row.item);
+      } else if (apply && !moved) choose(row, true);
     } else if (apply && !moved && place !== undefined && !refreshLock()) {
       placement.hidden = true;
       onAdd(place);
@@ -266,14 +275,11 @@ export function createWindowTimeline({locked, onAdd, onSelect, onCommit}) {
     press.start = start;
     press.end = end;
     paint(row, start, end);
+    onPreview(row.item, start, end);
   }
 
-  track.addEventListener('pointerdown', event => {
+  function startPress(event, row, mode) {
     if (event.button !== 0 || !event.isPrimary || press) return;
-    const readonly = refreshLock();
-    const mode = event.target.closest('[data-drag]')?.dataset.drag;
-    const row = mode && byBlock.get(event.target.closest('.interval-block'));
-    if (!row && (event.target !== track || readonly)) return;
     placement.hidden = true;
     if (row) {
       event.preventDefault();
@@ -283,18 +289,26 @@ export function createWindowTimeline({locked, onAdd, onSelect, onCommit}) {
     }
     const rect = track.getBoundingClientRect();
     const edit = Boolean(row && !refreshLock() && row.item.valid && !(mode === 'move' && duration(row.item.start, row.item.end) === DAY));
-    const capture = row ? row.block : track;
+    const capture = event.currentTarget;
+    capture.setPointerCapture(event.pointerId);
     press = {row, mode, edit, capture, pointer: event.pointerId, x: event.clientX, y: event.clientY, width: rect.width,
       start: row?.item.start, end: row?.item.end, moved: false};
     if (edit) row.block.dataset.dragging = mode;
-    capture.setPointerCapture(event.pointerId);
+    capture.addEventListener('pointermove', updatePress);
+    capture.addEventListener('pointerup', releasePress);
+    // Firefox extension pages can blur the bar on mousedown over a grip.
+    // The captured pointer still owns the gesture until the window loses focus.
+    window.addEventListener('pointercancel', cancelPress);
+    window.addEventListener('lostpointercapture', cancelPress);
+    window.addEventListener('blur', cancelPress);
+    window.addEventListener('keydown', escapePress);
+  }
+
+  track.addEventListener('pointerdown', event => {
+    if (event.target === track && !refreshLock()) startPress(event);
   });
   track.addEventListener('pointermove', event => {
-    if (press) {
-      placement.hidden = true;
-      updatePress(event);
-      return;
-    }
+    if (press) return;
     if (refreshLock() || event.target !== track || event.pointerType === 'touch') {
       placement.hidden = true;
       return;
@@ -305,7 +319,7 @@ export function createWindowTimeline({locked, onAdd, onSelect, onCommit}) {
     placement.hidden = false;
   });
   track.addEventListener('pointerleave', () => { placement.hidden = true; });
-  track.addEventListener('pointerup', event => {
+  function releasePress(event) {
     if (press?.pointer !== event.pointerId) return;
     updatePress(event);
     if (!press) return;
@@ -316,22 +330,20 @@ export function createWindowTimeline({locked, onAdd, onSelect, onCommit}) {
       }
     }
     finishPress(true);
-  });
-  track.addEventListener('pointercancel', event => {
-    if (press?.pointer === event.pointerId) finishPress();
-  });
-  track.addEventListener('lostpointercapture', event => {
-    if (press?.pointer === event.pointerId && press.capture === event.target) finishPress();
-  });
-  element.addEventListener('focusout', event => {
-    if (event.target === press?.row?.first.bar) finishPress();
-  });
-  element.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || !press) return;
+  }
+
+  function cancelPress(event) {
+    if (event.type !== 'blur' && event.pointerId !== press.pointer) return;
+    if (event.type === 'lostpointercapture' && press.capture.hasPointerCapture(event.pointerId)) return;
+    finishPress();
+  }
+
+  function escapePress(event) {
+    if (event.key !== 'Escape') return;
     event.preventDefault();
     event.stopPropagation();
     finishPress();
-  });
+  }
   refreshLock();
   return {element, setRows, select};
 }

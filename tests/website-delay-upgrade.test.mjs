@@ -191,13 +191,20 @@ test('restoring a pending navigation-only gate while its schedule is active does
   assert.equal(engine.snapshot()[navigation.id].tabs[0].waitSeconds,45);
 });
 
-test('Classic warn-immediate still suppresses warnings for a converted navigation-only delay',()=>{
+test('warn-immediate suppresses an inherited warning for a converted navigation-only delay, not an explicit one',()=>{
   const config=structuredClone(before);
-  config.legacy.options.warnImmediate=true;
   const start=nextStart(now);
-  const engine=createEngine(config,{start:start-60000});
-  engine.apply({type:'open',site:navigation.id,url:'https://navigate.example/'});
-  engine.apply({type:'open',site:scheduled.id,url:'https://scheduled.example/'});
-  assert.equal(engine.snapshot()[navigation.id].warning,null);
-  assert.equal(engine.snapshot()[scheduled.id].warning?.seconds,60);
+  const warnings=()=>{
+    const engine=createEngine(config,{start:start-60000});
+    engine.apply({type:'open',site:navigation.id,url:'https://navigate.example/'});
+    engine.apply({type:'open',site:scheduled.id,url:'https://scheduled.example/'});
+    return [navigation,scheduled].map(site=>engine.snapshot()[site.id].warning?.seconds ?? null);
+  };
+  delete site(config,2).warningSeconds;
+  config.legacy.options.warnImmediate=true;
+  assert.deepEqual(warnings(),[60,60]);
+  delete site(config,1).warningSeconds;
+  assert.deepEqual(warnings(),[null,60]);
+  config.legacy.options.warnImmediate=false;
+  assert.deepEqual(warnings(),[60,60]);
 });

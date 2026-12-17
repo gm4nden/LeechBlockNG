@@ -22,20 +22,81 @@ const classicOptions = fields => ({numSets: '1', timerId1: timerId, sites1: 'exa
 const retainedClassic = fields => ({sites: [], rules: [], legacy: {sets: [1], options: classicOptions(fields)}});
 const delayedBlockURL = 'delayed.html?$S&$U';
 
-test('Preview does not regenerate inactive allowance on its own physical gate', () => {
+for (const awayBasis of ['left','inactive']) test(`Preview keeps earning on a ${awayBasis} recovery gate until Continue`, () => {
   const config = {sites: [site('a')], rules: [rule('refill', 'a', {
-    kind: 'budget', method: 'regen', amount: 1, earn: 1, away: 1, awayBasis: 'inactive',
+    kind: 'budget', method: 'regen', amount: 1, earn: 1, away: 2, awayBasis, minBreak: 1,
   })]};
-  const actions = [open('a'), advance(60), advance(120)];
-  const run = replay(config, 'a', actions);
-  for (const seconds of [60, 180]) {
-    const row = rowAt(run, seconds);
-    assert.equal(row.visit.state, 'blocked');
-    assert.equal(budget(row.sites.a).balance, 0);
-  }
-  const away = replay(config, 'a', [...actions, {type: 'activity', site: 'a', url: outside}, advance(30)]);
-  assert.equal(away.visit.state, 'allowed');
-  assert.equal(budget(away.sites.a).balance, 0.5);
+  const close = {type:'close',site:'a'}, resume = {type:'continue',site:'a'};
+  const run = replay(config, 'a', [open('a'), advance(90), close, open('a'), resume, advance(30), advance(30), resume, advance(15)]);
+  const pending = rowAt(run, 90);
+  assert.equal(pending.visit.state, 'blocked', 'reopening a depleted page still requires the break');
+  assert.equal(budget(pending.sites.a).recovery.elapsedSeconds, 30, 'reopening onto the same gate keeps the elapsed break');
+  assert.equal(budget(pending.sites.a).balance, 0);
+  const ready = rowAt(run, 120);
+  assert.equal(ready.visit.state, 'continue');
+  assert.equal(ready.visit.gate, 'recovery');
+  assert.equal(budget(ready.sites.a).balance, 0.5);
+  const beforeReturn = run.timeline.find(row => row.time === start + 150_000);
+  assert.equal(beforeReturn.visit.gate, 'recovery');
+  assert.equal(budget(beforeReturn.sites.a).balance, 0.75);
+  assert.equal(run.visit.state, 'allowed');
+  assert.equal(budget(run.sites.a).balance, 0.5, 'only the 15 seconds after Continue spend earned time');
+});
+
+test('a manual repeat wait can take over a Preview recovery gate and its Continue also returns', () => {
+  const config = {sites: [site('a')], rules: [
+    rule('refill', 'a', {kind:'budget',method:'regen',amount:1,earn:1,away:2,awayBasis:'left',minBreak:1}),
+    rule('repeat', 'a', {kind:'repeat',interval:1,waitSeconds:15,autoStart:true,autoContinue:false}),
+  ]};
+  const run = replay(config, 'a', [open('a'), advance(120), advance(15), {type:'continue',site:'a'}, advance(15)]);
+  assert.equal(rowAt(run, 120).visit.state, 'waiting');
+  const beforeReturn = run.timeline.find(row => row.time === start + 135_000);
+  assert.equal(beforeReturn.visit.state, 'continue');
+  assert.equal(beforeReturn.visit.gate, 'repeat');
+  assert.equal(budget(beforeReturn.sites.a).balance, 0.625);
+  assert.equal(run.visit.state, 'allowed');
+  assert.equal(budget(run.sites.a).balance, 0.375);
+});
+
+for (const [url, fallback] of [[target,false],['https://example.test/lb-custom',true]]) {
+  test(`Preview ${fallback ? 'earns on a failed filter’s block page' : 'does not treat a working filter as a recovery gate'}`, () => {
+    const config = {sites:[site('a',{blockAction:'filter'})],rules:[
+      rule('refill','a',{kind:'budget',method:'break',amount:1,minBreak:1,awayBasis:'left'}),
+    ]};
+    const run = replay(config,'a',[open('a',url),advance(120)]);
+    assert.equal(run.visit.state,fallback ? 'continue' : 'blocked');
+    assert.equal(run.visit.gate,fallback ? 'recovery' : null);
+    assert.equal(budget(run.sites.a).balance,fallback ? 1 : 0);
+  });
+}
+
+test('Preview waits for an overlapping hard restriction before offering recovery Continue', () => {
+  const config = {sites:[site('scheduled',{blockAction:'password'}),site('a')],rules:[
+    rule('hours','scheduled',{schedule:[{days:[1],start:'13:01',end:'13:03'}]}),
+    rule('refill','a',{kind:'budget',method:'regen',amount:2,earn:1,away:2,minBreak:1,awayBasis:'left'}),
+  ]};
+  const run = simulate(config,{start,visitSite:'a',seeds:{refill:{balance:0.5}},actions:[
+    open('a'), advance(90), {type:'continue',site:'a'}, advance(60), {type:'continue',site:'a'}, advance(15),
+  ]});
+  const stacked = rowAt(run,90);
+  assert.equal(stacked.visit.response.action,'password');
+  assert.equal(budget(stacked.sites.a).balance,0.5);
+  const ready = run.timeline.find(row=>row.time === start + 150_000);
+  assert.equal(ready.visit.gate,'recovery');
+  assert.equal(budget(ready.sites.a).balance,1);
+  assert.equal(run.visit.state,'allowed');
+  assert.equal(budget(run.sites.a).balance,0.75);
+});
+
+test('an OR allowance already blocking on its schedule does not require recovery Continue', () => {
+  const config = {sites: [site('a')], rules: [rule('refill','a',{
+    kind:'budget',method:'break',amount:1,minBreak:1,awayBasis:'left',combine:'or',
+    schedule:[{days:[1],start:'13:00',end:'13:02'}],
+  })]};
+  const run = simulate(config,{start,visitSite:'a',seeds:{refill:{spent:1}},actions:[open('a'),advance(60),advance(30)]});
+  assert.equal(rowAt(run,60).visit.state,'blocked');
+  assert.equal(rowAt(run,60).sites.a.bindings[0].recovery,undefined);
+  assert.equal(run.visit.state,'allowed','the scheduled block releases normally once the balance is usable');
 });
 
 test('an unacknowledged live block page cannot refill the allowance mid-heartbeat', () => {
@@ -48,8 +109,11 @@ test('an unacknowledged live block page cannot refill the allowance mid-heartbea
   assert.equal(live.snapshot().a.state, 'blocked');
   assert.equal(budget(live.snapshot().a).balance, 0);
 
-  live.apply({...open('a', outside), type: 'activity'});
-  live.advanceTo(start + 1500);
+  live.apply({...open('a'),type:'activity',gated:true,waitGate:false,recoveryGate:true});
+  live.advanceTo(start + 1250);
+  assert.equal(budget(live.snapshot().a).balance,0,'a pending navigation timestamp cannot start recovery');
+  live.apply({...open('a', outside), type:'activity', gated:false, waitGate:false, recoveryGate:false});
+  live.advanceTo(start + 1750);
   assert.equal(budget(live.snapshot().a).balance, 0.5 / 60);
 });
 

@@ -11,7 +11,7 @@ import {migrateLegacy,parseImport,exportSettings} from '../website/migration.mjs
 
 const at=(h,m=0,s=0)=>new Date(2026,11,7,h,m,s).getTime();
 async function profile(seed=sampleConfig(),saved={},{
-  seeds={'yt-short':{spent:35}},readLegacyProfile,managedSets,managedOptions,managedValues,effectiveLegacyOptions,start=true,refuse:initialRefuse=false
+  seeds={'yt-short':{spent:35}},readLegacyProfile,managedSets,managedOptions,managedValues,effectiveLegacyOptions,legacyPolicy,start=true,refuse:initialRefuse=false
 }={}){
   let instant=at(10,5),engine,refuse=initialRefuse,delay=null;
   const storage={get:async()=>structuredClone(saved),set:async patch=>{if(refuse) throw Error('Disk full');Object.assign(saved,structuredClone(patch));}};
@@ -20,7 +20,7 @@ async function profile(seed=sampleConfig(),saved={},{
     snapshot:()=>engine.snapshot(),checkpoint:()=>engine.checkpoint(),seeds:()=>engine.seeds(),
     async transaction(work){engine.advanceTo(Math.max(instant,engine.time));if(delay) await delay();const next=await work(engine.checkpoint());if(next) engine=engine.reconfigure(next.config,next.checkpoint);return next;}
   };
-  const repo=createRepository({storage,live,readLegacyProfile,managedSets,managedOptions,managedValues,effectiveLegacyOptions,initial:()=>({config:seed,seeds}),clock:()=>instant});
+  const repo=createRepository({storage,live,readLegacyProfile,managedSets,managedOptions,managedValues,effectiveLegacyOptions,legacyPolicy,initial:()=>({config:seed,seeds}),clock:()=>instant});
   if(start) await repo.start();
   const api={repo,saved,set:t=>instant=t,error:v=>refuse=v,wait:f=>delay=f,draft:()=>structuredClone(repo.config()),save:(draft,extra)=>repo.commit({actor:7,base:repo.revision(),draft,...extra})};
   api.checkpoint=()=>engine.checkpoint();
@@ -46,6 +46,176 @@ test('authorization uses the saved schedule at the instant of commit, not the op
   assert.equal(p.repo.revision(),3);assert.equal(p.repo.config().protection.enabled,true);
   p.set(at(10,19,59));p.wait(()=>p.set(at(10,20)));await assert.rejects(p.save(change(p,50)),/Locked/);
   assert.equal(p.repo.revision(),3);
+});
+
+test('reviewed locked additions take effect together without resetting existing usage or unlocking their owners',async()=>{
+  const p=await profile(), draft=p.draft(), reviewed={additionsOnly:true};
+  p.set(at(10,20));
+  draft.sites.push({id:'news',name:'News',patterns:['news.example'],exceptions:[],basis:'focused'});
+  draft.rules.push({...draft.rules.find(r=>r.id==='li-block'),id:'quiet',name:'Quiet hours',members:['news','youtube'],shared:true});
+  await assert.rejects(p.save(draft),/Locked until/);
+  const {workspace}=await p.save(draft,reviewed);
+  assert.deepEqual(workspace.config,draft);
+  assert.equal(p.saved[USAGE].checkpoint.budgets['yt-short'].spent,35*60_000);
+  p.open(draft.rules.at(-1),'https://news.example/');
+  p.open(draft.rules[0],'https://youtube.com/');
+  for(const id of ['news','youtube']) assert.ok(p.snapshot()[id].bindings.some(b=>b.id==='quiet'));
+  const edit=p.draft();
+  edit.rules.at(-1).enabled=false;
+  await assert.rejects(p.save(edit,reviewed),/Locked until/);
+  await assert.rejects(p.save(edit),/Locked until/);
+  const restarted=await profile(sampleConfig(),p.saved);
+  assert.deepEqual(restarted.repo.config(),draft);
+});
+
+test('additions consent rejects mixed edits, imported drafts, stale versions and changes in permissions during commit',async()=>{
+  const p=await profile(), reviewed={additionsOnly:true}, draft=p.draft();
+  p.set(at(10,20));
+  draft.rules.push({...draft.rules[0],id:'another',name:'Additional limit'});
+  const saved=structuredClone(p.saved);
+  for(const change of [
+    d=>d.sites[0].exceptions.push('youtube.com/watch*'),
+    d=>d.sites.reverse(),d=>d.rules.reverse(),d=>d.rules.pop() && d.rules.shift(),
+    d=>d.rules[0].amount++, d=>d.rules.at(-2).members.pop(), d=>d.protection.enabled=false,
+    d=>d.general={timerBadge:false}, d=>d.rules.at(-1).id='legacy-rule-aliased'
+  ]) {
+    const mixed=structuredClone(draft);
+    change(mixed);
+    await assert.rejects(p.save(mixed,reviewed),/Locked until/);
+  }
+  await assert.rejects(p.save(draft,{...reviewed,imported:true}),/during the lock/);
+  p.wait(()=>p.set(at(12)));
+  await assert.rejects(p.save(draft,reviewed),/window changed/);
+  assert.deepEqual(p.saved,saved);
+  p.wait(null);
+  p.set(at(12,20));
+  await p.save(draft,reviewed);
+  await assert.rejects(p.save(draft,{...reviewed,base:0}),/newer version/);
+});
+
+test('locked activation changes only the saved switch, preserves debit and installs shared enforcement',async()=>{
+  const cfg=sampleConfig(), id='yt-short';
+  cfg.rules.find(rule=>rule.id===id).enabled=false;
+  const shared=cfg.rules.find(rule=>rule.id==='morning');
+  delete shared.shared; // Multiple saved members also make this a shared rule.
+  const p=await profile(cfg),enable=(base,ruleId)=>p.repo.enableRule(7,base,ruleId);
+
+  p.set(at(10,20));
+  const desired=p.draft();
+  desired.rules.find(rule=>rule.id===id).enabled=true;
+  await assert.rejects(p.save(desired),/Locked until/);
+  await assert.rejects(p.save(desired,{imported:true}),/Locked until/);
+  const {workspace}=await enable(0,id);
+  assert.deepEqual(workspace.config,desired);
+  assert.deepEqual(workspace.versions.at(-1).summary,['Short-term limit (YouTube) · Status: Off → On']);
+  assert.equal(p.saved[USAGE].revision,workspace.revision);
+  assert.equal(p.saved[USAGE].checkpoint.budgets[id].spent,35*60_000);
+  await assert.rejects(enable(1,id),/already on/);
+  await assert.rejects(p.save(withCurrentAccess(workspace.versions[0].config,workspace.config)),/Locked until/);
+
+  p.open(shared,'https://reddit.com/','reddit');
+  assert.notEqual(p.snapshot().reddit.state,'blocked');
+  const {workspace:second}=await enable(1,shared.id);
+  assert.equal(second.config.rules.find(rule=>rule.id===shared.id).enabled,true);
+  assert.equal(p.snapshot().reddit.state,'blocked');
+  const restarted=await profile(cfg,p.saved);
+  assert.equal(restarted.repo.revision(),2);
+  assert.equal(restarted.repo.config().rules.find(rule=>rule.id===shared.id).enabled,true);
+  assert.equal(restarted.repo.status(7,true).seeds[id].spent,35);
+});
+
+test('locked activation rechecks a reopening window and serializes revisions without partial writes',async()=>{
+  const p=await profile(), enable=(base,id)=>p.repo.enableRule(7,base,id);
+  p.set(at(10,20));
+  const stored=structuredClone(p.saved);
+  p.wait(()=>p.set(at(12)));
+  await assert.rejects(enable(0,'dc-daily'),/not locked by a scheduled editing window/);
+  assert.deepEqual(p.saved,stored);
+  assert.equal(p.repo.revision(),0);
+
+  p.wait(null);
+  p.set(at(12,20));
+  p.error(true);
+  await assert.rejects(enable(0,'dc-daily'),/Disk full/);
+  assert.deepEqual(p.saved,stored);
+  assert.equal(p.repo.config().rules.find(rule=>rule.id==='dc-daily').enabled,false);
+  p.error(false);
+  const [first,stale]=await Promise.allSettled([enable(0,'dc-daily'),enable(0,'dc-entry')]);
+  assert.equal(first.status,'fulfilled');
+  assert.equal(stale.status,'rejected');
+  assert.match(stale.reason.message,/newer version/);
+  assert.equal(p.repo.config().rules.find(rule=>rule.id==='dc-entry').enabled,false);
+  assert.equal(p.saved[USAGE].revision,1);
+});
+
+test('a closed window cannot activate restrictions locked by another policy or on unprotected surfaces',async()=>{
+  const cfg=sampleConfig();
+  cfg.protection.surfaces=['sites'];
+  let policy={readReason:'Classic access prevention is active.'};
+  const p=await profile(cfg,{}, {legacyPolicy:()=>policy});
+  const enable=(id)=>p.repo.enableRule(7,0,id);
+  p.set(at(10,20));
+  await assert.rejects(enable('dc-daily'),/Classic access prevention/);
+  policy={lockedRuleIds:new Set(['dc-daily'])};
+  await assert.rejects(enable('dc-daily'),/blocking/);
+  policy={};
+  await assert.rejects(enable('morning'),/not locked by a scheduled editing window/);
+  await assert.rejects(enable('discord'),/existing website restriction/);
+  assert.equal(p.saved[STATE].workspace.revision,0);
+});
+
+test('managed replacements and Classic-only sets are not editable saved activation targets',async()=>{
+  const config=migrateLegacy({numSets:'2',sites1:'native.example',sites2:'classic.example',
+    days1:days,days2:days,times1:'0000-2400',times2:'0000-2400',activeBlock1:true,activeBlock2:true,
+    disable1:true,disable2:true,closeTab2:true},{now:at(10,5)}).config;
+  config.protection=sampleConfig().protection;
+  const p=await profile(config,{}, {managedSets:[1]});
+  p.set(at(10,20));
+  await assert.rejects(p.repo.enableRule(7,0,ruleId(config,1)),/current Classic or managed settings/);
+  await assert.rejects(p.repo.enableRule(7,0,ruleId(config,2)),/existing website restriction/);
+  assert.equal(p.saved[STATE].workspace.revision,0);
+});
+
+test('moving a locked countdown saves only placement, without unlocking settings or resetting usage',async()=>{
+  const config=sampleConfig(), id='yt-short';
+  config.protection.accessMode='code';
+  const timer={id:'short',visible:true,label:true,size:'1',anchor:'0',offsetX:'2',offsetY:'2'};
+  config.rules.find(r=>r.id===id).timer=timer;
+  config.rules.find(r=>r.id==='yt-daily').timer={...timer,id:'daily',visible:false};
+  const p=await profile(config), position={anchor:'8',offsetX:'-2',offsetY:'-2'};
+  p.set(at(10,20));
+  assert.equal(await p.repo.moveTimer('yt-daily',position),false);
+  assert.equal(await p.repo.moveTimer('removed',position),false);
+  assert.equal(await p.repo.moveTimer(id,{...position,offsetX:'Infinity'}),false);
+  assert.equal(p.repo.revision(),0);
+  const expected=p.draft();
+  Object.assign(expected.rules.find(r=>r.id===id).timer,position);
+  await assert.rejects(p.save(expected),/Unlock website settings/);
+  assert.equal(await p.repo.moveTimer(id,{...position,visible:false,size:'3',badge:false,enabled:false}),true);
+  assert.deepEqual(p.repo.config(),expected);
+  assert.equal(p.repo.status(7,true).workspace,null);
+  await p.repo.unlock(7,p.repo.status(7).challenge.code);
+  await assert.rejects(p.save(change(p,60)),/Locked until/);
+  const restarted=await profile(config,p.saved);
+  assert.deepEqual(restarted.repo.config(),expected);
+  assert.equal(restarted.checkpoint().budgets[id].spent,35*60_000);
+});
+
+test('an advanced countdown moves under access prevention without editing the other numbered settings',async()=>{
+  const config=migrateLegacy({numSets:'2',sites1:'one.example',sites2:'two.example',days1:days,days2:days,
+    activeBlock1:true,activeBlock2:true,timerVisible1:true,timerVisible2:true,limitMins1:'30',limitMins2:'60',
+    limitPeriod1:'7200',limitPeriod2:'7200',countAllowed2:true},{now:start}).config;
+  const p=await profile(config,{}, {legacyPolicy:()=>({readReason:'Access prevention'})});
+  const expected=p.draft(), id=ruleId(config,2), position={anchor:'4',offsetX:'35.5',offsetY:'-74'};
+  Object.assign(expected.legacy.options,{timerAnchor2:'4',timerOffsetX2:'35.5',timerOffsetY2:'-74'});
+  await assert.rejects(p.save(expected),/Access prevention/);
+  assert.equal(await p.repo.moveTimer(id,position),true);
+  assert.deepEqual(p.repo.config(),expected);
+  const restarted=await profile(config,p.saved);
+  const timer=restarted.repo.effectiveConfig().rules.find(r=>r.id===id).timer;
+  assert.equal(timer.anchor,'4');
+  assert.equal(timer.offsetX,'35.5');
+  assert.equal(timer.offsetY,'-74');
 });
 
 test('an accepted import still requires General permission when its edited draft commits',async()=>{
@@ -77,6 +247,22 @@ test('changing a spent fixed budget to rolling needs informed consent; restoring
   assert.equal(p.repo.status(7,true).seeds[rule.id].spent,35);
   const deleted=p.draft();deleted.rules=deleted.rules.filter(r=>r.id!==rule.id);await p.save(deleted);await p.save(draft,{allowLossy:true});
   assert.equal(p.repo.status(7,true).seeds[rule.id].spent,35);
+});
+
+test('restoring a deleted allowance after a break keeps its recovery start and minimum duration',async()=>{
+  const config=sampleConfig();
+  config.protection.enabled=false;
+  const rule=config.rules.find(r=>r.id==='yt-short');
+  Object.assign(rule,{method:'regen',earn:1,away:2,awayBasis:'left',minBreak:30,recoveryStart:'delayed'});
+  const p=await profile(config);
+  p.advance(at(10,15));
+  const draft=p.draft();
+  draft.rules=draft.rules.filter(r=>r.id!==rule.id);
+  await p.save(draft);
+  p.advance(at(10,40));
+  await p.save(config);
+  assert.equal(p.checkpoint().budgets[rule.id].balance,7.5*60_000,
+    '35 uninterrupted minutes away, but only five minutes earn credit');
 });
 
 test('draft projection uses its captured native usage instead of a later live reset',async()=>{

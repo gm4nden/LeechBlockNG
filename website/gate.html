@@ -9,36 +9,45 @@
   <script type="module" src="gate.mjs"></script>
 </head>
 <body>
-  <main>
-    <p class="brand" data-message="Brand"></p>
-    <div id="lbWarningMsgDiv"><h1 id="title"></h1></div>
-    <p id="target" class="address"></p>
-    <p id="reason" role="status" aria-live="polite"></p>
-    <p id="custom-message" hidden></p>
-    <p id="keyword" hidden></p>
-    <p class="hint" id="retry" hidden></p>
-    <p id="clock" class="clock" hidden></p>
-    <section id="blocks" hidden aria-labelledby="blocks-title">
-      <h2 id="blocks-title"></h2>
-      <ul id="bindings"></ul>
-    </section>
-    <section id="balances" hidden aria-labelledby="balances-title">
-      <h2 id="balances-title" data-message="Allowances"></h2>
-      <dl id="budgets"></dl>
-    </section>
-    <div id="actions" class="actions">
-      <button type="button" id="primary" hidden></button>
-      <button type="button" id="close"></button>
-    </div>
-    <form id="password" hidden>
-      <label for="password-input" data-message="PasswordLabel"></label>
-      <div class="actions">
-        <input id="password-input" type="password" autocomplete="off">
-        <button type="submit" data-message="PasswordSubmit"></button>
+  <main data-slot="card" aria-labelledby="title">
+    <header data-slot="card-header">
+      <div class="source">
+        <span data-message="Brand"></span>
+        <span id="target" dir="ltr"></span>
       </div>
-    </form>
-    <p id="notice" role="alert"></p>
-    <p class="hint" id="hint"></p>
+      <div id="lbWarningMsgDiv"><h1 data-slot="card-title" id="title"></h1></div>
+      <p data-slot="card-description" id="reason" role="status"></p>
+      <p id="custom-message" hidden></p>
+      <p id="keyword" hidden></p>
+      <p class="hint" id="retry" hidden></p>
+      <p id="clock" role="timer" dir="ltr" hidden></p>
+    </header>
+    <div data-slot="card-content">
+      <section id="balances" hidden aria-labelledby="balances-title">
+        <h2 id="balances-title" class="sr-only" data-message="Allowances"></h2>
+        <dl id="budgets" class="allowances"></dl>
+      </section>
+      <section id="blocks" hidden aria-labelledby="blocks-title">
+        <h2 id="blocks-title"></h2>
+        <ul id="bindings"></ul>
+      </section>
+      <p class="hint" id="hint"></p>
+      <form id="password" data-slot="field-group" hidden>
+        <div data-slot="field">
+          <label data-slot="field-label" for="password-input" data-message="PasswordLabel"></label>
+          <div class="actions">
+            <input data-slot="input" id="password-input" type="password" autocomplete="off" aria-describedby="notice">
+            <button data-slot="button" type="submit" data-message="PasswordSubmit"></button>
+          </div>
+        </div>
+      </form>
+      <p id="notice" role="alert"></p>
+    </div>
+    <div data-slot="separator" role="separator"></div>
+    <footer data-slot="card-footer" class="actions">
+      <button data-slot="button" data-variant="outline" type="button" id="close" data-message="CloseTab"></button>
+      <button data-slot="button" type="button" id="primary" hidden></button>
+    </footer>
   </main>
 </body>
 </html>

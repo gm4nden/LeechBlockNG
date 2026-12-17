@@ -27,15 +27,18 @@
 	box-sizing: border-box;
 	display: grid;
 	grid-template-columns: 20px minmax(0, 1fr);
+	grid-auto-flow: column;
+	grid-auto-columns: 20px;
 	align-items: center;
 	gap: 8px;
 	min-width: 0;
+	min-height: 25px;
 	margin: 0;
-	padding: 4px 9px 4px 4px;
+	padding: 0 9px 0 4px;
 	background: #222;
 	color: #f3f6fb;
 	border: 1px solid #404957;
-	border-radius: 8px;
+	border-radius: 6px;
 	font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
 	font-style: normal !important;
 	font-weight: normal !important;
@@ -56,6 +59,7 @@
 }
 
 .leechblock-timer-handle,
+.leechblock-timer-break,
 .leechblock-timer-text,
 .leechblock-timer-name,
 .leechblock-timer-time {
@@ -94,6 +98,42 @@
 	background: radial-gradient(circle, currentColor 1px, transparent 1.25px) 0 0 / 4px 4px;
 }
 
+.leechblock-timer-break {
+	display: grid;
+	place-items: center;
+	width: 20px;
+	height: 20px;
+	background: #2c3b4d;
+	color: #eef6ff;
+	border: 1px solid #647d9b;
+	border-radius: 4px;
+	cursor: pointer;
+	touch-action: manipulation;
+}
+
+.leechblock-timer-break::before {
+	content: "";
+	box-sizing: border-box;
+	width: 7px;
+	height: 8px;
+	border-inline: 2px solid currentColor;
+}
+
+.leechblock-timer-break:hover:not([aria-disabled="true"]) {
+	background: #415975;
+	border-color: #a8d5ff;
+}
+
+.leechblock-timer-break:focus-visible {
+	outline: 2px solid #a8d5ff;
+	outline-offset: 0;
+}
+
+.leechblock-timer-break[aria-disabled="true"] {
+	cursor: default;
+	opacity: 0.65;
+}
+
 .leechblock-timer-row:hover {
 	border-color: #596779;
 }
@@ -123,6 +163,10 @@
 		background: none;
 		width: auto;
 		height: auto;
+	}
+
+	.leechblock-timer-break:focus-visible {
+		outline-color: Highlight;
 	}
 }
 

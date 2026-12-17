@@ -1,6 +1,6 @@
 import {switchTrack} from './controls.mjs';
 import {allowanceText, allowanceUnit, refillText, refillEditor, validAllowance, MIN_ALLOWANCE_MINUTES, MAX_PERIOD_MINUTES} from './refill.mjs';
-import {methods, bases, kinds} from './rule-choices.mjs';
+import {methods, bases, kinds, recoveryStarts} from './rule-choices.mjs';
 import {scheduleLabel, dayPreset, presetDays} from './schedule-labels.mjs';
 import {targetErrors} from './matching.mjs';
 import {makePasswordVerifier, isPasswordVerifier} from './demo-credentials.mjs';
@@ -21,7 +21,7 @@ function parseTime(text, allowEnd = false) {
 
 function balanceText(minutes) {
   const seconds=Math.floor(Math.max(0,minutes)*60+1e-6);
-  return minutes>0 && seconds===0?'<1 sec':`${Math.floor(seconds/60)} min${seconds%60?` ${seconds%60} sec`:''}`;
+  return minutes>0 && seconds===0?'<1 s':`${Math.floor(seconds/60)} min${seconds%60?` ${seconds%60} s`:''}`;
 }
 
 const intIn = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
@@ -33,12 +33,13 @@ const always = interval => interval.start === '00:00' && interval.end === '24:00
 const privacyChoices = [['any', 'All windows'], ['private', 'Private windows only'], ['normal', 'Normal windows only']];
 const tabChoices = [['any', 'All tabs'], ['active', 'Active tabs only'], ['background', 'Background tabs only']];
 const actionChoices = [['block', 'Show blocked page'], ['close', 'Close tab'], ['redirect', 'Show another page'], ['blank', 'Show a blank page'], ['password', 'Offer password admission'], ['filter', 'Filter the page']];
-const filterChoices = [['blur', 'Blur'], ['grayscale', 'Grayscale'], ['fade', 'Fade']];
+const filterChoices = [['blur', 'Blur'], ['grayscale', 'Grayscale'], ['fade', 'Fade'], ['invert', 'Invert colors'], ['sepia', 'Sepia'], ['custom', 'Custom CSS filter'], ['none', 'No visual filter']];
+const filterStrength = filter => filter === 'blur' ? 32 : ['grayscale', 'fade', 'invert', 'sepia'].includes(filter) ? 100 : 0;
 const choiceLabel = (choices, value) => choices.find(([key]) => key === value)?.[1];
 const combineChoices = {
-  scheduled: ['Allowance during active hours', 'Only count usage during the chosen hours. Block during those hours once the allowance runs out.'],
-  and: ['Active hours AND spent allowance', 'Both conditions must hold: the current time is within the chosen hours and the allowance is spent. Outside these hours the rule does not block or count use.'],
-  or: ['Active hours OR spent allowance', 'Block throughout the chosen hours, even with time remaining. On those days, counted use outside the hours spends the allowance and an empty balance also blocks. With no hard-block periods, the allowance applies every day.'],
+  scheduled: ['Allowance during active hours', 'Count usage and enforce the allowance only during active hours.'],
+  and: ['Active hours AND spent allowance', 'Count usage only during active hours. Block when both conditions are met.'],
+  or: ['Active hours OR spent allowance', 'Block during active hours. On scheduled days, enforce the allowance outside those hours. Without a scheduled block, enforce the allowance every day.'],
 };
 const orBudget = rule => rule.kind === 'budget' && rule.combine === 'or';
 const validRedirect = value => {
@@ -52,27 +53,38 @@ export function siteErrors(site, missingPasswords) {
   if (!Object.hasOwn(bases, site.basis)) errors.push('Choose a usage basis.');
   errors.push(...targetErrors(site));
   for (const [key, choices, message] of [
-    ['privacy', privacyChoices, 'Choose which browsing windows to restrict.'],
-    ['tabScope', tabChoices, 'Choose which tabs to restrict.'],
-    ['blockAction', actionChoices, 'Choose a response when blocked.'],
+    ['privacy', privacyChoices, 'Select browsing windows.'],
+    ['tabScope', tabChoices, 'Select affected tabs.'],
+    ['blockAction', actionChoices, 'Select a block response.'],
     ['filter', filterChoices, 'Choose a supported page filter.'],
   ]) if (site[key] !== undefined && !choiceLabel(choices, site[key])) errors.push(message);
   if ((site.blockAction === 'redirect' || site.redirectUrl !== undefined) && !validRedirect(site.redirectUrl)) errors.push('Enter a valid HTTP(S) redirect URL.');
   if (site.blockAction === 'password' && site.blockPassword === undefined && missingPasswords) missingPasswords.push({kind:'website',id:site.id});
-  else if ((site.blockAction === 'password' || site.blockPassword !== undefined) && !isPasswordVerifier(site.blockPassword)) errors.push('Set a password for password admission.');
-  if (site.mute !== undefined && typeof site.mute !== 'boolean') errors.push('Choose whether filtered pages are muted.');
+  else if ((site.blockAction === 'password' || site.blockPassword !== undefined) && !isPasswordVerifier(site.blockPassword)) errors.push('Set a password for this website.');
+  if (site.mute !== undefined && typeof site.mute !== 'boolean') errors.push('Select whether to mute filtered pages.');
+  if (site.customMsg !== undefined && typeof site.customMsg !== 'string') errors.push('Enter a plain-text blocked-page message.');
+  if (site.reloadSecs !== undefined && (!Number.isSafeInteger(site.reloadSecs) || site.reloadSecs <= 0)) errors.push('Automatic retry: enter a positive whole number of seconds or leave blank.');
+  if (site.addHistory !== undefined && typeof site.addHistory !== 'boolean') errors.push('Choose whether blocked visits are added to browser history.');
+  if (site.filterCustom !== undefined && typeof site.filterCustom !== 'string' ||
+      site.blockAction === 'filter' && site.filter === 'custom' &&
+      (!nonempty(site.filterCustom) || globalThis.CSS?.supports('filter', site.filterCustom) === false)) errors.push('Enter a valid CSS filter value.');
+  if (site.filterIntensity !== undefined) {
+    const max = filterStrength(site.filter ?? 'blur');
+    if (!max || !intIn(site.filterIntensity, 0, max)) errors.push(max
+      ? `Filter intensity: enter a whole number from 0 to ${max}.` : 'This filter does not support an intensity.');
+  }
   if (site.warningSeconds !== undefined && !intIn(site.warningSeconds, 0, MAX_SECONDS)) errors.push(`Advance warning: enter a whole number from 0 to ${MAX_SECONDS} seconds.`);
   return errors;
 }
 
 function intervalErrors(schedule) {
-  if (!Array.isArray(schedule) || !schedule.length) return ['Add at least one schedule interval.'];
+  if (!Array.isArray(schedule) || !schedule.length) return ['Add at least one time window.'];
   const errors = [];
   schedule.forEach((interval, i) => {
     const start = parseTime(interval.start), end = parseTime(interval.end, true);
-    if (!validDays(interval.days)) errors.push(`Interval ${i + 1}: Select at least one weekday.`);
-    if (start === null || end === null) errors.push(`Interval ${i + 1}: Enter local times as HH:MM; only the end may be 24:00.`);
-    else if (start === end) errors.push(`Interval ${i + 1}: Start and end must differ (use 00:00–24:00 for all day).`);
+    if (!validDays(interval.days)) errors.push(`Time window ${i + 1}: Select at least one day.`);
+    if (start === null || end === null) errors.push(`Time window ${i + 1}: Enter local times as HH:MM. Use 24:00 only for the end.`);
+    else if (start === end) errors.push(`Time window ${i + 1}: Start and end must differ. Use 00:00–24:00 for all day.`);
   });
   return errors;
 }
@@ -89,44 +101,49 @@ function inheritedWait(config, siteId, day, minute) {
 function ruleErrors(config, rule) {
   const errors = [];
   const number = (field, min, max) => {
-    if (!intIn(rule[field], min, max)) errors.push(`${({ amount: 'Allowance', period: 'Period', offset: 'Offset', earn: 'Time earned', away: 'Time away', seconds: 'Entry delay', interval: 'Interruption interval', waitSeconds: 'Re-entry wait' })[field]}: enter a whole number from ${min} to ${max}.`);
+    if (!intIn(rule[field], min, max)) errors.push(`${({ amount: 'Allowance', period: 'Period', offset: 'Offset', earn: 'Time earned', away: 'Time away', minBreak: 'Minimum uninterrupted break', seconds: 'Entry delay', interval: 'Interruption interval', waitSeconds: 'Re-entry wait' })[field]}: enter a whole number from ${min} to ${max}.`);
   };
   if (!nonempty(rule.name)) errors.push('Enter a rule name.');
   if (typeof rule.enabled !== 'boolean') errors.push('Choose whether the rule is enabled.');
-  if (!Array.isArray(rule.members) || !rule.members.length || rule.members.some(id => !config.sites.some(site => site.id === id)) || new Set(rule.members).size !== rule.members.length) errors.push('Select one or more distinct websites in the rule scope.');
+  if (!Array.isArray(rule.members) || !rule.members.length || rule.members.some(id => !config.sites.some(site => site.id === id)) || new Set(rule.members).size !== rule.members.length) errors.push('Select one or more distinct websites.');
   if (!(orBudget(rule) && Array.isArray(rule.schedule) && rule.schedule.length === 0)) errors.push(...intervalErrors(rule.schedule));
-  for (const [key, caption] of [['allowOverride', 'Temporary override'], ['allowPassword', 'Password admission'], ['lockWhileBlocked', 'Lock while blocking']]) {
+  for (const [key, caption] of [['allowOverride', 'Temporary override'], ['allowOverLock', 'Override during lockdown'], ['allowPassword', 'Password admission'], ['lockWhileBlocked', 'Lock while blocking']]) {
     if (rule[key] !== undefined && typeof rule[key] !== 'boolean') errors.push(`${caption}: choose on or off.`);
   }
-  if (rule.basis !== undefined && !Object.hasOwn(bases, rule.basis)) errors.push('Choose a supported rule-specific usage basis.');
+  if (rule.basis !== undefined && !Object.hasOwn(bases, rule.basis)) errors.push('Select a usage basis for this rule.');
   if (rule.timer !== undefined) {
     const timer = rule.timer;
     if (!timer || typeof timer.visible !== 'boolean' || typeof timer.label !== 'boolean' ||
       !['0','1','2','3'].includes(timer.size) || !['0','1','2','3','4','5','6','7','8'].includes(timer.anchor) ||
-      !nonempty(timer.id)) errors.push('Choose a valid countdown timer presentation.');
+      !nonempty(timer.id)) errors.push('Select valid countdown timer settings.');
     if (timer && ['offsetX','offsetY'].some(key => typeof timer[key]!=='string' ||
-      !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(timer[key]) || Math.abs(Number(timer[key]))>1000000)) errors.push('Countdown timer offsets must be finite values from −1,000,000 to 1,000,000 pixels.');
-    if(timer?.badge !== undefined && typeof timer.badge !== 'boolean') errors.push('Choose whether the restriction contributes to the toolbar countdown.');
+      !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(timer[key]) || Math.abs(Number(timer[key]))>1000000)) errors.push('Countdown timer offsets: enter values from −1,000,000 to 1,000,000 pixels.');
+    if(timer?.badge !== undefined && typeof timer.badge !== 'boolean') errors.push('Select whether to include the rule in the toolbar countdown.');
   }
   if (rule.legacyPeriod !== undefined && typeof rule.legacyPeriod !== 'boolean') errors.push('Choose a supported period alignment.');
   if (rule.kind === 'budget') {
     if (rule.combine !== undefined && !Object.hasOwn(combineChoices, rule.combine)) errors.push('Choose how active hours and the allowance combine.');
     if (!validAllowance(rule.amount)) errors.push(`Allowance: enter ${MIN_ALLOWANCE_MINUTES} to ${MAX_PERIOD_MINUTES} minutes, with up to two decimal places.`);
-    if (!Object.hasOwn(methods, rule.method)) errors.push('Choose a replenishment method.');
+    if (!Object.hasOwn(methods, rule.method)) errors.push('Select a reset method.');
     if (['fixed', 'rolling', 'anchored'].includes(rule.method)) {
       number('period', 1, MAX_PERIOD_MINUTES);
-      if (Number.isFinite(rule.amount) && Number.isInteger(rule.period) && rule.amount > rule.period) errors.push('The allowance cannot exceed the duration of its period.');
+      if (Number.isFinite(rule.amount) && Number.isInteger(rule.period) && rule.amount > rule.period) errors.push('The allowance cannot exceed the period length.');
     }
     if (rule.method === 'fixed') {
       if (!intIn(rule.offset === undefined ? 0 : rule.offset, 0, rule.period - 1)) errors.push('Choose a valid reset time or a clock offset within the period.');
-    } else if (rule.method === 'regen') {
-      number('earn', 1, MAX_MINUTES);
-      number('away', 1, MAX_MINUTES);
+    } else if (rule.method === 'regen' || rule.method === 'break') {
+      if (rule.method === 'regen') {
+        number('earn', 1, MAX_MINUTES);
+        number('away', 1, MAX_MINUTES);
+        if (rule.minBreak !== undefined) number('minBreak', 0, MAX_MINUTES);
+        if (rule.recoveryStart !== undefined && (typeof rule.recoveryStart !== 'string' || !Object.hasOwn(recoveryStarts, rule.recoveryStart)))
+          errors.push('Choose when recovery starts.');
+      } else number('minBreak', 1, MAX_MINUTES);
       if (!['left', 'inactive'].includes(rule.awayBasis)) errors.push('Choose what counts as time away.');
     } else if (rule.method === 'scheduled') {
       if (!Array.isArray(rule.grants) || !rule.grants.length) errors.push('Add at least one scheduled grant.');
       else rule.grants.forEach((grant, i) => {
-        if (!validDays(grant.days)) errors.push(`Grant ${i + 1}: Select at least one weekday.`);
+        if (!validDays(grant.days)) errors.push(`Grant ${i + 1}: Select at least one day.`);
         if (parseTime(grant.time) === null) errors.push(`Grant ${i + 1}: Enter a time from 00:00 to 23:59.`);
         if (!intIn(grant.amount, 1, MAX_MINUTES)) errors.push(`Grant ${i + 1}: Enter an amount from 1 to ${MAX_MINUTES} minutes.`);
       });
@@ -136,11 +153,15 @@ function ruleErrors(config, rule) {
     else {
       number('interval', 1, MAX_MINUTES);
       if (rule.waitSeconds === null) {
-        if (Array.isArray(rule.members) && rule.members.some(id => !intIn(inheritedWait(config, id), 1, MAX_SECONDS))) errors.push('A linked re-entry wait needs a configured entry delay for every affected website; set an independent duration if none exists.');
+        if (Array.isArray(rule.members) && rule.members.some(id => !intIn(inheritedWait(config, id), 1, MAX_SECONDS))) errors.push('Set an entry delay for each affected website or use a separate re-entry wait.');
       } else number('waitSeconds', 1, MAX_SECONDS);
     }
     if (['autoStart', 'requireFocus', 'autoContinue'].some(key => typeof rule[key] !== 'boolean')) errors.push('Choose the delay start, focus and continuation behavior.');
-  } else if (rule.kind !== 'block') errors.push('Choose a supported restriction kind.');
+  } else if (rule.kind !== 'block') errors.push('Select a rule type.');
+  if (Object.hasOwn(rule, 'resetAfterSeconds')) {
+    if (rule.kind !== 'repeat') errors.push('The break reset setting only applies to repeat interruptions.');
+    else if (!intIn(rule.resetAfterSeconds, 0, MAX_SECONDS)) errors.push(`Minimum break: enter a whole number from 1 to ${MAX_SECONDS} seconds, or choose Never reset.`);
+  }
   return errors;
 }
 
@@ -149,14 +170,14 @@ export function validateRules(config, missingPasswords) {
   const siteIds = new Set();
   const ruleIds = new Set();
   for (const site of config.sites) {
-    if (!nonempty(site.id) || siteIds.has(site.id)) errors.push('Each website must have its own stable ID.');
+    if (!nonempty(site.id) || siteIds.has(site.id)) errors.push('Website IDs must be present and unique.');
     siteIds.add(site.id);
     for (const error of siteErrors(site,missingPasswords)) errors.push(`${site.name || site.id || 'Website'}: ${error}`);
   }
   for (const rule of config.rules) {
-    if (!nonempty(rule.id) || ruleIds.has(rule.id)) errors.push('Each restriction must have its own stable ID.');
+    if (!nonempty(rule.id) || ruleIds.has(rule.id)) errors.push('Rule IDs must be present and unique.');
     ruleIds.add(rule.id);
-    for (const error of ruleErrors(config, rule)) errors.push(`${rule.name || rule.id || 'Restriction'}: ${error}`);
+    for (const error of ruleErrors(config, rule)) errors.push(`${rule.name || rule.id || 'Rule'}: ${error}`);
   }
   return errors;
 }
@@ -193,11 +214,15 @@ function activeAt(schedule, day, minute) {
 
 const membersText = (config, rule) => rule.members.map(id => config.sites.find(s => s.id === id)?.name || id).join(', ') || 'No websites selected';
 
-function repeatWait(config, rule, day, minute) {
-  if (rule.waitSeconds !== null) return rule.waitSeconds === '' ? 'Enter a wait length' : `${rule.waitSeconds} seconds`;
-  const waits = new Set(rule.members.map(id => inheritedWait(config, id, day, minute)));
-  const seconds = waits.values().next().value;
-  return waits.size === 1 && seconds ? `Same as entry delay (${seconds} seconds)` : 'Each website’s entry delay';
+function repeatWaitSeconds(config, rule, day, minute) {
+  if (rule.waitSeconds !== null) return rule.waitSeconds;
+  let common;
+  for (const id of rule.members) {
+    const seconds = inheritedWait(config, id, day, minute);
+    if (!intIn(seconds, 1, MAX_SECONDS) || (common !== undefined && common !== seconds)) return null;
+    common = seconds;
+  }
+  return common;
 }
 
 function ruleText(rule) {
@@ -205,15 +230,15 @@ function ruleText(rule) {
     const hours = scheduleLabel(rule.schedule);
     return hours === 'All day, every day' ? 'Blocked all day, every day' : `Block: ${hours}`;
   }
-  if (rule.kind === 'entry') return `Wait ${rule.seconds ?? '—'} seconds before entering`;
-  if (rule.kind === 'repeat') return `Every ${rule.interval ?? '—'} minutes of counted use`;
+  if (rule.kind === 'entry') return `Wait ${rule.seconds ?? '—'} s before entry`;
+  if (rule.kind === 'repeat') return `Every ${rule.interval ?? '—'} min of counted use`;
   return `${rule.classicPolicy ? `${rule.amount} min per ${rule.period} min` : allowanceText(rule)}${orBudget(rule) && rule.schedule.length ? ' or scheduled block' : rule.classicPolicy && rule.combine==='and' ? ' and scheduled block' : ''}`;
 }
 
 function newRule(config, siteId, kind) {
   const rule = { id: crypto.randomUUID(), name: kinds[kind][0], members: [siteId], kind, enabled: true, schedule: [fullDay()] };
   if (kind === 'budget') Object.assign(rule, { amount: 30, period: 120, method: 'fixed', offset: 0, rollover: false });
-  if (kind === 'entry' || kind === 'repeat') Object.assign(rule, { autoStart: false, requireFocus: false, autoContinue: true });
+  if (kind === 'entry' || kind === 'repeat') Object.assign(rule, { autoStart: false, requireFocus: true, autoContinue: true });
   if (kind === 'entry') rule.seconds = 60;
   if (kind === 'repeat') Object.assign(rule, { interval: 15, waitSeconds: inheritedWait(config, siteId) === null ? 60 : null });
   return rule;
@@ -232,9 +257,13 @@ function h(tag, attrs, ...children) {
   return element;
 }
 
-export function renderEditor(root, { draft, siteId, groupId, locked = false, lockedSite = false, lockedRuleIds = new Set(), isCurrent = () => true, pendingCredential=()=>{}, changed, openGroup, dayOfWeek = 1, minuteOfDay = 605, live: production = false, snapshot, savedConfig, refreshSnapshot,
-  effective = draft, savedEffective = savedConfig, advancedOnly = false, advancedSites = [], savedAdvancedSites = [], openAdvanced, openPreview }) {
-  let controlsLocked = locked;
+export function renderEditor(root, { draft, siteId, groupId, locked = false, addOnly = false, lockedSite = false, lockedRuleIds = new Set(), isCurrent = () => true, pendingCredential=()=>{}, changed, openGroup, dayOfWeek = 1, minuteOfDay = 605, live: production = false, snapshot, savedConfig, refreshSnapshot,
+  effective = draft, savedEffective = savedConfig, advancedOnly = false, advancedSites = [], savedAdvancedSites = [], openAdvanced, openPreview, enableRule, renderAdvanced, addAdvanced }) {
+  const additionsOnly = locked && addOnly;
+  const fullyLocked = locked && !addOnly;
+  const savedRuleIds = additionsOnly ? new Set(savedConfig.rules.map(rule => rule.id)) : null;
+  const ruleReadOnly = rule => lockedRuleIds.has(rule.id) || savedRuleIds?.has(rule.id);
+  let controlsLocked = fullyLocked;
   // Scope control creation, not the entire site: one saved blocking rule may
   // prohibit its own edits while unrelated rules remain independently editable.
   const inScope = (readOnly, render) => {
@@ -250,7 +279,7 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
   const expandedRules = new Set();
   const customSchedules = new Set(), previousSchedules = new Map(), customDays = new WeakSet(), refillState = new Map();
   const update = (fn, redraw = false) => {
-    if (locked || !isCurrent()) return;
+    if (fullyLocked || !isCurrent()) return;
     fn();
     if (redraw) draw();
     else refresh();
@@ -261,6 +290,13 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     refreshers.push(() => {
       const value = fn();
       if (target.textContent !== value) target.textContent = value;
+    });
+    return target;
+  };
+  const visibleWhen = (fn, target) => {
+    refreshers.push(() => {
+      const hidden = !fn();
+      if (target.hidden !== hidden) target.hidden = hidden;
     });
     return target;
   };
@@ -293,8 +329,22 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
       }));
   };
   const check = (caption, key, value, onChange, hint = null) => h('label', { class: 'ed-check' },
-    h('input', { type: 'checkbox', disabled: controlsLocked, checked: value, ...keyAttrs(key), onchange: onControl(e => onChange(e.target.checked)) }),
+    h('input', { type: 'checkbox', disabled: controlsLocked, checked: value, ...keyAttrs(key), onchange: onControl(e => onChange(e.target.checked, e.currentTarget)) }),
     h('span', {}, caption, hint && h('small', { class: 'ed-hint' }, hint)));
+
+  function optionalNumber(caption, site, name, min, max, hint) {
+    const key = `${site.id}-${name}`;
+    const input = h('input', { type: 'number', value: site[name] ?? '', min, max, step: 1, disabled: controlsLocked,
+      ...keyAttrs(key), oninput: onControl(e => update(() => {
+        if (e.target.value === '' && !e.target.validity.badInput) delete site[name];
+        else site[name] = e.target.validity.badInput ? null : e.target.valueAsNumber;
+      })) });
+    refreshers.push(() => {
+      if (site[name] !== undefined && !intIn(site[name], min, max)) input.setAttribute('aria-invalid', 'true');
+      else input.removeAttribute('aria-invalid');
+    });
+    return field(caption, key, input, hint);
+  }
 
   function numeric(caption, key, value, onInput, min, max, units, increment = 5, fractional = false) {
     const maximum = typeof max === 'function' ? max : () => max;
@@ -328,12 +378,17 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
       range);
   }
 
-  const ruleNumber = (rule, fieldName, caption, min, max, units, step = 5) => numeric(caption, `${rule.id}-${fieldName}`, fieldName === 'offset' && rule.offset === undefined ? 0 : rule[fieldName], value => {
-    if (fieldName==='offset' && rule.legacyPeriod && rule.period<=60) update(()=>{rule.offset=value; delete rule.legacyPeriod;},true);
-    // null explicitly links a repeat wait to entry delays; an emptied independent
-    // numeric field must survive draft serialization without changing that mode.
-    else store(rule,fieldName,fieldName==='waitSeconds' && value===null ? '' : value);
-  }, min, max, units, step, fieldName === 'amount');
+  const ruleNumber = (rule, fieldName, caption, min, max, units, step = 5) => {
+    const optionalMinimum = fieldName === 'minBreak' && rule.method === 'regen';
+    const value = rule[fieldName];
+    return numeric(caption, `${rule.id}-${fieldName}`, value === undefined && (fieldName === 'offset' || optionalMinimum) ? 0 : value, next => {
+      if (fieldName==='offset' && rule.legacyPeriod && rule.period<=60) update(()=>{rule.offset=next; delete rule.legacyPeriod;},true);
+      else if (optionalMinimum && next === 0) update(() => delete rule.minBreak);
+      // null explicitly links a repeat wait to entry delays; an emptied independent
+      // numeric field must survive draft serialization without changing that mode.
+      else store(rule,fieldName,fieldName==='waitSeconds' && next===null ? '' : next);
+    }, min, max, units, step, fieldName === 'amount');
+  };
   const detail = (key, title, ...body) => h('details', { class: 'ed-detail', 'data-editor-detail': key },
     h('summary', {}, title), h('div', { class: 'ed-detail-body' }, body));
   const fact = (key, caption, value, ...body) => h('details', { class: 'ed-fact', 'data-editor-detail': key },
@@ -373,8 +428,8 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     const none = orBudget(rule) && rule.schedule.length === 0;
     const custom = !none && (!isAllDay() || customSchedules.has(rule.id));
     const choices = [['all', 'All day, every day'], ['custom', 'Custom schedule']];
-    if (orBudget(rule)) choices.unshift(['none', 'No hard-block periods (budget only)']);
-    const mode = selectField(orBudget(rule) ? 'Hard-block periods' : 'Active hours', `${key}-mode`, none ? 'none' : custom ? 'custom' : 'all', choices, choice => {
+    if (orBudget(rule)) choices.unshift(['none', 'Allowance only']);
+    const mode = selectField(orBudget(rule) ? 'Block schedule' : 'Active hours', `${key}-mode`, none ? 'none' : custom ? 'custom' : 'all', choices, choice => {
       if (choice === 'custom') {
         customSchedules.add(rule.id);
         if (previousSchedules.has(rule.id)) store(rule, 'schedule', previousSchedules.get(rule.id), true);
@@ -387,7 +442,7 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
         else if (isAllDay()) draw(); else store(rule, 'schedule', [fullDay()], true);
       }
     });
-    const panel = fact(key, orBudget(rule) ? 'Hard blocks' : 'Applies', () => none ? 'No hard-block periods' : scheduleLabel(rule.schedule), mode);
+    const panel = fact(key, orBudget(rule) ? 'Block schedule' : 'Active hours', () => none ? 'Allowance only' : scheduleLabel(rule.schedule), mode);
     if (!custom) return panel;
     const items = rule.schedule.map((interval, i) => {
       const key = `${rule.id}-schedule-${i}`;
@@ -399,14 +454,14 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
           textField('Until', `${key}-end`, interval.end === '24:00' ? '00:00' : interval.end, value => store(interval, 'end', value === '00:00' ? '24:00' : value), { type: 'time' })));
     });
     panel.lastElementChild.append(...items,
-      live(() => scheduleOverlap(rule.schedule) ? 'These windows overlap. Time counts only once.' : '', h('p', { class: 'ed-warning', 'aria-live': 'polite' })),
+      live(() => scheduleOverlap(rule.schedule) ? 'Overlapping windows count time only once.' : '', h('p', { class: 'ed-warning', 'aria-live': 'polite' })),
       button('Add time window', () => update(() => rule.schedule.push({ days: presetDays('weekdays'), start: '10:00', end: '16:00' }), true), { 'data-editor-key': `${rule.id}-add-schedule` }));
     return panel;
   }
 
   function grantsEditor(rule) {
-    return h('div', { class: 'ed-grants' }, h('h4', {}, 'Times to add minutes'),
-      h('p', { class: 'ed-hint' }, 'Unused minutes stay in your balance, up to the allowance.'),
+    return h('div', { class: 'ed-grants' }, h('h4', {}, 'Scheduled grants'),
+      h('p', { class: 'ed-hint' }, 'Grants add to the existing balance, up to the allowance.'),
       rule.grants.map((grant, i) => {
         const key = `${rule.id}-grant-${i}`;
         return h('div', { class: 'ed-interval' },
@@ -414,39 +469,73 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
             button('Remove grant', () => update(() => rule.grants.splice(i, 1), true), { 'data-editor-key': `${key}-remove` })),
           dayPicker(grant, key),
           h('div', { class: 'ed-fields' },
-            textField('At local time', `${key}-time`, grant.time, value => store(grant, 'time', value), { type: 'time' }),
+            textField('Local time', `${key}-time`, grant.time, value => store(grant, 'time', value), { type: 'time' }),
             numeric('Grant amount', `${key}-amount`, grant.amount, value => store(grant, 'amount', value), 1, MAX_MINUTES, 'min')));
       }),
       button('Add grant', () => update(() => rule.grants.push({ days: allDays(), time: '12:00', amount: 10 }), true), { 'data-editor-key': `${rule.id}-add-grant` }));
   }
 
+  function repeatResetField(rule, waitSeconds) {
+    const mode = !Object.hasOwn(rule, 'resetAfterSeconds') ? 'wait' : rule.resetAfterSeconds === 0 ? 'never' : 'custom';
+    const defaultLabel = 'Same as re-entry wait';
+    return fact(`${rule.id}-reset`, 'Reset after a break', () => {
+      if (mode === 'never') return 'Never reset';
+      const seconds = mode === 'wait' ? waitSeconds() : rule.resetAfterSeconds;
+      if (mode === 'wait') return intIn(seconds, 1, MAX_SECONDS) ? `${defaultLabel} (${seconds} s)` : defaultLabel;
+      return intIn(seconds, 1, MAX_SECONDS) ? `${seconds} s` : 'Enter a minimum break';
+    },
+    selectField('Minimum break', `${rule.id}-reset`, mode, [['wait', defaultLabel], ['custom', 'Custom duration'], ['never', 'Never reset']],
+      value => update(() => {
+        if (value === 'wait') delete rule.resetAfterSeconds;
+        else if (value === 'never') rule.resetAfterSeconds = 0;
+        else {
+          const seconds = rule.waitSeconds === null ? inheritedWait(draft, rule.members[0], dayOfWeek, minuteOfDay) : rule.waitSeconds;
+          rule.resetAfterSeconds = intIn(seconds, 1, MAX_SECONDS) ? seconds : 60;
+        }
+      }, true)),
+    mode === 'custom' && numeric('Custom break duration', `${rule.id}-resetAfterSeconds`, rule.resetAfterSeconds,
+      // Zero is reserved for the explicit Never reset choice, not a custom duration.
+      value => store(rule, 'resetAfterSeconds', value === 0 ? null : value), 1, MAX_SECONDS, 's'),
+    h('p', { class: 'ed-hint' }, mode === 'never'
+      ? 'Breaks do not reset partial progress.'
+      : 'Counted use must stop for this long in one break to reset a partial interval. Shorter breaks keep progress.',
+    ' A wait that is already due must still be completed.'));
+  }
+
   function waitFields(rule) {
     const inherit = rule.waitSeconds === null;
+    const waitSeconds = () => repeatWaitSeconds(draft, rule, dayOfWeek, minuteOfDay);
     return [
-      rule.kind === 'repeat' && fact(`${rule.id}-duration`, 'Wait for', () => repeatWait(draft, rule, dayOfWeek, minuteOfDay),
-        choiceField('Wait duration', `${rule.id}-inherit`, inherit ? 'entry' : 'independent', {
-          entry: ['Same as entry delay', 'Follows the website’s entry delay, including future changes. The site needs an entry delay to use this option.'],
-          independent: ['Set a separate wait', 'Choose a duration for repeat interruptions. Changing the entry delay won’t change it.'],
-        },
-          value => store(rule, 'waitSeconds', value === 'entry' ? null : (inheritedWait(draft, rule.members[0], dayOfWeek, minuteOfDay) || 60), true)),
-        !inherit && ruleNumber(rule, 'waitSeconds', 'Wait length', 1, MAX_SECONDS, 'sec')),
-      fact(`${rule.id}-wait`, 'Timer starts', () => `${rule.autoStart ? 'Automatically' : 'When you click Start'}${rule.requireFocus ? ' · stay on this tab' : ''}`,
-        selectField('Start timer', `${rule.id}-autoStart`, String(rule.autoStart), [['false', 'When I click Start'], ['true', 'Automatically']], value => store(rule, 'autoStart', value === 'true')),
-        check('Restart the wait if I leave the tab', `${rule.id}-focus`, rule.requireFocus, value => store(rule, 'requireFocus', value),
-          'Switching tabs loses the seconds you already waited; the timer doesn’t just pause.')),
-      fact(`${rule.id}-finish`, 'After the wait', () => rule.autoContinue ? 'Continue automatically' : 'Click to continue',
-        selectField('Return to the website', `${rule.id}-continue`, String(rule.autoContinue), [['true', 'Continue automatically'], ['false', 'When I click Continue']], value => store(rule, 'autoContinue', value === 'true')))
+      rule.kind === 'repeat' && fact(`${rule.id}-duration`, 'Wait duration', () => {
+        const seconds = waitSeconds();
+        if (inherit) return seconds === null || seconds === undefined ? 'Entry delay for each website' : `Same as entry delay (${seconds} s)`;
+        return intIn(seconds, 1, MAX_SECONDS) ? `${seconds} s` : 'Enter a wait duration';
+      },
+      choiceField('Wait duration', `${rule.id}-inherit`, inherit ? 'entry' : 'independent', {
+        entry: ['Same as entry delay', 'Requires an entry delay for each affected website and follows future changes.'],
+        independent: ['Set a separate wait', 'Changes to the entry delay do not affect this wait.'],
+      },
+        value => store(rule, 'waitSeconds', value === 'entry' ? null : (inheritedWait(draft, rule.members[0], dayOfWeek, minuteOfDay) || 60), true)),
+      !inherit && ruleNumber(rule, 'waitSeconds', 'Re-entry wait', 1, MAX_SECONDS, 's')),
+      rule.kind === 'repeat' && repeatResetField(rule, waitSeconds),
+      fact(`${rule.id}-wait`, 'Timer starts', () => `${rule.autoStart ? 'Automatically' : 'Click Start'}${rule.requireFocus ? ' · restarts on focus loss' : ''}`,
+        selectField('Start timer', `${rule.id}-autoStart`, String(rule.autoStart), [['false', 'Click Start'], ['true', 'Automatically']], value => store(rule, 'autoStart', value === 'true')),
+        check('Restart the wait when the tab loses focus', `${rule.id}-focus`, rule.requireFocus, value => store(rule, 'requireFocus', value))),
+      fact(`${rule.id}-finish`, 'After the wait', () => rule.autoContinue ? 'Continue automatically' : 'Click Continue',
+        selectField('After the wait', `${rule.id}-continue`, String(rule.autoContinue), [['true', 'Continue automatically'], ['false', 'Click Continue']], value => store(rule, 'autoContinue', value === 'true')))
     ].filter(Boolean);
   }
 
   function status(rule) {
-    if (lockedRuleIds.has(rule.id)) return 'Locked while blocking (saved rule)';
+    if (lockedRuleIds.has(rule.id)) return 'Locked while the saved rule blocks';
     if (!rule.enabled) return 'Off';
     if (orBudget(rule) && rule.schedule.length === 0) return '';
     if (intervalErrors(rule.schedule).length) return 'Incomplete schedule';
-    if (orBudget(rule)) return activeAt(rule.schedule, dayOfWeek, minuteOfDay) ? (production ? 'Draft schedule blocks at this time' : 'Blocking now · scheduled window') : 'Hard blocks or spent allowance';
-    if (!activeAt(rule.schedule, dayOfWeek, minuteOfDay)) return 'Outside its active hours now';
-    if (rule.kind === 'block') return production ? 'Draft schedule blocks at this time' : 'Blocking now';
+    if (orBudget(rule)) return activeAt(rule.schedule, dayOfWeek, minuteOfDay)
+      ? (production ? 'Draft schedule blocks now' : 'Blocking now')
+      : 'Scheduled block or spent allowance';
+    if (!activeAt(rule.schedule, dayOfWeek, minuteOfDay)) return 'Outside active hours';
+    if (rule.kind === 'block') return production ? 'Draft schedule blocks now' : 'Blocking now';
     return '';
   }
 
@@ -459,12 +548,12 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     const expanded = expandedRules.has(rule.id);
     const quickSummary = () => live(() => ruleText(rule), h('p', { class: 'ed-rule-summary' }));
     const state = live(() => reference || rule.enabled || lockedRuleIds.has(rule.id) ? status(rule) : '', h('p', { class: 'ed-state' }));
-    const labelNode = live(() => rule.name || 'Untitled restriction', h('span', { id: `rule-title-${rule.id}` }));
-    if (rule.basis) heading.append(live(() => `${bases[rule.basis]?.[0] || rule.basis} (rule-specific usage)`, h('p', {class:'ed-hint'})));
+    const labelNode = live(() => rule.name || 'Untitled rule', h('span', { id: `rule-title-${rule.id}` }));
+    if (rule.basis) heading.append(live(() => `Rule usage: ${bases[rule.basis]?.[0] || rule.basis}`, h('p', {class:'ed-hint'})));
     const seed=production && snapshot?.seeds?.[rule.id];
-    const savedRule=seed && savedConfig.rules.find(r=>r.id===rule.id);
-    if(savedRule?.kind==='budget' && Number.isFinite(seed.balance)) {
-      heading.append(h('p',{class:'ed-hint'},`Saved balance: ${balanceText(seed.balance)} left (captured ${new Date(snapshot.capturedAt).toLocaleTimeString()})`));
+    const savedRule=(seed || enableRule && !rule.enabled) && savedConfig.rules.find(r=>r.id===rule.id);
+    if(savedRule?.kind==='budget' && Number.isFinite(seed?.balance)) {
+      heading.append(h('p',{class:'ed-hint'},`Saved balance: ${balanceText(seed.balance)} at ${new Date(snapshot.capturedAt).toLocaleTimeString()}`));
     }
     if (reference) {
       const open = button('', () => openGroup(rule.id), { disabled: false, class: 'ed-expander ed-open-shared' });
@@ -483,7 +572,7 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     if (!listed && !expanded) heading.append(quickSummary());
     heading.append(state);
     const quick = rule.kind === 'budget' ? ruleNumber(rule, 'amount', 'Allowance', MIN_ALLOWANCE_MINUTES, MAX_PERIOD_MINUTES, 'min')
-      : rule.kind === 'entry' ? ruleNumber(rule, 'seconds', 'Wait for', 1, MAX_SECONDS, 'sec')
+      : rule.kind === 'entry' ? ruleNumber(rule, 'seconds', 'Wait for', 1, MAX_SECONDS, 's')
       : rule.kind === 'repeat' ? ruleNumber(rule, 'interval', 'Interrupt after', 1, MAX_MINUTES, 'min') : null;
     if (quick && !expanded) {
       if (listed) {
@@ -494,8 +583,16 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
       }
       line.append(quick);
     } else if (listed && !expanded) line.append(quickSummary());
-    const enabled = h('input', { type: 'checkbox', disabled: controlsLocked, checked: rule.enabled, ...keyAttrs(`${rule.id}-enabled`),
-      'aria-labelledby': labelNode.id, onchange: onControl(e => store(rule, 'enabled', e.target.checked)) });
+    const canEnable = locked && enableRule && !lockedRuleIds.has(rule.id) && !rule.enabled && savedRule?.enabled === false
+      && savedRule.kind === rule.kind && isShared(savedRule) === shared && (shared || savedRule.members.includes(siteId));
+    const enabled = h('input', { type: 'checkbox', disabled: controlsLocked && !canEnable, checked: rule.enabled, ...keyAttrs(`${rule.id}-enabled`),
+      'aria-labelledby': labelNode.id, ...(canEnable ? {
+        'aria-haspopup': 'dialog',
+        onclick: onControl(e => {
+          e.preventDefault();
+          enableRule(savedRule, ruleText(savedRule), membersText(savedConfig, savedRule));
+        })
+      } : { onchange: onControl(e => store(rule, 'enabled', e.target.checked)) }) });
     line.append(h('label', { class: 'ed-rule-switch' }, switchTrack(enabled),
       live(() => rule.enabled ? 'On' : 'Off', h('span', { 'aria-hidden': 'true' }))));
     const options = h('div', { class: 'ed-options', id: optionsId });
@@ -510,7 +607,7 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     }
     if (rule.kind === 'budget') options.append(fact(`${rule.id}-refill`,
       () => rule.method === 'fixed' && [1440, 10080].includes(rule.period) ? 'Resets at' : 'Time returns', () => refillText(rule),
-      refillEditor(rule, {h, field, selectField, choiceField, ruleNumber, check, detail, grantsEditor, store, update, keyAttrs, locked: controlsLocked, onControl, live, refillState, button})));
+      refillEditor(rule, {h, field, selectField, choiceField, ruleNumber, check, detail, grantsEditor, store, update, keyAttrs, locked: controlsLocked, onControl, live, visibleWhen, refillState, button})));
     if (tracking) options.append(tracking);
     if (rule.kind === 'repeat' || rule.kind === 'entry') options.append(...waitFields(rule));
     if (rule.kind === 'budget') options.append(fact(`${rule.id}-combine`, 'Block when', () => combineChoices[rule.combine ?? 'scheduled']?.[0] || 'Choose a combination',
@@ -523,16 +620,17 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     if (production && (rule.kind !== 'entry' || rule.timer)) options.append(timerEditor(rule));
     options.append(detail(`${rule.id}-advanced`, 'Advanced rule settings',
       check('Allow temporary override', `${rule.id}-allowOverride`, rule.allowOverride === true, value => store(rule, 'allowOverride', value),
-        'Opt in to temporary override for this rule only. Other firm rules and editing protection still apply.'),
+        'Other rules and editing protection still apply.'),
+      check('Allow override during lockdown', `${rule.id}-allowOverLock`, rule.allowOverLock !== false, value => store(rule, 'allowOverLock', value),
+        'Requires temporary override for this rule.'),
       (rule.kind === 'block' || rule.kind === 'budget') && check(`Allow ${production ? '' : 'sample '}password admission`, `${rule.id}-allowPassword`, rule.allowPassword === true, value => store(rule, 'allowPassword', value),
-        `For blocked pages using the password response, a correct ${production ? '' : 'sample '}password admits the current visit only if every blocking rule permits it. Entry delays and repeat interruptions still apply.`),
+        `A correct ${production ? '' : 'sample '}password permits the current visit only if all blocking rules allow admission. Entry delays and repeat interruptions still apply.`),
       check('Lock editing while this rule blocks', `${rule.id}-lockWhileBlocked`, rule.lockWhileBlocked === true, value => store(rule, 'lockWhileBlocked', value),
-        'When saved and blocking, this rule and its affected website settings cannot be changed. Other rules remain independently editable.')));
+        'While this saved rule blocks, the rule and affected website settings are read-only. Other rules remain editable.')));
     if (production && ['budget','repeat'].includes(rule.kind)) options.append(fact(`${rule.id}-basis`, 'Usage basis', () => rule.basis ? bases[rule.basis]?.[0] || 'Unknown' : 'Use website setting',
       selectField('Count usage for this rule',`${rule.id}-specific-basis`,rule.basis ?? 'site',
-        [['site','Use the website’s usage basis'],...Object.entries(bases).map(([key,[name]])=>[key,name])],
-        value=>update(()=>{if(value==='site') delete rule.basis; else rule.basis=value;},true)),
-      h('p',{class:'ed-hint'},'By default this restriction follows the website usage setting. Set a rule-specific basis only for an intentional exception.')));
+        [['site','Use website setting'],...Object.entries(bases).map(([key,[name]])=>[key,name])],
+        value=>update(()=>{if(value==='site') delete rule.basis; else rule.basis=value;},true))));
 
     const remove = () => {
       if (shared && pendingRemoval !== rule.id) {
@@ -549,25 +647,40 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
       delete copy.legacyEntry;
       if(copy.timer) copy.timer.id=crypto.randomUUID();
       expandedRules.add(copy.id);
-      update(()=>draft.rules.splice(draft.rules.indexOf(rule)+1,0,copy),true);
+      update(() => {
+        if (additionsOnly) draft.rules.push(copy);
+        else draft.rules.splice(draft.rules.indexOf(rule) + 1, 0, copy);
+      }, true);
       if(shared) openGroup(copy.id);
     };
-    const peers=production ? draft.rules.filter(other=>shared ? isShared(other) : !isShared(other) && other.members.includes(siteId)) : [];
+    const showManageActions = production || additionsOnly;
+    const peers=showManageActions ? draft.rules.filter(other=>shared ? isShared(other) : !isShared(other) && other.members.includes(siteId)) : [];
     const position=peers.indexOf(rule);
+    const canReorder = direction => {
+      const peer = peers[position + direction];
+      if (controlsLocked || lockedRuleIds.size || !peer) return false;
+      if (additionsOnly) {
+        const from = draft.rules.indexOf(rule), to = draft.rules.indexOf(peer);
+        for (let i = Math.min(from, to); i <= Math.max(from, to); i++) {
+          if (savedRuleIds.has(draft.rules[i].id)) return false;
+        }
+      }
+      return true;
+    };
     const reorder=direction=>update(()=>{
       const index=draft.rules.indexOf(rule), target=draft.rules.indexOf(peers[position+direction]);
       [draft.rules[index],draft.rules[target]]=[draft.rules[target],draft.rules[index]];
     },true);
     options.append(detail(`${rule.id}-manage`, 'Manage rule',
       textField('Rule name', `${rule.id}-name-value`, rule.name, value => store(rule, 'name', value)),
-      production && h('div',{class:'ed-actions'},
+      showManageActions && h('div',{class:'ed-actions'},
         button('Duplicate restriction',duplicate),
-        button('Move up',()=>reorder(-1),{disabled:controlsLocked || !!lockedRuleIds.size || position<=0}),
-        button('Move down',()=>reorder(1),{disabled:controlsLocked || !!lockedRuleIds.size || position>=peers.length-1})),
-      pendingRemoval === rule.id ? h('div', { class: 'ed-remove-confirm', role: 'group', 'aria-label': 'Confirm shared restriction deletion' },
-      h('p', {}, `Remove “${rule.name}” for ${membersText(draft, rule)}? This would remove the one shared restriction from all these websites.`),
+        button('Move up',()=>reorder(-1),{disabled:!canReorder(-1)}),
+        button('Move down',()=>reorder(1),{disabled:!canReorder(1)})),
+      pendingRemoval === rule.id ? h('div', { class: 'ed-remove-confirm', role: 'group', 'aria-label': 'Confirm shared rule removal' },
+      h('p', {}, `Remove the shared rule “${rule.name}” from ${membersText(draft, rule)}?`),
       h('div', { class: 'ed-actions' }, button('Cancel', () => { pendingRemoval = null; draw(`${rule.id}-delete`); }, { 'data-editor-key': `${rule.id}-cancel-delete` }),
-        button('Remove for all affected sites', remove, { class: 'ed-danger', 'data-editor-key': `${rule.id}-confirm-delete` }))) :
+        button('Remove for all affected websites', remove, { class: 'ed-danger', 'data-editor-key': `${rule.id}-confirm-delete` }))) :
       h('div', { class: 'ed-rule-footer' }, button('Remove restriction', remove, { class: 'ed-remove', 'data-editor-key': `${rule.id}-delete` }))));
     return card;
   }
@@ -578,25 +691,25 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     const set=(key,value)=>update(()=>{if(!rule.timer) {timer.id=crypto.randomUUID(); rule.timer=timer;} timer[key]=value;});
     const offset=(key,caption)=>textField(caption,`${rule.id}-timer-${key}`,timer[key],value=>set(key,value),{type:'number',step:'any',min:-1000000,max:1000000});
     return fact(`${rule.id}-timer`,'On-page countdown',()=>timer.visible?`${choiceLabel(sizes,timer.size)} · ${timer.label?'With label':'No label'}`:'Hidden',
-      check('Show countdown timer over the page',`${rule.id}-timer-visible`,timer.visible,value=>set('visible',value)),
+      check('Show on-page countdown',`${rule.id}-timer-visible`,timer.visible,value=>set('visible',value)),
       check('Include in toolbar countdown',`${rule.id}-timer-badge`,timer.badge!==false,value=>set('badge',value)),
-      check('Show countdown label (restriction name)',`${rule.id}-timer-label`,timer.label,value=>set('label',value)),
+      check('Show rule name on countdown',`${rule.id}-timer-label`,timer.label,value=>set('label',value)),
       h('div',{class:'ed-fields'},selectField('Size',`${rule.id}-timer-size`,timer.size,sizes,value=>set('size',value)),
         selectField('Position preset',`${rule.id}-timer-anchor`,timer.anchor,anchors,value=>set('anchor',value)),
         offset('offsetX','X offset (pixels)'),offset('offsetY','Y offset (pixels)')),
-      h('p',{class:'ed-hint'},'Offsets: positive X is right; positive Y is down. Each restriction has its own timer and persistent position. Drag the dots to move the timer; when focused, the arrow keys adjust position, Shift gives larger steps, and double-clicking the timer hides it. Toolbar settings are separate in General settings.'));
+      h('p',{class:'ed-hint'},'Positive X moves right; positive Y moves down. Drag the handle or focus it and use the arrow keys. Hold Shift for larger steps. Double-click to hide. Timer position persists per rule.'));
   }
 
 
   function passwordEditor(site) {
     const key = `${site.id}-blockPassword`;
     const passwordName=production ? 'password' : 'sample password';
-    const input = h('input', {type: 'password', value: '', placeholder: production ? 'Website admission password' : 'Sample password only', autocomplete: 'new-password', disabled: controlsLocked, ...keyAttrs(key)});
+    const input = h('input', {type: 'password', value: '', autocomplete: 'new-password', disabled: controlsLocked, ...keyAttrs(key)});
     const status = h('p', {class: 'ed-hint', 'aria-live': 'polite'});
     const configured = isPasswordVerifier(site.blockPassword);
     const save = button(configured ? `Replace ${passwordName}` : `Set ${passwordName}`, async () => {
       if (!input.value) {
-        status.textContent = `Enter a ${passwordName} first.`;
+        status.textContent = `Enter a ${passwordName}.`;
         input.focus();
         return;
       }
@@ -605,7 +718,7 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
       input.readOnly = true;
       save.disabled = true;
       if (remove) remove.disabled = true;
-      status.textContent = `Creating ${passwordName} verifier…`;
+      status.textContent = `Preparing ${passwordName}…`;
       pendingCredential(1);
       try {
         const verifier = await makePasswordVerifier(password);
@@ -622,21 +735,67 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     }, {'data-editor-key': `${site.id}-password-save`});
     const remove = site.blockPassword !== undefined && button(`Remove ${passwordName}`, () => update(() => { delete site.blockPassword; }, true), {'data-editor-key': `${site.id}-password-remove`});
     return h('div', {class: 'ed-password'},
-      h('p', {class: 'ed-hint'}, configured ? `A ${passwordName} is set.` : `No ${passwordName} is set.`),
-      field(production?'Website password':'Sample password', key, input, production?'Only a verifier is stored. Admission is limited to explicitly opted-in rules; this is not browser authentication.':'Use a test password, not a real credential. Only a verifier is stored; this is not browser authentication.'),
+      field(production?'Website admission password':'Sample password', key, input, production
+        ? 'Only a verifier is stored. Every blocking rule must allow admission. This is not browser authentication.'
+        : 'Do not enter a real credential. Only a verifier is stored.'),
       h('div', {class: 'ed-actions'}, save, remove), status);
+  }
+
+  function historyEditor(site) {
+    const status = h('p', { class: 'ed-hint', role: 'status' });
+    return h('div', {}, check('Add blocked visits to browser history', `${site.id}-addHistory`, site.addHistory === true, async (value, input) => {
+      status.textContent = '';
+      if (!value || browser.history) {
+        store(site, 'addHistory', value);
+        return;
+      }
+      input.disabled = true;
+      pendingCredential(1);
+      let granted = false;
+      try { granted = await browser.permissions.request({permissions: ['history']}); }
+      catch { /* Permission can be unavailable on this browser. */ }
+      finally { pendingCredential(-1); }
+      if (!root.contains(input) || !isCurrent()) return;
+      input.disabled = false;
+      input.checked = granted;
+      if (granted) store(site, 'addHistory', true);
+      else status.textContent = 'Browser history permission was not granted.';
+    }, 'Requires browser history permission. Private visits are never recorded.'), status);
+  }
+
+  function filterEditor(site) {
+    const filter = site.filter ?? 'blur', max = filterStrength(filter);
+    const defaults = filter === 'blur' ? '16 px' : filter === 'fade' ? '90%' : '100%';
+    return h('div', {class: 'ed-fields'},
+      selectField('Page filter', `${site.id}-filter`, filter, filterChoices, value => update(() => {
+        if (filterStrength(value) !== max) delete site.filterIntensity;
+        site.filter = value;
+      }, true)),
+      max > 0 && optionalNumber(max === 32 ? 'Blur radius (pixels)' : 'Filter intensity (%)', site, 'filterIntensity', 0, max,
+        `Enter 0–${max}. Leave blank to use ${defaults}.`),
+      filter === 'custom' && textField('CSS filter value', `${site.id}-filterCustom`, site.filterCustom ?? '', value => store(site, 'filterCustom', value),
+        { placeholder: 'grayscale(50%) contrast(120%)', spellcheck: 'false' }),
+      check('Mute filtered page', `${site.id}-mute`, site.mute === true, value => store(site, 'mute', value)));
   }
 
   function responseCard(site) {
     const action = site.blockAction ?? 'block';
+    const messageKey = `${site.id}-customMsg`;
     const response = fact(`${site.id}-response`, 'When blocked', () => choiceLabel(actionChoices, site.blockAction ?? 'block') || 'Choose a response',
-        h('p', {class: 'ed-hint'}, production?'Choose what happens to matching pages when access is blocked.':'These responses are shown only in the sample preview.'),
+        !production && h('p', {class: 'ed-hint'}, 'Applies only in Preview.'),
         selectField('Block response', `${site.id}-blockAction`, action, actionChoices, value => store(site, 'blockAction', value, true)),
         (action === 'redirect' || site.redirectUrl !== undefined) && textField('Redirect to HTTP(S) URL', `${site.id}-redirectUrl`, site.redirectUrl ?? '', value =>
           update(() => { if (value === '') delete site.redirectUrl; else site.redirectUrl = value; }), {type: 'url', placeholder: 'https://example.com/'}),
-        action === 'filter' && h('div', {class: 'ed-fields'},
-          selectField('Page filter', `${site.id}-filter`, site.filter ?? 'blur', filterChoices, value => store(site, 'filter', value)),
-          check('Mute filtered page', `${site.id}-mute`, site.mute === true, value => store(site, 'mute', value))),
+        action === 'filter' && filterEditor(site),
+        (action === 'block' || action === 'password') && field('Custom blocked-page message', messageKey,
+          h('textarea', { rows: 3, value: site.customMsg ?? '', disabled: controlsLocked, ...keyAttrs(messageKey),
+            oninput: onControl(e => update(() => {
+              if (e.target.value === '') delete site.customMsg;
+              else site.customMsg = e.target.value;
+            })) }), 'Plain text only.'),
+        (action === 'block' || action === 'password') && optionalNumber('Automatic retry (seconds)', site, 'reloadSecs', 1, Number.MAX_SAFE_INTEGER,
+          'Leave blank to disable retries.'),
+        production && !['close', 'filter'].includes(action) && historyEditor(site),
         (action === 'password' || site.blockPassword !== undefined) && passwordEditor(site));
     const password = response.querySelector('input[type=password]');
     if (password) response.addEventListener('toggle', () => { if (!response.open) password.value = ''; });
@@ -645,8 +804,8 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
 
   function timeTracking(site) {
     return fact(`${site.id}-tracking`, 'Count time when', () => bases[site.basis]?.[0] || 'Choose what counts',
-      choiceField('When does this site use time?', `${site.id}-basis`, site.basis, bases,
-        value => store(site, 'basis', value), 'Applies to rules that use this site’s time tracking. Blocked pages and waits never count.'));
+      choiceField('Website usage basis', `${site.id}-basis`, site.basis, bases,
+        value => store(site, 'basis', value), 'Rules can override this setting. Blocked pages and waits do not count.'));
   }
 
   function blockingOptions(site) {
@@ -655,9 +814,15 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
         selectField('Browsing windows', `${site.id}-privacy`, site.privacy ?? 'any', privacyChoices, value => store(site, 'privacy', value)),
         selectField('Affected tabs', `${site.id}-tabScope`, site.tabScope ?? 'any', tabChoices, value => store(site, 'tabScope', value))),
       responseCard(site),
-      fact(`${site.id}-warning`, 'Advance warning', () => site.warningSeconds > 0 ? `${site.warningSeconds} seconds before blocking` : 'Off',
-        numeric('Warn before blocking', `${site.id}-warningSeconds`, site.warningSeconds ?? 0, value => store(site, 'warningSeconds', value), 0, MAX_SECONDS, 'sec'),
-        h('p', {class: 'ed-hint'}, production?'Set to 0 for no warning.':'Set to 0 for no warning. Warnings appear before a predictable block in the preview.')));
+      fact(`${site.id}-warning`, 'Advance warning', () => production && site.warningSeconds === undefined ? 'Use general warning' :
+        site.warningSeconds > 0 ? `${site.warningSeconds} s before blocking` : 'Off',
+        production && check('Use general warning', `${site.id}-useGeneralWarning`, site.warningSeconds === undefined, value => update(() => {
+          if (value) delete site.warningSeconds;
+          else site.warningSeconds = 0;
+        }, true)),
+        (!production || site.warningSeconds !== undefined) && numeric('Warn before blocking', `${site.id}-warningSeconds`,
+          site.warningSeconds === undefined ? 0 : site.warningSeconds, value => store(site, 'warningSeconds', value), 0, MAX_SECONDS, 's'),
+        (!production || site.warningSeconds !== undefined) && h('p', {class: 'ed-hint'}, 'Set to 0 to disable the warning.')));
   }
   function advancedRestrictions() {
     if(!advancedSites.length) return null;
@@ -667,7 +832,7 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
         return h('li',{},button(site.name,()=>openAdvanced(site.id),{disabled:false}),
           h('p',{class:'ed-hint'},`${site.classicPolicy.managed?'Managed by administrator · ':''}${rule?.enabled?'On':'Off'}${rule ? ` · ${ruleText(rule)}` : ''}`));
       })),
-      h('p',{class:'ed-hint'},'Each restriction has its own matching settings and is enforced alongside website rules. Preview includes these restrictions. Test a page address to include any other matching profiles.'),
+      h('p',{class:'ed-hint'},'Advanced restrictions use separate matching settings and apply alongside website rules.'),
       button('Preview restrictions',openPreview,{disabled:false}));
   }
 
@@ -675,14 +840,14 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     const rule=effective.rules.find(r=>r.members.includes(site.id));
     const info=h('section',{class:'card stack'},
       h('h2',{},'Advanced restriction'),
-      h('p',{class:'ed-hint'},site.classicPolicy.managed?'Managed by your administrator. These effective settings are read-only.':'Edit this block set in Classic advanced settings. It uses the same enforcement engine as other website rules.'),
-      rule && h('div',{class:'ed-rule'},h('h3',{},rule.name),h('p',{},`${rule.enabled?'On':'Off'} · ${ruleText(rule)}`),
+      h('p',{class:'ed-hint'},site.classicPolicy.managed?'Read-only. Managed by an administrator.':'Uses Classic block-set behavior alongside website rules.'),
+      site.classicPolicy.managed && rule && h('div',{class:'ed-rule'},h('h3',{},rule.name),h('p',{},`${rule.enabled?'On':'Off'} · ${ruleText(rule)}`),
         h('p',{},`${rule.kind==='budget' && rule.combine==='and' ? 'Blocks only within' : rule.kind==='budget' && rule.combine==='or' ? 'Also blocks during' : 'Schedule'}: ${scheduleLabel(rule.schedule)}`),
-        rule.classicClockShift!==0 && rule.classicClockShift!=null && h('p',{},`Clock offset: ${rule.classicClockShift/60000} minutes`),
+        rule.classicClockShift!==0 && rule.classicClockShift!=null && h('p',{},`Clock offset: ${rule.classicClockShift/60000} min`),
         rule.kind==='budget' && h('p',{},`Reset every ${rule.period} min (Classic alignment${rule.offset ? `, offset ${rule.offset} min` : ''})${rule.rollover?' · Unused time carries over':''}`),
         h('p',{},`Count time: ${bases[rule.basis ?? site.basis]?.[0] ?? site.basis}`),
-        h('p',{},`When blocked: ${rule.legacyEntry?`Wait ${rule.seconds} sec`:choiceLabel(actionChoices,site.blockAction ?? 'block') ?? site.blockAction}`)),
-      h('h3',{},'Matching settings'),
+        h('p',{},`When blocked: ${rule.legacyEntry?`Wait ${rule.seconds} s`:choiceLabel(actionChoices,site.blockAction ?? 'block') ?? site.blockAction}`)),
+      site.classicPolicy.managed && h('section',{class:'stack'},h('h3',{},'Matching settings'),
       site.patterns?.length > 0 && h('p',{},`Matching domains: ${site.patterns.join(', ')}`),
       site.exceptions?.length > 0 && h('p',{},`Exceptions: ${site.exceptions.join(', ')}`),
       site.regexBlock && h('p',{},`Block expression: ${site.regexBlock}`),
@@ -690,18 +855,17 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
       site.keywords?.length > 0 && h('p',{},`Keywords: ${site.keywords.join(', ')}`),
       site.referrers?.length > 0 && h('p',{},`Referrer patterns: ${site.referrers.join(', ')}`),
       site.remoteURL && h('p',{},`Hosted list: ${site.remoteURL}`),
-      h('p',{},`${choiceLabel(privacyChoices,site.privacy ?? 'any')} · ${choiceLabel(tabChoices,site.tabScope ?? 'any')}`),
-      h('p',{class:'ed-hint'},'Use Preview to test an address, page title, text and referrer against all matching restrictions.'),
-      button('Preview restriction',openPreview,{disabled:false}));
-    if(!site.classicPolicy.managed) info.append(h('a',{href:'/options.html'},'Open classic advanced settings'));
+      h('p',{},`${choiceLabel(privacyChoices,site.privacy ?? 'any')} · ${choiceLabel(tabChoices,site.tabScope ?? 'any')}`)));
+    if(!site.classicPolicy.managed) renderAdvanced?.(info,site,rule);
+    info.append(button('Preview restriction',openPreview,{disabled:false}));
     return info;
   }
 
   function scopeCard(rule) {
     return h('section', { class: 'ed-scope-card', 'aria-label': 'Shared rule scope' }, fact(`${rule.id}-scope`, 'Affected websites', () => membersText(draft, rule),
-      h('div', { class: 'ed-hint' }, rule.kind === 'budget'
-        ? 'Selected sites share one balance. Overlapping use counts once; changing members keeps time already spent.'
-        : 'Changes apply to every selected site. Their private restrictions stay separate.'),
+      h('p', { class: 'ed-hint' }, rule.kind === 'budget'
+        ? 'Selected websites share one balance. Overlapping use counts once. Changing the scope does not reset usage.'
+        : 'Changes apply to all selected websites. Website-specific rules are unaffected.'),
       h('div', { class: 'ed-members' }, draft.sites.map(site =>
         check(site.name, `${rule.id}-member-${site.id}`, rule.members.includes(site.id),
           selected => store(rule, 'members', draft.sites.filter(s => s.id === site.id ? selected : rule.members.includes(s.id)).map(s => s.id)),
@@ -724,14 +888,14 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
 
   function addition(site, first) {
     const choices = h('div', { class: 'ed-rule-choices' }, [
-      ['budget', 'Set a time limit', 'Choose how many minutes you get per period.'],
-      ['block', 'Block at certain times', 'Choose the days and hours the site is off limits.'],
-      ['entry', 'Add a delay', 'Wait before you can enter the site.'],
-      ['repeat', 'Pause during use', 'Take a break after a set number of minutes.'],
-    ].map(([kind, label, help]) => {
+      ['budget', 'Set a time limit'],
+      ['block', 'Block at certain times'],
+      ['entry', 'Add a delay'],
+      ['repeat', 'Pause during use'],
+    ].map(([kind, label]) => {
       const key = `${site.id}-add-${kind}`;
       const action = button(label, () => addRule(site, kind), {'data-editor-key': key, 'aria-describedby': `${key}-help`});
-      return h('div', {}, action, h('p', { class: 'ed-hint', id: `${key}-help` }, help));
+      return h('div', {}, action, h('p', { class: 'ed-hint', id: `${key}-help` }, kinds[kind][1]));
     }));
     return first ? choices : h('div', { class: 'ed-add' }, detail(`${site.id}-add-picker`, 'Add restriction', choices));
   }
@@ -743,9 +907,9 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     const first = !reference && !rules.length;
     const host = tracking && rules.findLast(rule => expandedRules.has(rule.id) && usesSiteTime(rule));
     return h('section', { class: 'ed-rule-group' },
-      h('h2', { class: 'ed-section-heading', id: titleId }, reference ? 'Shared with other sites' : first ? 'What do you want to do on this site?' : 'Restrictions'),
+      h('h2', { class: 'ed-section-heading', id: titleId }, reference ? 'Shared rules' : first ? 'Add restriction' : 'Restrictions'),
       rules.length > 0 && h('ul', { class: 'ed-rule-list', role: 'list', 'aria-labelledby': titleId },
-        rules.map(rule => inScope(lockedRuleIds.has(rule.id), () => ruleCard(rule, 'li', reference, rule === host ? tracking : null)))),
+        rules.map(rule => inScope(ruleReadOnly(rule), () => ruleCard(rule, 'li', reference, rule === host ? tracking : null)))),
       !reference && addition(site, first),
       tracking && !host && h('div', {class: 'ed-list-tracking'}, tracking));
   }
@@ -754,28 +918,28 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     const current=snapshot?.sites?.[site.id];
     const captured=snapshot && new Date(snapshot.capturedAt).toLocaleString();
     const card=h('section',{class:'card stack'},h('h2',{},'Saved enforcement'),
-      h('p',{class:'ed-hint'},current?`Captured ${captured}. Status is listed separately for each profile; unsaved edits do not affect it.`:'No usage snapshot available.'));
+      h('p',{class:'ed-hint'},current?`Captured ${captured}. Draft changes are not included.`:'No usage snapshot available.'));
     if(current) {
       const state=current.bindings.length?`Blocked by ${current.bindings.map(binding=>binding.name).join(' and ')}`:
-        current.state==='waiting'?`Waiting · ${current.gateName ?? 'Access delay'}`:current.state==='click'?`Click to start · ${current.gateName ?? 'Access delay'}`:
-        current.state==='continue'?'Wait finished · click Continue':current.matchedTabCount===0?'No open matching tabs':'Access allowed';
-      card.append(h('p',{},`${site.name} profile · ${state}`));
-      if(Number.isFinite(current.remainingMinutes)) card.append(h('p',{},`Available allowance: ${balanceText(current.remainingMinutes)}`));
+        current.state==='waiting'?`Waiting · ${current.gateName ?? 'Access delay'}`:current.state==='click'?`Waiting to start · ${current.gateName ?? 'Access delay'}`:
+        current.state==='continue'?'Wait finished · Continue required':current.matchedTabCount===0?'No matching tabs':'Access allowed';
+      card.append(h('p',{},`${site.name} · ${state}`));
+      if(Number.isFinite(current.remainingMinutes)) card.append(h('p',{},`Remaining allowance: ${balanceText(current.remainingMinutes)}`));
       if(Number.isFinite(current.remainingMinutes) && current.remainingMinutes>0) {
         const limiting=current.budgets.filter(rule=>rule.active && Math.abs(rule.balance-current.remainingMinutes)<1e-7);
         if(limiting.length) card.append(h('p',{class:'ed-hint'},`Smallest active balance: ${limiting.map(rule=>rule.name).join(' and ')}`));
       }
-      if(current.bindings.length) card.append(h('p',{},current.nextTime!=null ? `Earliest this profile clears: ${new Date(current.nextTime).toLocaleString()}` : 'No known time when this profile’s restrictions clear.'));
+      if(current.bindings.length) card.append(h('p',{},current.nextTime!=null ? `Earliest block end: ${new Date(current.nextTime).toLocaleString()}` : 'Block end time unknown.'));
     }
     for(const associated of savedAdvancedSites) {
       const state=snapshot?.sites?.[associated.id];
       if(!state) continue;
       const status=state.bindings.length?`Blocked by ${state.bindings.map(binding=>binding.name).join(' and ')}`:
-        ['waiting','click','continue'].includes(state.state)?`Access delay · ${state.gateName ?? associated.name}`:state.matchedTabCount===0?'No open matching tabs':'Access allowed';
+        ['waiting','click','continue'].includes(state.state)?`Access delay · ${state.gateName ?? associated.name}`:state.matchedTabCount===0?'No matching tabs':'Access allowed';
       card.append(h('p',{},`${associated.name} · ${status}`));
-      if(Number.isFinite(state.remainingMinutes)) card.append(h('p',{class:'ed-hint'},`Available allowance: ${balanceText(state.remainingMinutes)}`));
+      if(Number.isFinite(state.remainingMinutes)) card.append(h('p',{class:'ed-hint'},`Remaining allowance: ${balanceText(state.remainingMinutes)}`));
     }
-    card.append(h('p',{class:'ed-hint'},'Other profiles can restrict the same address. Test a specific page in Preview to see the combined visit.'));
+    card.append(h('p',{class:'ed-hint'},'Other restrictions may apply. Use Preview to check an address.'));
     card.append(button('Refresh usage snapshot',refreshSnapshot,{disabled:!refreshSnapshot}));
     return card;
   }
@@ -787,31 +951,42 @@ export function renderEditor(root, { draft, siteId, groupId, locked = false, loc
     const group = draft.rules.find(r => r.id === groupId);
     refreshers = [];
     const section = h('div', { class: 'ed-root' });
-    if (locked && !advancedOnly) section.append(h('p', { class: 'ed-locked' }, 'Locked · read-only inspection. Return during an editing window to change this draft.'));
     if (advancedOnly && site) {
       section.append(advancedDetails(site));
       if(savedEffective.sites.some(s=>s.id===siteId)) section.append(liveSiteSummary(site));
     } else if (groupId) {
       if(production) section.append(button('Refresh usage snapshot',refreshSnapshot,{disabled:!refreshSnapshot}));
-      if (group) inScope(lockedRuleIds.has(group.id), () => section.append(scopeCard(group), ruleCard(group, 'section')));
-      else section.append(h('p', { class: 'card' }, 'This shared restriction was removed from the draft.'));
+      if (group) inScope(ruleReadOnly(group), () => section.append(scopeCard(group), ruleCard(group, 'section')));
+      else section.append(h('p', { class: 'card' }, 'Shared rule removed from the draft.'));
     } else if (site) {
       const owned = [], shared = [];
       for (const rule of draft.rules) {
         if (rule.members.includes(siteId) && !advancedSites.some(s=>s.classicPolicy.managed && s.classicPolicy.set===rule.legacySet)) (isShared(rule) ? shared : owned).push(rule);
       }
-      if (lockedSite && !locked) section.append(h('p', {class: 'ed-locked'}, 'Website settings locked by a saved blocking rule.'));
-      if (production && site.legacyMatch) section.append(h('p', {class: 'ed-hint'}, 'Uses the original LeechBlock domain matching behavior. Matching controls are in Edit domains.'));
-      const tracking = (owned.some(usesSiteTime) || shared.some(usesSiteTime)) && inScope(lockedSite, () => timeTracking(site));
+      if (lockedSite && !locked) section.append(h('p', {class: 'ed-locked'}, 'A saved blocking rule locks these website settings.'));
+      if (production && site.legacyMatch) section.append(h('p', {class: 'ed-hint'}, 'Uses Classic domain matching. See Edit domains.'));
+      const siteReadOnly = lockedSite || additionsOnly && savedConfig.sites.some(savedSite => savedSite.id === site.id);
+      const tracking = (owned.some(usesSiteTime) || shared.some(usesSiteTime)) && inScope(siteReadOnly, () => timeTracking(site));
       section.append(h('div', { class: 'ed-site-rules' },
         siteRuleList(site, owned, false, tracking), shared.length > 0 && siteRuleList(site, shared, true)),
-        inScope(lockedSite, () => blockingOptions(site)), errorList(() => siteErrors(site)));
+        inScope(siteReadOnly, () => blockingOptions(site)), errorList(() => siteErrors(site)));
       if(production) {
         const advanced=advancedRestrictions();
         if(advanced) section.append(advanced);
+        if(addAdvanced) section.append(detail(`${site.id}-advanced`, 'Advanced',
+          h('p',{class:'ed-hint'},'Use Classic options such as navigation-only blocking or a minimum block duration. Advanced restrictions apply alongside website rules.'),
+          button('Add advanced restriction',()=>addAdvanced(site),{...keyAttrs(`${site.id}-addAdvanced`)})));
         if (savedConfig.rules.some(rule => rule.members.includes(siteId)) || savedAdvancedSites.length) section.append(liveSiteSummary(site));
       }
-    } else section.append(h('p', { class: 'card' }, 'Choose a website or shared rule to inspect.'));
+    } else section.append(h('p', { class: 'card' }, 'Select a website or shared rule.'));
+    if (locked && !advancedOnly) {
+      const canEnableSaved = section.querySelector('.ed-rule-switch input[aria-haspopup="dialog"]:enabled');
+      const text = additionsOnly
+        ? `Only new ${groupId ? 'shared rules' : 'websites and rules'} can be edited. They lock on save.${canEnableSaved ? ' Saved rules can also be enabled.' : ''}`
+        : canEnableSaved ? 'Saved rules can be enabled. Other changes are locked.'
+          : 'Read-only until the next editing window.';
+      section.prepend(h('p', { class: 'ed-locked' }, text));
+    }
     root.replaceChildren(section);
     for (const el of section.querySelectorAll('details')) if (open.has(el.dataset.editorDetail)) el.open = true;
     refresh();

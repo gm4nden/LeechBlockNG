@@ -36,6 +36,7 @@ export class Budget {
     this.capacity = toMs(rule.amount);
     this.period = toMs(rule.period);
     this.method = rule.method;
+    this.recoversAway = this.method === 'regen' || this.method === 'break';
     this.calendar = calendar;
     const wall = this.calendarTime(start);
     this.seedNote = null;
@@ -68,9 +69,24 @@ export class Budget {
       this.heldUntil = this.held > 0 ? seed?.heldUntil ?? start + this.period : null;
       if (this.heldUntil > start) this.seedNote = 'The exact timestamps of some earlier use are unknown.';
     }
-    if (this.method === 'regen') {
-      this.stock = Math.max(0, this.capacity - this.spent);
-      this.earnRate = toMs(rule.away) > 0 ? toMs(rule.earn) / toMs(rule.away) : 0;
+    if (this.recoversAway) {
+      this.stock = this.capacity - (checkpoint?.spent ?? this.spent);
+      this.minBreak = toMs(rule.minBreak);
+      const away = toMs(rule.away);
+      this.earnRate = this.method === 'regen' && away > 0 ? toMs(rule.earn) / away : 0;
+      this.delayedRecovery = this.method === 'regen' && rule.recoveryStart === 'delayed';
+      // A changed away policy invalidates proof of an uninterrupted break,
+      // not the debit or already earned credit. Capacity and schedules don't
+      // change what counts as away.
+      const inactive = rule.awayBasis === 'inactive';
+      this.recoveryPolicy = JSON.stringify([this.method, this.minBreak, this.earnRate,
+        this.delayedRecovery, inactive, inactive ? rule.basis ?? null : null, [...rule.members].sort()]);
+      const recovery = (checkpoint ?? seed)?.recovery;
+      if (recovery?.policy === this.recoveryPolicy) {
+        this.breakElapsed = recovery.elapsed;
+        // Capacity edits change availability, not what the break awarded.
+        this.breakEarned = Math.min(recovery.earned ?? 0, Math.max(0, this.stock));
+      } else this.resetBreak();
     }
     if (this.method === 'scheduled') {
       this.grants = compileGrants(rule.grants);
@@ -98,7 +114,6 @@ export class Budget {
         this.heldUntil = checkpoint.heldUntil;
         this.discarded = (checkpoint.discarded ?? []).map(d => ({...d}));
       }
-      if (this.method === 'regen') this.stock = this.capacity - checkpoint.spent;
       if (this.method === 'scheduled') this.stock = Math.min(this.capacity, checkpoint.capacity - checkpoint.spent);
     }
   }
@@ -174,7 +189,7 @@ export class Budget {
 
   spentAt(time) {
     if (this.method === 'rolling') return this.rollingSpent(time);
-    if (this.method === 'scheduled' || this.method === 'regen') return this.capacity - this.stock;
+    if (this.recoversAway || this.method === 'scheduled') return this.capacity - this.stock;
     return this.spent;
   }
 
@@ -190,6 +205,10 @@ export class Budget {
       history: this.method === 'rolling' ? this.use.map(([a, b]) => [Math.max(a, time - this.period), b]) : [],
       held: this.held ?? 0, heldUntil: this.heldUntil ?? null,
       ...(this.method === 'rolling' ? {discarded:this.discarded.map(d => ({...d}))} : {}),
+      ...(this.breakElapsed || this.breakEarned ? {recovery: {
+        policy: this.recoveryPolicy, elapsed: this.breakElapsed,
+        ...(this.breakEarned ? {earned: this.breakEarned} : {}),
+      }} : {}),
       seedNote: this.seedNote,
     };
   }
@@ -203,6 +222,7 @@ export class Budget {
       anchor: checkpoint.anchor, history: checkpoint.history.map(([start, end]) => ({start, end})),
       held: checkpoint.held / MINUTE, heldUntil: checkpoint.heldUntil,
       ...(this.method === 'rolling' ? {discarded:checkpoint.discarded} : {}),
+      ...(checkpoint.recovery ? {recovery: checkpoint.recovery} : {}),
     };
   }
 
@@ -230,7 +250,7 @@ export class Budget {
       budget.heldUntil = checkpoint.spent > 0 ? time + budget.period : null;
     }
     if (budget.method === 'anchored') budget.anchor = checkpoint.spent > 0 ? time : null;
-    if (budget.method === 'regen' || budget.method === 'scheduled') budget.stock = budget.capacity - checkpoint.spent;
+    if (budget.recoversAway || budget.method === 'scheduled') budget.stock = budget.capacity - checkpoint.spent;
     if (checkpoint.spent > 0 && budget.spent > 0) budget.seedNote ??= 'Known prior use was carried forward when this allowance changed.';
     return budget.checkpoint(time);
   }
@@ -278,7 +298,7 @@ export class Budget {
 
   rawBalance(time) {
     if (this.method === 'rolling') return this.capacity - this.rollingSpent(time);
-    if (this.method === 'scheduled' || this.method === 'regen') return this.stock;
+    if (this.recoversAway || this.method === 'scheduled') return this.stock;
     return this.capacity + (this.rule.rollover ? this.carry : 0) - this.spent;
   }
 
@@ -292,8 +312,11 @@ export class Budget {
     if (amount <= 0 && !suspendedClassic) return false;
     if (this.method === 'rolling') {
       this.discarded.push({amount,until:time + this.period});
-    } else if (this.method === 'scheduled' || this.method === 'regen') {
+    } else if (this.recoversAway || this.method === 'scheduled') {
       this.stock = Math.min(0,this.stock);
+      // A break completed before this discard cannot refill it. Start a
+      // new qualifying interval even if playback was already paused.
+      if (this.recoversAway) this.resetBreak();
     } else {
       if (this.method === 'anchored' && this.anchor == null) this.anchor = time;
       this.spent = suspendedClassic ? this.capacity : Math.max(this.spent,this.capacity);
@@ -315,14 +338,45 @@ export class Budget {
     return raw > 0 || this.method === 'rolling' && raw === 0 && this.releaseRate(time) > 0;
   }
 
-  // The scenario owns all activity; no budget can earn due to its own block
-  // unless the explicitly simulated away basis is satisfied by tab state.
-  earning(sites) {
-    if (this.method !== 'regen' || this.earnRate <= 0) return false;
-    return this.rule.members.every(id => {
-      const site = sites.get(id);
-      return this.rule.awayBasis === 'inactive' ? site?.inactiveFor(this.rule) !== false : !site?.matchedTabCount;
-    });
+  earning(sites, ignorePendingGate = false) {
+    if (this.method !== 'break' && !(this.earnRate > 0)) return false;
+    return this.rule.members.every(id => sites.get(id)?.awayFor(this.rule, ignorePendingGate) !== false);
+  }
+
+  resetBreak() {
+    this.breakElapsed = 0;
+    this.breakEarned = 0;
+  }
+
+  // Observe real activity even without elapsed time. A pending hard gate
+  // can be delivered at the same instant as the request; don't discard
+  // progress just for that handoff, or credit time until it is observed.
+  observeAway(sites) {
+    if ((this.breakElapsed || this.breakEarned) && !this.earning(sites, true)) this.resetBreak();
+  }
+
+  breakWait() { return this.minBreak - this.breakElapsed; }
+
+  breakResetTime(time) {
+    const wait = this.breakWait();
+    return wait > 0 ? time + wait : null;
+  }
+
+  regenCreditTime(time, credit) {
+    const wait = this.breakWait();
+    // For a pending retroactive break, the elapsed part counts as soon as
+    // the minimum is reached. For delayed recovery, only time after it does.
+    const beforeCredit = wait > 0 && !this.delayedRecovery ? this.breakElapsed : -wait;
+    return time + Math.max(wait, Math.ceil(credit / this.earnRate - beforeCredit));
+  }
+
+  regenIncrementTime(time, credit) {
+    const wait = this.breakWait();
+    if (wait > 0 && !this.delayedRecovery &&
+        this.minBreak * this.earnRate > Math.max(0, -this.stock)) return time + wait;
+    // As with continuous regeneration, forecast one second of credit unless
+    // reaching the minimum itself makes more time available sooner.
+    return this.regenCreditTime(time, credit);
   }
 
   timeForBalance(time, target, earning) {
@@ -336,10 +390,10 @@ export class Budget {
       return this.rule.rollover && enough(2 * this.capacity) && this.reset != null ? this.elapsedTime(nextFixedReset(this.rule, this.reset)) : null;
     }
     if (this.method === 'anchored') return enough(this.capacity) && this.anchor != null ? this.anchor + this.period : null;
-    if (this.method === 'regen') {
+    if (this.recoversAway) {
       if (!earning || !enough(this.capacity)) return null;
-      // Positive availability is continuous; display its first elapsed second.
-      return time + Math.ceil(((target || Math.min(this.capacity, 1000)) - raw) / this.earnRate);
+      if (this.method === 'break') return this.breakResetTime(time);
+      return target ? this.regenCreditTime(time, target - raw) : this.regenIncrementTime(time, Math.min(this.capacity, 1000) - raw);
     }
     if (this.method === 'scheduled') {
       if (!enough(this.capacity)) return null;
@@ -367,7 +421,12 @@ export class Budget {
       case 'fixed': return this.elapsedTime(this.reset);
       case 'anchored': return this.anchor != null ? this.anchor + this.period : null;
       case 'scheduled': return this.elapsedTime(this.grant?.time);
-      case 'regen': return earning && this.stock < this.capacity ? time + Math.ceil(Math.min(1000, this.capacity - this.stock) / this.earnRate) : null;
+      case 'break': return earning && this.stock < this.capacity ? this.breakResetTime(time) : null;
+      case 'regen': {
+        if (!earning || this.stock >= this.capacity) return null;
+        const credit = this.minBreak && this.stock < 0 ? Math.min(1000, this.capacity) - this.stock : Math.min(1000, this.capacity - this.stock);
+        return this.regenIncrementTime(time, credit);
+      }
       case 'rolling':
         if (this.releaseRate(time) > 0) return time;
         return this.nextReleaseBoundary(time);
@@ -385,10 +444,12 @@ export class Budget {
       case 'rolling':
         return first(this.nextReleaseBoundary(time), counted && this.period > 0 ? time + this.period : null);
       case 'scheduled': return this.elapsedTime(this.grant?.time);
+      case 'break':
       case 'regen':
         if (!counted && earning && this.stock < this.capacity) {
-          const next = time + Math.ceil((this.capacity - this.stock) / this.earnRate);
-          return this.stock <= 0 ? Math.min(next, this.timeForBalance(time, 0, earning)) : next;
+          const threshold = this.breakResetTime(time);
+          if (threshold != null || this.method === 'break') return threshold;
+          return this.timeForBalance(time, this.stock <= 0 ? 0 : this.capacity, earning);
         }
         break;
     }
@@ -416,10 +477,34 @@ export class Budget {
     return first(this.nextRebalanceBoundary(time, counted, earning), this.depletionTime(time, counted));
   }
 
+  advanceRecovery(duration) {
+    const wait = this.breakWait();
+    const elapsed = this.breakElapsed;
+    this.breakElapsed += Math.min(wait, duration);
+    if (duration < wait || this.stock === this.capacity) return;
+    const available = Math.max(0, this.stock);
+    if (this.method === 'break') {
+      // Only the threshold crossing resets this allowance; continuing the
+      // same break cannot reset a balance discarded after it was restored.
+      if (!wait) return;
+      this.stock = this.capacity;
+    } else {
+      const credited = !wait ? duration : this.delayedRecovery ? duration - wait : duration + elapsed;
+      this.stock = Math.min(this.capacity, this.stock + credited * this.earnRate);
+    }
+    // Paying down over-cap debit isn't credit the user can spend.
+    this.breakEarned += Math.max(0, this.stock) - available;
+    if (this.stock === this.capacity) this.seedNote = null;
+  }
+
   advance(time, duration, counted, earning) {
+    if (this.recoversAway) {
+      if (!counted && earning) this.advanceRecovery(duration);
+      else this.resetBreak();
+    }
     if (counted) {
       if (this.method === 'rolling') this.record(time, time + duration);
-      else if (this.method === 'regen' || this.method === 'scheduled') this.stock = Math.min(this.stock, Math.max(0, this.stock - duration));
+      else if (this.recoversAway || this.method === 'scheduled') this.stock = Math.min(this.stock, Math.max(0, this.stock - duration));
       else {
         this.spent += duration * Number(counted);
         if (this.method === 'fixed' && this.rule.legacyPeriod) {
@@ -427,8 +512,6 @@ export class Budget {
           this.legacyRolloverEnd = this.legacyStart + this.period;
         }
       }
-    } else if (earning && this.method === 'regen') {
-      this.stock = Math.min(this.capacity, this.stock + duration * this.earnRate);
     }
   }
 
@@ -502,6 +585,22 @@ export class Budget {
     }
   }
 
+  recoverySnapshot(earning) {
+    let atMinimum = this.stock;
+    if (this.breakWait() > 0) {
+      if (this.method === 'break') atMinimum = this.capacity;
+      else if (!this.delayedRecovery) atMinimum += this.minBreak * this.earnRate;
+    }
+    return {
+      earning, minimumSeconds: this.minBreak / 1000, elapsedSeconds: this.breakElapsed / 1000,
+      earnedSeconds: this.breakEarned / 1000,
+      atMinimum: Math.max(0, Math.min(this.capacity, atMinimum)) / MINUTE,
+      ...(this.method === 'regen' && {earn: Number(this.rule.earn), away: Number(this.rule.away)}),
+      delayed: this.delayedRecovery,
+      awayBasis: this.rule.awayBasis === 'inactive' ? 'inactive' : 'left',
+    };
+  }
+
   snapshot(time, active, earning) {
     const spent = this.spentAt(time);
     const assumedDebitUntil = this.method === 'rolling' ? this.heldUntil
@@ -510,6 +609,7 @@ export class Budget {
       id: this.rule.id, name: this.rule.name, method: this.method, enabled: this.rule.enabled, active,
       spent: spent / MINUTE, balance: this.balance(time) / MINUTE,
       capacity: this.capacity / MINUTE,
+      ...(this.recoversAway && {recovery: this.recoverySnapshot(earning)}),
       ...(this.method === 'fixed' && this.rule.legacyPeriod ? {carry: this.rule.rollover ? this.carry / MINUTE : 0} : {}),
       members: [...this.rule.members], seedNote: this.seedNote,
       ...(assumedDebitUntil > time ? {assumedDebitUntil: this.wallTime(assumedDebitUntil)} : {}),

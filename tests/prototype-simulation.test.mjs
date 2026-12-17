@@ -23,31 +23,32 @@ const at = (r, time) => r.timeline.filter(event => event.time === clock(time)).a
 const youtube = config([budget('short'), budget('daily', {amount: 180, period: 1440}), entry(), repeat()]);
 
 test('D8: canonical entry, interruptions, click/idle and hard budget stop', () => {
-  const r = run(youtube, [open(), click(), advance(1), advance(8), activity({audio: false}), advance(5), activity({audio: true, focused: false}), advance(7), advance(5), click(), advance(1), advance(15), click(), advance(1), advance(10)], {start: '2026-12-07T12:00'});
+  const r = run(youtube, [open(), click(), advance(1), advance(8), activity({audio: false}), advance(5), activity({audio: true, focused: false}), advance(15), advance(5), click(), advance(1), advance(15), click(), advance(1), advance(2)], {start: '2026-12-07T12:00'});
   const rows = [
     ['12:01', 40, 180, 'allowed'],
     ['12:14', 32, 172, 'allowed'],
-    ['12:21', 25, 165, 'click'],
-    ['12:26', 25, 165, 'waiting'],
-    ['12:27', 25, 165, 'allowed'],
-    ['12:42', 10, 150, 'waiting'],
-    ['12:43', 10, 150, 'allowed'],
+    ['12:29', 17, 157, 'click'],
+    ['12:34', 17, 157, 'waiting'],
+    ['12:35', 17, 157, 'allowed'],
+    ['12:50', 2, 142, 'waiting'],
+    ['12:51', 2, 142, 'allowed'],
     ['12:53', 0, 140, 'blocked'],
   ];
   for (const [time, short, daily, state] of rows) {
     const s = at(r, time);
     assert.deepEqual([balance(s, 'short'), balance(s, 'daily'), s.state], [short, daily, state]);
   }
-  const idle = r.timeline.find(e => e.time === clock('12:26') && e.sites.yt.state === 'click');
+  assert.equal(at(r, '12:10').repeats[0].countedMinutes, 0);
+  const idle = r.timeline.find(e => e.time === clock('12:34') && e.sites.yt.state === 'click');
   assert.equal(idle.sites.yt.waitSeconds, 60);
-  const secondBreak = r.timeline.find(e => e.time === clock('12:42') && e.sites.yt.state === 'click');
+  const secondBreak = r.timeline.find(e => e.time === clock('12:50') && e.sites.yt.state === 'click');
   assert.equal(secondBreak.sites.yt.gate, 'repeat');
   assert.deepEqual(r.sites.yt.bindings.map(b => b.id), ['short']);
   assert.equal(r.sites.yt.nextTime, clock('14:00'));
 });
 
 test('U2/U3: only qualifying use; overlapping tabs and reloads do not duplicate spend or interruptions', () => {
-  const s = run(youtube, [open(), click(), advance(1), advance(8), activity({audio: false}), advance(10), activity({focused: false, audio: true}), open('yt', {tab: 'second'}), advance(5), open(), close('yt', {tab: 'second'}), advance(2)]).sites.yt;
+  const s = run(youtube, [open(), click(), advance(1), advance(8), activity({audio: false}), advance(.5), activity({focused: false, audio: true}), open('yt', {tab: 'second'}), advance(5), open(), close('yt', {tab: 'second'}), advance(2)]).sites.yt;
   assert.equal(s.countedMinutes, 15);
   assert.equal(balance(s, 'short'), 25);
   assert.equal(balance(s, 'daily'), 165);
@@ -98,9 +99,9 @@ test('D7: hard block wins a simultaneous interruption, only one wait after refil
 
 test('U4/D3: suspended playback accrues nothing and pending interruption survives simulated restart', () => {
   const c = config([budget('short'), entry(), repeat({requireFocus: true})]);
-  const r = run(c, [open(), click(), advance(1), advance(8), {type: 'suspend'}, advance(5), {type: 'resume'}, advance(7), click(), advance(.5), {type: 'suspend'}, advance(5), {type: 'resume'}]);
-  assert.equal(r.sites.yt.countedMinutes, 15);
-  assert.equal(balance(r.sites.yt, 'short'), 25);
+  const r = run(c, [open(), click(), advance(1), advance(8), {type: 'suspend'}, advance(5), {type: 'resume'}, advance(15), click(), advance(.5), {type: 'suspend'}, advance(5), {type: 'resume'}]);
+  assert.equal(r.sites.yt.countedMinutes, 23);
+  assert.equal(balance(r.sites.yt, 'short'), 17);
   assert.equal(r.sites.yt.state, 'click');
   assert.equal(r.sites.yt.gate, 'repeat');
   assert.equal(r.sites.yt.waitSeconds, 60);
@@ -155,6 +156,40 @@ test('T4/T7: regeneration earns fractional credit only for its selected away beh
   assert.equal(balance(at(example, '15:50'), 'regen'), 40);
   const inactive = run(config([{...regen, awayBasis: 'inactive'}]), [open(), advance(40), activity({audio: false}), advance(1)]);
   assert.equal(balance(inactive.sites.yt, 'regen'), 1 / 3);
+});
+
+test('Minimum-break regeneration forecasts and earns retroactive or delayed credit at exact thresholds', () => {
+  for (const recoveryStart of [undefined, 'retroactive', 'delayed']) {
+    const delayed = recoveryStart === 'delayed';
+    const regen = budget('regen', {method: 'regen', earn: 1, away: 2, awayBasis: 'left', minBreak: 30,
+      ...(recoveryStart ? {recoveryStart} : {})});
+    const result = run(config([regen]), [open(), advance(40), close(), advance(30 - 1 / 60_000), advance(1 / 60_000),
+      advance(1 / 60_000), advance((delayed ? 80 : 50) - 1 / 60_000), advance(10), open(), advance(1)], {visitSite: 'yt'});
+    const forecast = at(result, '13:50').budgets[0];
+    assert.equal(forecast.nextTime, clock(delayed ? '14:20:02' : '14:20'));
+    assert.equal(forecast.nextFiveTime, clock(delayed ? '14:30' : '14:20'));
+    assert.equal(forecast.nextFullTime, clock(delayed ? '15:40' : '15:10'));
+    assert.equal(balance(at(result, '14:19:59.999'), 'regen'), 0);
+    assert.equal(balance(at(result, '14:20'), 'regen'), delayed ? 0 : 15);
+    assert.equal(balance(at(result, '14:20:00.001'), 'regen'), ((delayed ? 0 : 900_000) + 0.5) / 60_000);
+    assert.equal(balance(at(result, delayed ? '15:40' : '15:10'), 'regen'), 40);
+    assert.equal(result.visit.state, 'allowed');
+    assert.equal(balance(result.sites.yt, 'regen'), 39);
+  }
+});
+
+test('Zero minimum retains continuous fractional regeneration even in delayed mode', () => {
+  const regen = budget('regen', {method: 'regen', earn: 1, away: 3, awayBasis: 'left'});
+  const actions = [open(), advance(40), close(), advance(1), open(), advance(.25)];
+  for (const options of [{}, {minBreak: 0, recoveryStart: 'delayed'}]) {
+    const result = run(config([{...regen, ...options}]), actions);
+    const forecast = at(result, '13:50').budgets[0];
+    assert.equal(forecast.nextTime, clock('13:50:03'));
+    assert.equal(forecast.nextFiveTime, clock('14:05'));
+    assert.equal(forecast.nextFullTime, clock('15:50'));
+    assert.equal(balance(at(result, '13:51'), 'regen'), 1 / 3);
+    assert.equal(balance(result.sites.yt, 'regen'), 1 / 12);
+  }
 });
 
 test('T5/T8: scheduled grants add independently, cap balance and do not repeat on reload', () => {

@@ -666,7 +666,7 @@ test('the gate reports unknown access if the combined schedules have no common o
   assert.equal(info.bindings[0].nextTime,time('12:00'),'individual openings remain available');
 });
 
-test('an overlapping exhausted away-earned budget without a known refill keeps gate availability unknown',async t=>{
+test('a blocked page earns time but waits for the overlapping schedule and Continue before returning',async t=>{
   const cfg=overlapConfig([
     rule('schedule','block',{schedule:[band('09:00','10:00')]}),
     rule('budget','budget',{method:'regen',amount:1,earn:1,away:2,awayBasis:'left'}),
@@ -675,9 +675,48 @@ test('an overlapping exhausted away-earned budget without a known refill keeps g
   t.after(()=>live.stop());
   await live.configure(cfg,{seeds:{budget:{spent:1}}});await live.start();
   const info=await f.gateAction(1,'status');
-  assert.equal(info.nextTime,null);
+  assert.equal(info.nextTime,time('10:00'));
   assert.equal(info.bindings.find(b=>b.id==='schedule').nextTime,time('10:00'));
-  assert.equal(info.bindings.find(b=>b.id==='budget').nextTime,null);
+  assert.equal(info.bindings.find(b=>b.id==='budget').nextTime,time('09:30:02'));
+  f.step(minute);
+  const blocked=await f.gateAction(1,'continue');
+  assert.equal(blocked.state,'blocked');
+  assert.equal(blocked.budgets[0].balance,0.5);
+  assert.deepEqual(blocked.bindings.map(b=>b.id),['schedule']);
+  f.step(29*minute);await live.flush();
+  const ready=await f.gateAction(1,'status');
+  assert.equal(ready.state,'continue');
+  assert.equal(ready.budgets[0].balance,1);
+  await f.gateAction(1,'continue');
+  assert.equal(f.tabs.get(1).url,sharedURL);
+});
+
+for (const method of ['break','regen']) test(`${method} recovery survives a background restart without spending the restored allowance`,async t=>{
+  const cfg=config([rule('reading','budget',{method,amount:30,earn:1,away:2,minBreak:10,awayBasis:'left',recoveryStart:'delayed'})]);
+  const original='https://reading.example/';
+  const f=clockFixture(time('09:30'),[original]);
+  let live=createEnforcement(f.browser,f.options);
+  t.after(()=>live.stop());
+  await live.configure(cfg,{seeds:{reading:{spent:30}}});await live.start();
+  f.step(5*minute);
+  const halfway=await f.gateAction(1,'status');
+  assert.equal(halfway.budgets[0].recovery.elapsedSeconds,300);
+  assert.equal(halfway.budgets[0].balance,0);
+  f.step(5*minute);
+  const threshold=await f.gateAction(1,'status');
+  assert.equal(threshold.budgets[0].balance,method==='break'?30:0);
+  assert.equal(threshold.state,method==='break'?'continue':'blocked');
+  f.step(2*minute);await live.flush();
+  assert.equal((await f.gateAction(1,'status')).state,'continue');
+  const checkpoint=live.checkpoint();await live.stop();
+  live=createEnforcement(f.browser,f.options);
+  await live.configure(cfg,{checkpoint});await live.start();
+  f.step(2*minute);await live.flush();
+  const restored=await f.gateAction(1,'status');
+  assert.equal(restored.state,'continue');
+  assert.equal(restored.budgets[0].balance,method==='break'?30:2);
+  await f.gateAction(1,'continue');
+  assert.equal(f.tabs.get(1).url,original);
 });
 
 for (const returning of [true,false]) test(`discard action skips a ${returning?'returning':'empty'} rolling allowance and exhausts the fixed allowance`,async t=>{

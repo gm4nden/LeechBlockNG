@@ -1,4 +1,32 @@
 /* LeechBlock popup style */
+@import url("website/allowances.css");
+
+#recoveries:empty { display: none; }
+#recoveries {
+	--ink: #f1f1f1;
+	--muted: #b0b0b0;
+	--line: #393939;
+	--control: #505050;
+	box-sizing: border-box;
+	width: 310px;
+	max-height: 260px;
+	margin: 0 auto;
+	overflow-y: auto;
+	padding: 14px;
+	border: 1px solid var(--line);
+	border-radius: 12px;
+	background: #212121;
+	color: var(--ink);
+	font: 14px/1.4 system-ui, sans-serif;
+	font-variant-numeric: tabular-nums;
+	text-align: start;
+}
+#recoveries dd { gap: 12px; }
+#recoveries [data-slot=progress]:not(.recovery) { grid-template-columns: minmax(0, 1fr) auto; }
+#recoveries [data-slot=progress-value], #recoveries [data-earned] { font-size: 14px; }
+#recoveries .recovery [data-slot=progress-value] { font-size: 28px; }
+#recoveries .hint, #recoveries [data-slot=progress-label] { font-size: 12px; }
+#recoveries [data-slot=progress-track] { height: 6px; }
 
 @media (prefers-color-scheme: light) {
 

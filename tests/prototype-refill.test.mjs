@@ -7,7 +7,7 @@ const fixed = (period, offset) => ({method: 'fixed', amount: 80, period, offset}
 
 test('daily reset summary uses the configured local clock rather than elapsed minutes', () => {
   const rule = fixed(1440, 240);
-  assert.equal(allowanceText(rule), '80 minutes per day');
+  assert.equal(allowanceText(rule), '80 min per day');
   assert.equal(refillText(rule), '4:00 AM local time');
   assert.equal(nextFixedReset(rule, new Date(2026, 11, 7, 3, 59).getTime()), new Date(2026, 11, 7, 4).getTime());
   assert.equal(clockText(0), 'Midnight');
@@ -43,10 +43,10 @@ test('rolling and first-use durations use elapsed hours, not calendar resets', (
 
 test('fractional allowances and 90-day budget periods have complete readable summaries', () => {
   const rule = {...fixed(129600, 60), amount: 2.5};
-  assert.equal(allowanceText(rule), '2.5 minutes per 90 days');
-  assert.equal(refillText(rule), 'Every 90 days on the local clock, shifted by 60 minutes');
+  assert.equal(allowanceText(rule), '2.5 min per 90 days');
+  assert.equal(refillText(rule), 'Every 90 days (local clock, offset 60 min)');
   Object.assign(rule, {method: 'rolling', amount: .01});
-  assert.equal(allowanceText(rule), '0.01 minutes in any 90 days');
+  assert.equal(allowanceText(rule), '0.01 min in any 90 days');
   assert.equal(refillText(rule), 'Each minute returns after 90 days');
   rule.period = 129601;
   assert.equal(refillText(rule), 'Choose a window length');
@@ -55,10 +55,10 @@ test('fractional allowances and 90-day budget periods have complete readable sum
 test('classic aligned subhour periods do not claim to apply a civil offset',()=>{
   const rule={...fixed(30,15),legacyPeriod:true};
   const original=refillText(rule);
-  assert.match(original,/classic alignment/);
+  assert.match(original,/Classic alignment/);
   assert.doesNotMatch(original,/offset/);
   rule.period=120;
-  assert.match(refillText(rule),/classic alignment, offset 15 minutes/);
+  assert.match(refillText(rule),/Classic alignment, offset 15 min/);
   delete rule.legacyPeriod;
-  assert.match(refillText(rule),/local clock, shifted by 15 minutes/);
+  assert.match(refillText(rule),/local clock, offset 15 min/);
 });

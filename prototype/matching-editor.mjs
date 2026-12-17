@@ -11,7 +11,8 @@ export function matchingEditor(container, site, {readOnly, onChange}) {
   details.append(el('summary', 'Advanced matching'));
   const fields = el('fieldset'); fields.disabled = readOnly;
   details.append(fields); container.append(details);
-  if (site.legacyMatch || site.regexBlock || site.regexAllow || site.keywords?.length || site.referrers?.length || site.remoteURL) details.open = true;
+  if (site.legacyMatch || site.matchSubdomains !== undefined || site.regexBlock || site.regexAllow ||
+      site.regexKeyword || site.keywords?.length || site.referrers?.length || site.remoteURL) details.open = true;
 
   function group(id, title, configured) {
     const section = el('details');
@@ -38,37 +39,48 @@ export function matchingEditor(container, site, {readOnly, onChange}) {
     select.value = value || options[0][0]; field(label, wrapper, into); return select;
   }
 
+  let subdomains;
+  if (!site.legacyMatch) {
+    const domains = group('domains', 'Domain matching', site.matchSubdomains !== undefined);
+    subdomains = choice('Match subdomains', site.matchSubdomains === undefined ? 'default' : String(site.matchSubdomains),
+      [['default', 'Use General settings'], ['true', 'Include all subdomains'], ['false', 'Domain and www only']], domains);
+    subdomains.id = 'matching-subdomains';
+    domains.append(el('small', 'This setting applies to domains, exceptions, and referrers without hostname wildcards.'));
+  }
+
   const expressions = group('expressions', 'URL regular expressions', site.regexBlock || site.regexAllow);
-  const regexBlock = text('Block matching URLs', site.regexBlock, '^https://', expressions);
-  const regexAllow = text('Allow matching URLs', site.regexAllow, '', expressions);
-  expressions.append(el('small', 'Expressions ignore case. Each replaces the corresponding list of domains or exceptions.'));
+  const regexBlock = text('Block expression', site.regexBlock, '^https://', expressions);
+  const regexAllow = text('Exception expression', site.regexAllow, '', expressions);
+  expressions.append(el('small', 'When set, each expression replaces its local and hosted lists. Matching is case-insensitive.'));
 
-  const content = group('content', 'Page keywords', site.keywords?.length);
+  const content = group('content', 'Page keywords', site.keywords?.length || site.regexKeyword);
   const keywords = textarea('Keywords or phrases (one per line)', site.keywords, content);
-  const keywordScope = choice('Look in', site.keywordScope, [['text', 'Page title and text'], ['title', 'Page title only']], content);
-  const keywordMode = choice('When a keyword matches', site.keywordMode, [['block', 'Block only matching pages'], ['allow', 'Allow matching pages']], content);
-  content.append(el('small', 'Keywords match whole words, ignore case and support * within words. Underscores and spaces separate words in a phrase.'));
+  content.append(el('small', 'Keywords match whole words and ignore case. Use * within words and spaces or underscores between words.'));
+  const regexKeyword = text('Keyword regular expression', site.regexKeyword, '', content);
+  regexKeyword.id = 'matching-regex-keyword';
+  content.append(el('small', 'When set, the expression replaces local and hosted keywords. Matching is case-insensitive and Unicode-aware.'));
+  const keywordScope = choice('Keyword scope', site.keywordScope, [['text', 'Page title and text'], ['title', 'Page title only']], content);
+  const keywordMode = choice('Keyword match action', site.keywordMode, [['block', 'Block matching pages only'], ['allow', 'Exempt matching pages']], content);
 
-  const referrals = group('referrals', 'Referring websites', site.referrers?.length);
+  const referrals = group('referrals', 'Referrers', site.referrers?.length);
   const referrers = textarea('Referrer domains or URL patterns (one per line)', site.referrers, referrals);
-  const referrerMode = choice('When a referrer matches', site.referrerMode, [['block', 'Also target pages from these referrers'], ['allow', 'Allow pages from these referrers']], referrals);
-  referrals.append(el('small', 'A referrer is the previous page address. URL exceptions take priority. Keywords still apply to targeted pages.'));
+  const referrerMode = choice('Referrer match action', site.referrerMode, [['block', 'Also target pages from matching referrers'], ['allow', 'Exempt pages from matching referrers']], referrals);
+  referrals.append(el('small', 'URL exceptions take priority, and keyword rules still apply.'));
 
   const legacyFlags={};
   if(site.legacyMatch) {
-    const compatibility=group('legacy','Original domain matching',true);
-    for(const [key,label,fallback] of [['matchSubdomains','Match subdomains',false],['ignoreHash','Ignore URL fragment (#...)',false],['legacyAllowLBWebsite','Keep LeechBlock documentation exempt',true]]) {
+    const compatibility=group('legacy','Classic domain matching',true);
+    for(const [key,label,fallback] of [['matchSubdomains','Match subdomains',false],['ignoreHash','Ignore URL fragments except #!',false],['legacyAllowLBWebsite','Exempt LeechBlock documentation',true]]) {
       const input=el('input'); input.type='checkbox'; input.checked=site[key] ?? fallback;
       const wrapper=el('label',undefined,'ed-check'); wrapper.append(input,label); compatibility.append(wrapper);
       legacyFlags[key]={input,fallback};
     }
-    compatibility.append(el('small','This website uses the original LeechBlock matching rules. Advanced block sets can be edited in Classic advanced settings and use the same enforcement engine.'));
   }
 
   const hosted = group('hosted', 'Hosted blocklist', site.remoteURL);
   const remoteURL = text('Hosted list URL', site.remoteURL, 'https://…', hosted);
   remoteURL.id = 'matching-remote-url';
-  const help = el('small', 'Load a UTF-8 text list explicitly (HTTPS or same origin, at most 64 KiB). Use domains, +exceptions, >referrers, ~keywords and # comments. No website pages are loaded for matching.');
+  const help = el('small', 'Use a UTF-8 list up to 64 KiB (HTTPS or same origin). List domains and prefix exceptions with +, referrers with >, keywords with ~, and comments with #. Matching does not fetch target pages.');
   const status = el('p', undefined, 'setting-help'); status.setAttribute('role', 'status');
   status.id = 'matching-remote-status';
   let snapshot = Object.fromEntries(snapshotFields.map(key => [key, site[key]]));
@@ -85,7 +97,7 @@ export function matchingEditor(container, site, {readOnly, onChange}) {
       const loaded = await loadRemoteList(source, {signal: controller.signal});
       if (!controller.signal.aborted && pending === controller && remoteURL.value.trim() === source && container.isConnected && (!dialog || dialog.open)) snapshot = loaded;
     } catch (error) {
-      if (!controller.signal.aborted && pending === controller) failure = error.message || 'Unable to load hosted list.';
+      if (!controller.signal.aborted && pending === controller) failure = error.message || 'Could not load the hosted list.';
     } finally {
       dialog?.removeEventListener('close', close);
       if (pending === controller) {
@@ -103,10 +115,11 @@ export function matchingEditor(container, site, {readOnly, onChange}) {
     const source = remoteURL.value.trim();
     load.disabled = readOnly || !!pending || !remoteListURL(source);
     const count = snapshotFields.slice(1).reduce((sum, field) => sum + (snapshot[field]?.length || 0), 0);
-    const cached = snapshot.remoteSnapshotURL ? `Cached ${count} entries from ${snapshot.remoteSnapshotURL}.` : 'No hosted list loaded.';
-    status.textContent = pending ? 'Loading hosted list…' : failure ? `${failure} ${cached}` :
-      !source && snapshot.remoteSnapshotURL ? 'Clear the URL to remove the hosted list when applying to the draft.' :
-      snapshot.remoteSnapshotURL && snapshot.remoteSnapshotURL !== source ? `${cached} Load the new URL to replace it.` : cached;
+    const cached = snapshot.remoteSnapshotURL ? `Cached ${count} ${count === 1 ? 'entry' : 'entries'} from ${snapshot.remoteSnapshotURL}.` : '';
+    status.textContent = pending ? 'Loading hosted list…' : failure ? (cached ? `${failure} ${cached}` : failure) :
+      !source && cached ? 'Apply to draft to remove the hosted list.' :
+      cached && snapshot.remoteSnapshotURL !== source ? `${cached} Load from the new URL to replace this list.` :
+      cached || (source ? 'No hosted list loaded.' : '');
     load.textContent = source && snapshot.remoteSnapshotURL === source ? 'Refresh hosted list' : 'Load hosted list';
   }
   fields.addEventListener('input', () => {
@@ -125,7 +138,9 @@ export function matchingEditor(container, site, {readOnly, onChange}) {
     const source = remoteURL.value.trim();
     return {
       regexBlock: optional('regexBlock', regexBlock.value.trim(), ''), regexAllow: optional('regexAllow', regexAllow.value.trim(), ''),
+      regexKeyword: regexKeyword.value || undefined,
       keywords: optionalLines('keywords', keywords), keywordMode: optional('keywordMode', keywordMode.value, 'block'), keywordScope: optional('keywordScope', keywordScope.value, 'text'),
+      ...(subdomains && {matchSubdomains: subdomains.value === 'default' ? undefined : subdomains.value === 'true'}),
       referrers: optionalLines('referrers', referrers), referrerMode: optional('referrerMode', referrerMode.value, 'block'),
       remoteURL: source || undefined,
       ...Object.fromEntries(snapshotFields.map(key => [key, source ? snapshot[key] : undefined])),

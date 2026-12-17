@@ -25,7 +25,7 @@ const targetPage = url => {
 const gateSessionKey = 'website-gate-match-v1', muteSessionKey = 'website-filter-mute-v1';
 const customBlockSessionKey = 'website-custom-block-v1';
 const gates = new Set(['click', 'waiting', 'continue']);
-const fields = ['url', 'title', 'referrer', 'text', 'matchKey', 'metadataUnknown', 'visitPending', 'waitPending', 'private', 'active', 'browserActive', 'focused', 'classicFocused', 'scopeUnknown', 'loadedTime', 'audio', 'gated', 'waitGate', 'filterUnavailable', 'classicMatch', 'redirectChain'];
+const fields = ['url', 'title', 'referrer', 'text', 'matchKey', 'metadataUnknown', 'visitPending', 'waitPending', 'private', 'active', 'browserActive', 'focused', 'classicFocused', 'scopeUnknown', 'loadedTime', 'audio', 'gated', 'waitGate', 'recoveryGate', 'filterUnavailable', 'classicMatch', 'redirectChain'];
 const timeText = seconds => {
   const n = Math.max(0, Math.ceil(seconds));
   const m = Math.floor(n / 60), s = String(n % 60).padStart(2, '0');
@@ -37,7 +37,8 @@ const sameClassicMatch = (a,b) => a === b || a && b && a.matched === b.matched &
 const changed = (a,b) => fields.some(field => field === 'classicMatch'
   ? !sameClassicMatch(a[field],b[field]) : a[field] !== b[field]);
 const activeRemote = site => Boolean(site.remoteURL && site.remoteURL === site.remoteSnapshotURL);
-const hasKeywords = site => site.classicPolicy ? Boolean(site.classicPolicy.regexpKeyword || site.classicPolicy.keywordRE) : site.keywords?.length || activeRemote(site) && site.remoteKeywords?.length;
+const hasKeywords = site => site.classicPolicy ? Boolean(site.classicPolicy.regexpKeyword || site.classicPolicy.keywordRE) :
+  site.regexKeyword || site.keywords?.length || activeRemote(site) && site.remoteKeywords?.length;
 const usesKeywords = site => !site.classicPolicy?.disable && hasKeywords(site);
 const hasReferrers = site => site.classicPolicy ? Boolean(site.classicPolicy.referRE) : site.referrers?.length || activeRemote(site) && site.remoteReferrers?.length;
 const scopedTabs = site => site.tabScope === 'active' || site.tabScope === 'background';
@@ -64,12 +65,12 @@ const selectorViews = new WeakMap();
 const classicReferrers = new WeakMap();
 function views(site) {
   if (!selectorViews.has(site)) {
-    const url = {...site,keywords:[],remoteKeywords:[],referrers:[],remoteReferrers:[]};
+    const url = {...site,keywords:[],remoteKeywords:[],regexKeyword:undefined,referrers:[],remoteReferrers:[]};
     selectorViews.set(site,{
       url,
       referred:{...url,regexBlock:'.*'},
       keywords:{...site,referrers:[],remoteReferrers:[],regexBlock:'.*'},
-      referrer:{...site,keywords:[],remoteKeywords:[],patterns:[],remotePatterns:[],exceptions:[],remoteExceptions:[],regexBlock:'',regexAllow:'',referrerMode:'block'}
+      referrer:{...site,keywords:[],remoteKeywords:[],regexKeyword:undefined,patterns:[],remotePatterns:[],exceptions:[],remoteExceptions:[],regexBlock:'',regexAllow:'',referrerMode:'block'}
     });
   }
   return selectorViews.get(site);
@@ -272,7 +273,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     effectsChanged = true;
     tab.url = url;
     tab.gate = nextGate;
-    tab.warning = null;
+    if (nextGate) tab.warning = null;
   }
   function rememberEmptyTitle(raw) {
     // A transient about:blank during a process switch can retain any
@@ -408,6 +409,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       active:Boolean(tab.active && (lastFocusedWindow == null || tab.windowId === lastFocusedWindow)), browserActive:Boolean(tab.active), focused:focusedTab,
       classicFocused:Boolean((general?.allFocused ? tab.active : focusedTab) && (!requiresDocumentFocus || tab.documentFocused === true)),
       loadedTime:tab.loadedTime ?? null,audio:!gated && tab.audible,gated,
+      recoveryGate:gated && tab.gateProof?.recoveryGate === true,
       waitGate:gated && (tab.gateEffectiveMonotonic ?? -Infinity) <= lastSample.monotonic};
   }
   function proofEntry(site, tab, p) {
@@ -611,7 +613,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
           // An older record identifies the gate but not who opened it.
           tab.gate.fileGate = proof.fileGate === true;
           tab.gate.manualFirefoxGate = proof.manualFirefoxGate === true;
-          if (matches.length || proof.readerBack || proof.navigationObligations !== undefined ||
+          if (matches.length || proof.readerBack || proof.recoveryGate || proof.navigationObligations !== undefined ||
               tab.gate.fileGate && /^file:/i.test(tab.gate.url) || tab.gate.manualFirefoxGate) {
             await setGateMatches(tab,proof,matches,matchingURL(tab.gate.url));
           } else {
@@ -1055,7 +1057,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       for (const tab of records.values()) {
         const p = page(tab);
         if (!inPrivacyScope(site,p.private)) continue;
-        if (site.classicPolicy && site.blockAction === 'filter')
+        if (site.blockAction === 'filter')
           p.filterUnavailable = filterNeedsGate(tab,tab.gate?.url ?? tab.url,site.id);
         const before = prior.get(tab.id);
         const evidence = site.classicPolicy ? classicObservation(site,tab,p) : null;
@@ -1164,7 +1166,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       if (!current) return site.classicPolicy ? [] : [snapshot];
       const perTab = {...snapshot,state:current.state,gate:current.gate,gateName:current.gateName,
         waitSeconds:current.waitSeconds,waitRequireFocus:current.waitRequireFocus,waitAutoContinue:current.waitAutoContinue,
-        waitReady:current.waitReady,waitAutoStart:current.waitAutoStart,waitStartRequested:current.waitStartRequested,repeatContinue:current.repeatContinue,warning:current.warning,
+        waitReady:current.waitReady,waitAutoStart:current.waitAutoStart,waitStartRequested:current.waitStartRequested,repeatContinue:current.repeatContinue,
+        warning:'warning' in current ? current.warning : snapshot.warning,
         waitOnly:current.excludedReason !== null && Boolean(current.gate),
         ...(background ? {backgroundWait:current.backgroundWait,response:current.state === 'blocked' ? snapshot.response : null} : {})};
       if (site.classicPolicy) {
@@ -1231,6 +1234,10 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     // gate is due, let the user reopen the file through browser history or its
     // address instead of retrying a forbidden return on each heartbeat.
     if (tab.gate && /^file:/i.test(target)) return {state:'file-open',target,sites,blocked};
+    // Returning automatically would spend the first seconds just earned.
+    // This hold belongs to the interrupted tab, not to the whole website.
+    if (tab.gate && tab.gateProof?.recoveryGate)
+      return {state:'continue',target,sites,blocked,pending:[]};
     const filter = native.find(site => site.response?.action === 'filter') ?? (classic?.state === 'blocked' ? classic : null);
     if (filter) return blockedState(filter);
     return {state:'allowed',target,sites};
@@ -1306,21 +1313,27 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     const repeatContinues = tab.repeatGateOwned && state.sites.some(site => site.repeatContinue) ?
       state.sites.flatMap(site => site.repeatContinue ? [[site.id,site.repeatContinue]] : []) : undefined;
     const previous = tab.savedGateProof;
+    // A pre-existing wait can become a hard block, or vice versa. Remember
+    // the interruption until Continue, including across background restarts.
+    const recoveryGate = tab.gateProof?.recoveryGate || state.voluntaryBreak || (state.state === 'blocked' && !tab.departure &&
+      state.blocked.some(site => site.bindings.some(binding => binding.recovery) &&
+        (site.response?.action !== 'filter' || filterNeedsGate(tab,state.target,site.id)))) || undefined;
     const fileGate = /^file:/i.test(state.target) ? !tab.gate || tab.gate.fileGate === true : undefined;
     const manualFirefoxGate = MANUAL_FIREFOX_PAGE.test(state.target) ? !tab.gate || tab.gate.manualFirefoxGate === true : undefined;
     if (!issuing && previous?.gateKey && previous.gateKey === tab.gateProof?.gateKey && tab.gate && previous.readerBack === readerBack &&
-        previous.fileGate === fileGate && previous.manualFirefoxGate === manualFirefoxGate &&
+        previous.fileGate === fileGate && previous.manualFirefoxGate === manualFirefoxGate && previous.recoveryGate === recoveryGate &&
         sameDecisions(matches,previous.matches) &&
         JSON.stringify(navigationObligations) === JSON.stringify(previous.navigationObligations) &&
         JSON.stringify(backgroundWaits) === JSON.stringify(previous.backgroundWaits) &&
         sameRepeatContinues(repeatContinues,previous.repeatContinues)) return;
-    if (!matches.length && !readerBack && navigationObligations === undefined && backgroundWaits === undefined && !fileGate && !manualFirefoxGate) {
+    if (!matches.length && !readerBack && navigationObligations === undefined && backgroundWaits === undefined && !fileGate && !manualFirefoxGate && !recoveryGate) {
       tab.gateProof = null;
       if (previous && await writeSession(tab,gateSessionKey,null)) tab.savedGateProof = null;
       return;
     }
     const payload = {gateKey:await fingerprint(url),matches,readerBack,...(fileGate !== undefined ? {fileGate} : {}),
       ...(manualFirefoxGate !== undefined ? {manualFirefoxGate} : {}),
+      ...(recoveryGate && {recoveryGate}),
       ...(navigationObligations !== undefined ? {navigationObligations} : {}),
       ...(backgroundWaits !== undefined ? {backgroundWaits} : {}),
       ...(repeatContinues && {repeatContinues})};
@@ -1330,6 +1343,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   async function saveGateProof(tab,target,payload) {
     const before = tab.gateProof, priorBackground = before?.backgroundWaits, nextBackground = payload.backgroundWaits;
     tab.gateProof = {target:matchingURL(target),...payload};
+    if (before?.recoveryGate !== payload.recoveryGate) effectsChanged = true;
     // Keep the durable debt in sync with its gate evidence rather than
     // waiting for the next periodic checkpoint.
     if ((priorBackground?.length || nextBackground?.length) && JSON.stringify(priorBackground) !== JSON.stringify(nextBackground) ||
@@ -1390,7 +1404,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     }
     return media;
   }
-  async function gateTab(tab, state, historyAdded = false) {
+  async function gateTab(tab, state, historyAdded = false, breakDocument) {
     if (tab.gate && !tab.gate.legacy) return;
     const owed = engine.navigationObligations(tab.id) ?? [];
     // A URL-only restriction can reach this point on commit before the new
@@ -1400,7 +1414,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     if (scriptablePage(tab.url) && tab.status === 'loading' && nativeSites.some(site =>
       enabledSiteIds.has(site.id) && site.matchKey && inPrivacyScope(site,p.private) && targetDecision(site,tab,p) !== false &&
       (matchDecision(site,tab,p) == null || hasReferrers(site) && referrerDecision(site,tab,p) == null))) return;
-    if (!historyAdded) await addHistory(tab,state);
+    if (!historyAdded && !state.voluntaryBreak) await addHistory(tab,state);
     const media = await pausePlayback(tab);
     const readerBack = matchingURL(state.target) !== state.target;
     // Never emit a gate whose target its own decoder would reject.
@@ -1410,6 +1424,9 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
           ...(tab.filterFailure.rejection ? {filterRejection:tab.filterFailure.rejection} : {})} : {}),
         visit:crypto.randomUUID()}));
       const proof = await rememberGateMatches(tab,state,url,readerBack,owed,true);
+      // Playback capture can outlive the page that requested a break. Never
+      // replace a different route or a reloaded copy of the same page.
+      if (state.voluntaryBreak && await send(tab.id,{type:'website-document-id',url:state.target}) !== breakDocument) return;
       if (await navigate(tab,url)) {
         tab.repeatGateOwned = true;
         tab.gate.fileGate = proof.fileGate === true;
@@ -1419,6 +1436,9 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         return;
       }
     }
+    // A failed voluntary navigation leaves the page open. The command's
+    // normal effects pass also releases any pending media hold.
+    if (state.voluntaryBreak) return;
     // For a target that cannot be restored or a refused navigation, use
     // Firefox's separate tab-close operation instead of an unusable gate.
     try { await browser.tabs.remove(tab.id); records.delete(tab.id); effectsChanged = true; browserVersion++; }
@@ -1496,14 +1516,15 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       await gateTab(tab,state);
       return;
     }
-    const name = response.filter ?? 'blur', custom = response.filterCustom ?? null;
+    const name = response.filter ?? 'blur', custom = response.filterCustom ?? null, intensity = response.filterIntensity;
     if (tab.filter?.mutedByUs && !response.muted) await clearFilter(tab);
     tab.filter ??= {name:null,documentUrl:null,mutedByUs:false};
-    if (tab.filter.name !== name || tab.filter.custom !== custom || tab.filter.documentUrl !== tab.url) {
-      const result = await send(tab.id,{type:'website-filter',filter:name,...(custom != null ? {custom} : {})});
+    if (tab.filter.name !== name || tab.filter.custom !== custom || tab.filter.intensity !== intensity || tab.filter.documentUrl !== tab.url) {
+      const result = await send(tab.id,{type:'website-filter',filter:name,
+        ...(custom != null ? {custom} : {}), ...(intensity !== undefined ? {intensity} : {})});
       if (result?.accepted) {
         tab.filterFailure = null;
-        Object.assign(tab.filter,{name,custom,documentUrl:tab.url});
+        Object.assign(tab.filter,{name,custom,intensity,documentUrl:tab.url});
       } else if (tab.status === 'complete') {
         // Some webpages do not allow content scripts. Falling back to the
         // ordinary gate is safer than claiming a filter has been installed.
@@ -1529,13 +1550,14 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   }
   function countdowns(state, at) {
     const list = new Map();
-    const add = (id, seconds, returning = false) => {
+    const add = (id, seconds, returning = false, canTakeBreak = false) => {
       const rule = ruleMap.get(id);
       if (!rule?.enabled || !Number.isFinite(seconds)) return;
       const timer = rule.timer ?? {};
       const existing = list.get(id);
       if (existing && !existing.returning && (returning || existing.secsLeft <= seconds)) return;
-      list.set(id, {id:`website:${timer.id ?? id}`,ruleId:id,channel:'website',set:rule.order,name:rule.name,showLabel:timer.label !== false,text:returning ? 'Returning time' : timeText(seconds),secsLeft:seconds,size:timer.size ?? '1',anchor:timer.anchor ?? '0',x:Number(timer.offsetX ?? 2),y:Number(timer.offsetY ?? 2),visible:timer.visible === true,badge:!returning && timer.badge !== false,returning});
+      list.set(id, {id:`website:${timer.id ?? id}`,ruleId:id,channel:'website',set:rule.order,name:rule.name,showLabel:timer.label !== false,text:returning ? 'Returning time' : timeText(seconds),secsLeft:seconds,size:timer.size ?? '1',anchor:timer.anchor ?? '0',x:Number(timer.offsetX ?? 2),y:Number(timer.offsetY ?? 2),visible:timer.visible === true,badge:!returning && timer.badge !== false,returning,
+        canTakeBreak:canTakeBreak || existing?.canTakeBreak === true});
     };
     for (const site of state.sites) {
       if (site.classicPolicy) {
@@ -1543,7 +1565,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         if (rule && site.timerSeconds != null) add(rule.id,site.timerSeconds);
         continue;
       }
-      for (const b of site.budgets) if (b.active) add(b.id,b.balance * 60,b.method === 'rolling' && b.balance === 0 && b.nextTime === at);
+      for (const b of site.budgets) if (b.active) add(b.id,b.balance * 60,
+        b.method === 'rolling' && b.balance === 0 && b.nextTime === at,!!b.recovery && b.balance > 0);
       for (const r of site.repeats) if (r.active) add(r.id,Math.max(0,(r.intervalMinutes-r.countedMinutes)*60));
       for (const rule of config.rules) if ((rule.kind === 'block' || rule.kind === 'budget' && rule.combine === 'or') && rule.enabled && rule.members.includes(site.id)) {
         const compiled = ruleMap.get(rule.id)?.compiled;
@@ -1561,6 +1584,46 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   async function actionCall(name, details) {
     try { await browser.action?.[name]?.(details); } catch { /* no toolbar on this platform or tab disappeared */ }
   }
+  async function deliverWarnings(entries) {
+    // Pick one receiver across all matching tabs. Try the visible page first;
+    // a navigation racing content-script injection is not a successful alert.
+    const candidates = [];
+    for (const [tab,state] of entries) {
+      if (tab.departure || tab.gate) continue;
+      let source, accounting;
+      if (state.state === 'allowed') for (const site of state.sites) {
+        if (!site.warning) continue;
+        const exempt = Boolean(site.timerOnly || site.countOnly);
+        if (!source || site.warning.time < source.warning.time ||
+            site.warning.time === source.warning.time && accounting && !exempt) {
+          source = site;
+          accounting = exempt;
+        }
+      }
+      const warning = source?.warning;
+      if (tab.warning && (tab.warning !== warning?.ruleId || tab.accountingWarning !== accounting)) {
+        await send(tab.id,{type:'website-alert',text:''});
+        tab.warning = null;
+      }
+      if (warning && !engine.alreadyAnnounced(warning.ruleId,accounting)) {
+        const priority = (accounting ? 0 : 4) + (focused(tab) ? 2 : 0) + (tab.audible ? 1 : 0);
+        candidates.push({tab,siteId:source.id,warning,accounting,priority});
+      }
+    }
+    candidates.sort((a,b) => b.priority - a.priority);
+    for (const {tab,siteId,warning,accounting} of candidates) {
+      if (engine.alreadyAnnounced(warning.ruleId,accounting)) continue;
+      const text = accounting
+        ? `${warning.ruleName}: ${timeText(warning.seconds)} remaining. This limit does not block this page.`
+        : `${warning.ruleName} will block access soon (${timeText(warning.seconds)} remaining).`;
+      if (await send(tab.id,{type:'website-alert',text})) {
+        tab.warning = warning.ruleId;
+        tab.accountingWarning = accounting;
+        engine.markAnnounced(siteId,warning,accounting);
+        checkpointPending = true;
+      }
+    }
+  }
   async function feedback(tab, state, lock, wasOwned, frames) {
     const key = state.sites.map(site => site.id).join('\\0');
     let rows;
@@ -1573,23 +1636,10 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     const badge = config.general?.timerBadge ?? config.classicGeneral?.timerBadge ?? config.legacy?.options?.timerBadge ?? true;
     const shown = state.state === 'allowed' ? rows.filter(row => row.visible && (!maxHours || row.secsLeft < maxHours*3600)) : [];
     tab.timerIds = new Set(shown.map(row => row.ruleId));
-    if (!tab.gate && scriptablePage(tab.url) && (wasOwned || state.sites.length)) await send(tab.id,{type:'website-timer',timers:shown});
-    let warning, accounting;
-    if (state.state === 'allowed') for (const site of state.sites) {
-      if (!site.warning) continue;
-      const exempt = Boolean(site.timerOnly || site.countOnly);
-      if (!warning || site.warning.time < warning.time || site.warning.time === warning.time && accounting && !exempt) {
-        warning = site.warning;
-        accounting = exempt;
-      }
-    }
-    const warningKey = warning ? `${warning.ruleId}:${warning.time}:${accounting}` : null;
-    if (tab.warning !== warningKey && !tab.gate) {
-      const text = !warning ? '' : accounting
-        ? `${warning.ruleName}: ${timeText(warning.seconds)} remaining. This limit does not block this page.`
-        : `${warning.ruleName} will block access soon (${timeText(warning.seconds)} remaining).`;
-      const accepted = await send(tab.id,{type:'website-alert',text});
-      if (accepted) tab.warning = warningKey;
+    if (!tab.gate && scriptablePage(tab.url) && (wasOwned || state.sites.length)) {
+      // Firefox cannot navigate back to a local file.
+      const timers = webPage(tab.url) ? shown : shown.map(row => ({...row,canTakeBreak:false}));
+      await send(tab.id,{type:'website-timer',timers});
     }
     const min = Math.min(...rows.filter(row => !row.returning).map(row => row.secsLeft));
     const badgeMin = Math.min(...rows.filter(row => row.badge).map(row => row.secsLeft));
@@ -1611,10 +1661,14 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     try { await browser.history?.addUrl({url:target}); } catch { /* unavailable history */ }
   }
   function reloadRemaining(tab,state) {
-    if (!tab.gate || tab.gate.legacy || tab.gate.manualFirefoxGate || state.state !== 'blocked' || state.redirectLoop ||
-        !state.classicPolicy?.reloadSecs || state.blocked.some(site => !site.classicPolicy) ||
+    if (!tab.gate || tab.gate.legacy || tab.gate.manualFirefoxGate || tab.gateProof?.recoveryGate || state.state !== 'blocked' || state.redirectLoop ||
         state.sites.some(site => !site.classicPolicy && gates.has(site.state))) return null;
-    return Number(state.classicPolicy.reloadSecs) - (monotonicClock()-tab.gateLoadedAt)/1000;
+    // An advanced set keeps its original retry behavior; it cannot
+    // schedule a retry while a native blocker is also in force.
+    if (state.classicPolicy && state.blocked.some(site => !site.classicPolicy)) return null;
+    if (!state.classicPolicy && (!webPage(matchingURL(state.target)) || state.response?.action === 'filter')) return null;
+    const seconds = state.classicPolicy ? Number(state.classicPolicy.reloadSecs) : state.response?.reloadSecs;
+    return seconds > 0 ? seconds - (monotonicClock()-tab.gateLoadedAt)/1000 : null;
   }
   function markCustomDiscarded(tab) {
     const block = tab.discardedCustomBlock = tab.customBlock;
@@ -1731,8 +1785,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
                 await gateTab(tab,state,true);
             }
           } else if (retry != null && retry <= 0) {
-            // Retry is a fresh observation, not a grant. Never hand off
-            // through a native hard binding.
+            // Retry re-observes the page; it does not grant admission.
             if (tab.gateProof) tab.gateProof.matches = tab.gateProof.matches.map(([id,key,,refer]) => [id,key,null,refer]);
             if (!await restore(tab)) tab.gateLoadedAt = monotonicClock();
           } else {
@@ -1762,6 +1815,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       }
       await feedback(tab,state,lock,oldOwned.has(tab.id),frames);
     }));
+    await deliverWarnings(entries);
   }
   async function evaluate(sample, mutate, fullScan = false, readMetadata = false, saveCheckpoint = true) {
     if (!engine) return;
@@ -2193,6 +2247,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     const clicks = state.pending?.filter(site => site.state === 'click') ?? [];
     const pendingClassic = state.pending?.find(site => site.classicPolicy);
     const presentationPolicy = state.pending ? pendingClassic?.classicPolicy : state.classicPolicy;
+    const legacyGeneral = presentationPolicy?.general ?? config.classicGeneral ?? config.legacy?.options;
     const budgets = [...new Map(state.sites.flatMap(site => site.budgets.filter(b => b.enabled).map(b => [b.id,b]))).values()];
     return {state:state.state, name:state.name ?? config.sites.find(site => site.id === state.sites[0]?.id)?.name ?? null, target:state.target,
       time:accountedAt, nextTime, nextTimeIsLowerBound, bindings, filterBindings, filterCapabilityUnknown, filterMayDelayAccess, budgets,
@@ -2205,9 +2260,11 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       requireFocus:state.pending?.some(site => site.waitRequireFocus) ?? false,
       autoContinue:state.pending?.every(site => site.waitAutoContinue) ?? false,
       manualFirefoxGate:tab.gate?.manualFirefoxGate === true,
+      recoveryGate:tab.gateProof?.recoveryGate === true,
       password:state.blocked?.some(site => site.passwordAvailable) ?? false,
-      customMessage:presentationPolicy?.customMsg ?? '',
-      customStyle:presentationPolicy?.general.customStyle ?? '',
+      customMessage:presentationPolicy?.customMsg ?? state.response?.customMsg ?? '',
+      customStyle:config.general?.customStyle ?? legacyGeneral?.customStyle ?? '',
+      disableLink:config.general?.disableLink ?? legacyGeneral?.disableLink ?? false,
       keyword:presentationPolicy?.showKeyword ? (pendingClassic
         ? desired.get(pendingClassic.id)?.get(tab.id)?.classicMatch.keyword
         : state.response?.keyword) ?? null : null,
@@ -2245,6 +2302,21 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         }
       },{metadata:true});
       return undefined;
+    }
+    if (message?.type === 'website-take-break') {
+      const {url,documentId,ruleId} = message, id = sender.tab?.id;
+      if (sender.id !== browser.runtime.id || sender.frameId !== 0 || id == null ||
+          !webPage(sender.url) || !webPage(url) || typeof documentId !== 'string') return Promise.resolve({started:false});
+      return command(async (sample,desired) => {
+        const tab = records.get(id);
+        if (!tab || tab.gate || tab.departure || tab.nextNavigation || tab.url !== url || !tab.timerIds?.has(ruleId)) return false;
+        const state = stateFor(tab,sample.wall,desired);
+        if (state.state !== 'allowed' || !state.sites.some(site => site.budgets.some(b =>
+          b.id === ruleId && b.active && b.recovery && b.balance > 0))) return false;
+        if (await send(id,{type:'website-document-id',url}) !== documentId) return false;
+        await gateTab(tab,{...state,voluntaryBreak:true},false,documentId);
+        return tab.gateProof?.recoveryGate === true && !!tab.gate;
+      }).then(started => ({started}));
     }
     if (message?.type === 'website-timer-position') {
       const {url,documentId,ruleId,x,y} = message, anchor = String(message.anchor), id = sender.tab?.id;
@@ -2298,7 +2370,10 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
           if (state.state === 'click') for (const site of state.pending) if (site.state === 'click') engine.apply({type:'click',site:site.id,tab:tab.id});
           break;
         case 'continue':
-          if (state.state === 'continue') for (const site of state.pending) if (site.state === 'continue') engine.apply({type:'continue',site:site.id,tab:tab.id});
+          if (state.state === 'continue' && state.pending.every(site => site.waitReady)) {
+            for (const site of state.pending) engine.apply({type:'continue',site:site.id,tab:tab.id});
+            if (tab.gateProof) delete tab.gateProof.recoveryGate;
+          }
           break;
         case 'password':
           if (state.state === 'blocked' && typeof message.password === 'string' && message.password.length <= 4096) {
@@ -2318,6 +2393,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
               }
             }
             if (!accepted) notice = 'PasswordRejected';
+            else if (tab.gateProof) delete tab.gateProof.recoveryGate;
           }
           break;
         case 'reopen':
@@ -2346,9 +2422,12 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         installed.rules.some(rule => member(rule) && (rule.kind === 'entry' || rule.kind === 'repeat'));
       const repeatContinue = !site.classicPolicy && installed.rules.some(rule => member(rule) && rule.kind === 'repeat');
       const key = navigation || backgroundWait || repeatContinue ? await fingerprint(selectorIdentity(site)) : null;
+      const custom = site.classicPolicy?.filterCustom ?? site.filterCustom;
+      const intensity = site.filterIntensity;
+      const filterKey = site.blockAction !== 'filter' ? null : await fingerprint(JSON.stringify(
+        intensity === undefined ? [site.filter,custom] : [site.filter,custom,intensity]));
       return {...site,...await matchKeys(site),navigationKey:navigation ? key : null,backgroundWaitKey:backgroundWait ? key : null,
-        repeatContinueKey:repeatContinue ? key : null,
-        filterKey:site.blockAction === 'filter' ? await fingerprint(JSON.stringify([site.filter,site.classicPolicy?.filterCustom])) : null,
+        repeatContinueKey:repeatContinue ? key : null,filterKey,
         ...await redirectKeys(site)};
     }))};
     if (engine) engine = engine.reconfigure(effective,checkpoint);
@@ -2363,6 +2442,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         onRepeatObligationChange:()=>{ checkpointPending = true; }});
     }
     config = effective;
+    if (config.classicGeneral?.diagMode) console.info('[LBNG] Installed restrictions:', config.rules.length, 'Enabled:', config.rules.filter(rule=>rule.enabled).length);
     requiresDocumentFocus = android && (config.classicGeneral ?? config.legacy?.options)?.useDocFocus === true;
     scanEvery = Math.max(1, Number(config.classicGeneral?.processTabsSecs) || 1)*1000;
     saveEvery = Math.max(1, Number(config.classicGeneral?.saveSecs) || 10)*1000;
@@ -2456,9 +2536,15 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       return enqueue(async () => {
         await evaluate(sample,undefined,true,true,false);
         const result = await callback(engine?.checkpoint());
-        // The commit owns this accounting instant. Events that arrived during
-        // the storage operation are replayed against the new configuration.
-        if (result?.config) await install(result.config,result,sample,false);
+        if (result?.movedTimer) {
+          // Placement affects only countdown feedback. Keep live visits and
+          // accounting intact instead of reinstalling every rule on a drag.
+          const rule = ruleMap.get(result.movedTimer);
+          rule.timer = result.config.rules.find(r => r.id === rule.id).timer;
+        } else if (result?.config) {
+          // Replay events received during storage against the new configuration.
+          await install(result.config,result,sample,false);
+        }
         return result;
       });
     },
@@ -2663,6 +2749,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     },
     protectsSettings: (ruleId,atWall = clock()) => engine?.protectsSettings(ruleId,atWall) ?? false,
     ownsTab: id => owned.has(id),
+    get overrideCount() { return engine.overrideCount; },
     checkpoint: () => engine?.checkpoint(),
     seeds: () => engine?.seeds() ?? {},
     snapshot: () => lastSnapshot,

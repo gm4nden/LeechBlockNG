@@ -5,6 +5,10 @@ import {createSyncTransfer} from './sync.mjs';
 import {createEnforcement} from './enforcement.mjs';
 import {compileSchedule,DAY,MINUTE} from '../prototype/simulation-time.mjs';
 import {compileInstalledRules} from '../prototype/installed-rules.mjs';
+import {matchesEditorChanges,generalErrors} from '../prototype/general-options.mjs';
+import {validateAdvancedOptions} from '../prototype/advanced-editor.mjs';
+import {validateAccessOptions} from '../prototype/protection.mjs';
+import {diagnose} from './diagnostics.mjs';
 
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 // History and conflict review may supply replacements for missing set
@@ -96,10 +100,11 @@ function mergeClassic(before,after,current,losses) {
     after={...after,legacy,rules:after.rules.filter(rule=>!deleted.has(rule.id))};
   }
   const config={...current,legacy:after.legacy};
+  const advancedOwners=new Set(Object.values(after.legacy.owners ?? {}));
   const removed=new Set();
   for(const k of ['rules','sites']) {
     const old=new Map(before[k].map(item=>[item.id,item])),next=new Map(after[k].map(item=>[item.id,item])),existing=new Map(current[k].map(item=>[item.id,item]));
-    const referenced=id=>config.rules.some(r=>r.members.includes(id));
+    const referenced=id=>advancedOwners.has(id) || config.rules.some(r=>r.members.includes(id));
     const remaining=current[k].filter(item=>next.has(item.id) || (k==='rules'?!item.legacySet:!old.has(item.id) || referenced(item.id))).map(item=>{
       if(!next.has(item.id)) return item;
       if(k==='sites' && (!old.has(item.id) || !after.rules.some(r=>r.members.includes(item.id)) && referenced(item.id))) return item;
@@ -253,6 +258,7 @@ function carryClassicValues(before,after,current,options,compile) {
     } else if(rule.kind==='repeat') lost.add('Repeat interruption');
     else if(old?.kind==='entry' && unchanged(['blockURL'])) options['blockURL'+n]='blocked.html?$S&$U';
     field('Temporary override','allowOverride',Boolean(rule.allowOverride),Boolean(old?.allowOverride));
+    field('Override during lockdown','allowOverLock',rule.allowOverLock!==false,before.legacy.options['allowOverLock'+oldN]);
     field('Lock while blocking','prevOpts',Boolean(rule.lockWhileBlocked),Boolean(old?.lockWhileBlocked));
     if(rule.allowPassword!==old?.allowPassword && rule.allowPassword) lost.add('Website password admission');
     for(const [key,legacy] of Object.entries({visible:'timerVisible',label:'timerLabel',size:'timerSize',anchor:'timerAnchor',offsetX:'timerOffsetX',offsetY:'timerOffsetY',badge:'showTimer'})) {
@@ -287,18 +293,52 @@ function carryClassicValues(before,after,current,options,compile) {
       const value=uniform(sites,read);
       carry(label,[legacy],sites.map(read),prior.map(read),value===undefined || sites.some(s=>!s.legacyMatch)?null:{[legacy]:value});
     }
-    const response=s=>[s.blockAction??'block',s.redirectUrl??'',s.filter??'blur',Boolean(s.mute)];
+    const regexKeyword=s=>s.regexKeyword??'';
+    siteField('Keyword expression','regexpKeyword',regexKeyword);
+    const keyword=uniform(sites,regexKeyword);
+    if(keyword && options['regexpKeyword'+n]) {
+      siteField('Keyword mode','allowKeywords',s=>regexKeyword(s)?s.keywordMode==='allow':undefined);
+      siteField('Keyword scope','titleOnly',s=>regexKeyword(s)?s.keywordScope==='title':undefined);
+      // Classic uses the expression when blocking, but still accounts for
+      // every page matching the URL, including pages excluded by keywords.
+      if(keyword===options['regexpKeyword'+n]) lost.add('Keyword usage accounting');
+    }
+    const response=s=>[s.blockAction??'block',s.redirectUrl??''];
     const choice=uniform(sites,response);
     let action=null;
     if(choice && rule.kind!=='entry') {
-      const [type,url,filter,mute]=choice;
-      if(type!=='password') action={closeTab:type==='close',applyFilter:type==='filter',filterName:({blur:'blur (16px)',fade:'fade (90%)',grayscale:'grayscale'})[filter],filterMute:mute,blockURL:type==='redirect'?url:type==='blank'?'about:blank':'blocked.html?$S&$U'};
+      const [type,url]=choice;
+      if(type!=='password') action={closeTab:type==='close',applyFilter:type==='filter',
+        blockURL:type==='redirect'?url:type==='blank'?'about:blank':'blocked.html?$S&$U'};
     }
-    carry('Block response',['closeTab','applyFilter','filterName','filterMute','blockURL'],sites.map(response),prior.map(response),action);
+    carry('Block response',['closeTab','applyFilter','blockURL'],sites.map(response),prior.map(response),action);
+    siteField('Blocked-page message','customMsg',s=>s.customMsg??'');
+    siteField('Automatic retry','reloadSecs',s=>s.reloadSecs??0,v=>v?String(v):'');
+    siteField('Blocked-visit history','addHistory',s=>s.addHistory??false);
+    const filter=s=>{
+      const name=s.filter??'blur', strength=s.filterIntensity??(name==='blur'?16:name==='fade'?90:100);
+      let filterName=name, filterCustom=s.filterCustom??'';
+      if(name==='blur' && [1,2,4,8,16,32].includes(strength)) filterName=`blur (${strength}px)`;
+      else if(name==='fade' && [80,90,100].includes(strength)) filterName=`fade (${strength}%)`;
+      else if(name==='blur' || name==='fade' || strength!==100) {
+        // Classic's custom filter preserves strengths between its presets.
+        filterName='custom';
+        filterCustom=name==='blur'?`blur(${strength}px)`:name==='fade'?`opacity(${100-strength}%)`:`${name}(${strength}%)`;
+      }
+      return filterName==='custom' || filterCustom?{filterName,filterCustom}:{filterName};
+    };
+    // A newly selected Website filter uses its native default (blur), not
+    // the latent Classic preset (grayscale unless previously changed).
+    const selectingFilter=sites.some(s=>s.blockAction==='filter') && !prior.some(s=>s.blockAction==='filter');
+    carry('Page filter',['filterName','filterCustom'],sites.map(filter),selectingFilter?[]:prior.map(filter),uniform(sites,filter));
+    const muted=s=>Boolean(s.mute), mute=uniform(sites,muted);
+    carry('Mute filtered tab',['filterMute'],sites.map(muted),selectingFilter?[]:prior.map(muted),mute===undefined?null:{filterMute:mute});
+    // Classic has only a global warning control; even an explicit zero
+    // cannot be carried without changing the warning for unrelated sets.
+    if(sites.some(s=>s.warningSeconds!==undefined)) lost.add('Website-specific advance warning');
     for(const [label,read] of [
-      ['Website-specific advance warning',s=>s.warningSeconds??0],
       ['Website-specific matching',s=>[s.legacyMatch,s.matchSubdomains,s.legacyAllowLBWebsite]],
-      ['Custom website matching',s=>[s.keywords,s.keywordMode,s.keywordScope,s.referrers,s.referrerMode,s.remoteURL,s.remoteSnapshotURL,s.remotePatterns,s.remoteExceptions,s.remoteKeywords,s.remoteReferrers]],
+      ['Custom website matching',s=>[s.keywords,s.regexKeyword?undefined:s.keywordMode,s.regexKeyword?undefined:s.keywordScope,s.referrers,s.referrerMode,s.remoteURL,s.remoteSnapshotURL,s.remotePatterns,s.remoteExceptions,s.remoteKeywords,s.remoteReferrers]],
     ]) if(!same([...new Set(sites.map(s=>JSON.stringify(read(s))))],[...new Set(prior.map(s=>JSON.stringify(read(s))))])) lost.add(label);
     if(lost.size) losses.push(`${rule.name}: the advanced form cannot represent ${[...lost].join(', ').toLowerCase()}. Review the resulting settings before saving.`);
     compile(options,n);
@@ -344,23 +384,12 @@ function classicDraft(current,previous,raw,compile,now) {
 export {classicDraft};
 export async function connectWebsite(browser,classic) {
   let repo;
-  const live=createEnforcement(browser,{statisticsView:classic.statisticsView,restartRetiredStatistics:(ids,at)=>repo.restartRetiredStatistics(ids,at),persist:cp=>repo.persist(cp),moveTimer:async(id,placement)=>{
-    const current=repo.config(),target=current.rules.find(r=>r.id===id),actor=null;
-    if(!target) {
-      const advanced=repo.effectiveConfig().rules.find(r=>r.id===id && r.classicPolicy);
-      if(!advanced?.timer.visible || classic.managedSets?.has(advanced.legacySet)) return {saved:false};
-      const n=advanced.legacySet, raw=classic.options();
-      for(const [key,field] of [['anchor','timerAnchor'],['offsetX','timerOffsetX'],['offsetY','timerOffsetY']]) raw[field+n]=placement[key];
-      try{await classicSave(actor,repo.revision(),raw);return {saved:true};}catch{return {saved:false};}
-    }
-    if(!target.timer?.visible) return {saved:false};
-    const draft={...current,rules:current.rules.map(r=>r===target?{...r,timer:{...r.timer,...placement}}:r)};
-    try{await repo.commit({actor,draft,base:repo.revision()});return {saved:true};}catch{return {saved:false};}
-  }});
+  const live=createEnforcement(browser,{statisticsView:classic.statisticsView,restartRetiredStatistics:(ids,at)=>repo.restartRetiredStatistics(ids,at),
+    persist:cp=>repo.persist(cp),moveTimer:(id,placement)=>repo.moveTimer(id,placement)});
   repo=createRepository({storage:browser.storage.local,live,initial:async()=>migrateLegacy(await classic.initial(),{source:'profile'}),project:classic.project,applyClassic:classic.apply,legacyPolicy:classic.policy,effectiveLegacyOptions:classic.effectiveOptions,readLegacyProfile:classic.readLegacyProfile ?? classic.initial,managedSets:classic.managedSets,managedOptions:Object.keys(classic.managedOptions ?? {}),managedValues:classic.managedOptions,checkDraft:classic.check});
   await repo.start();await live.start(classic.handoffStartup);
   const sync=createSyncTransfer(browser.storage.sync), imported=new Map(), previews=new Map();
-  const root=browser.runtime.getURL(''), settings=root+'website/settings.html', advanced=root+'options.html';
+  const root=browser.runtime.getURL(''), settings=root+'website/settings.html', advanced=root+'options.html', diagnostics=root+'diagnostics.html';
   function actorOf(sender){return sender?.tab?.id ?? null;}
   // Keep the inspected archive as provenance for a retained draft, not as
   // authorization. A locked tab must explicitly approve a new preview.
@@ -370,6 +399,7 @@ export async function connectWebsite(browser,classic) {
   function importStatus(actor,status) {
     status.managedRevision=classic.managedRevision?.() ?? '';
     if(status.challenge || status.readReason) revokeImport(actor);
+    else status.overrideCount=live.overrideCount;
     const plan=imported.get(actor);
     if(plan?.approved) status.importApproval={importId:plan.candidate,base:plan.base};
     if(status.workspace) {
@@ -383,7 +413,7 @@ export async function connectWebsite(browser,classic) {
     return status;
   }
   browser.tabs.onRemoved.addListener(forget);
-  browser.tabs.onUpdated.addListener((id,change)=>{if(change.url && ![settings,advanced].includes(change.url.split(/[?#]/)[0])) forget(id);});
+  browser.tabs.onUpdated.addListener((id,change)=>{if(change.url && ![settings,advanced,diagnostics].includes(change.url.split(/[?#]/)[0])) forget(id);});
   function previewImport(actor,base,config,notices,retainedId) {
     repo.denyAccess(actor);
     const candidate=crypto.randomUUID();
@@ -539,7 +569,25 @@ export async function connectWebsite(browser,classic) {
     if(msg.op==='override-targets' && page===root+'override.html') {
       return repo.effectiveConfig().rules.filter(r=>r.enabled && r.allowOverride).map(r=>r.name);
     }
-    if(msg.op==='toolbar-status' && /\/popup\.html$/.test(page)) return {label:repo.status(null).label};
+    if(msg.op==='diagnose' && page===diagnostics && actor!=null) {
+      repo.denyAccess(actor);
+      return diagnose(repo.effectiveConfig(),msg.url);
+    }
+    if(msg.op==='toolbar-status' && /\/popup\.html$/.test(page)) {
+      const {label}=repo.status(null), snapshot=live.snapshot(), recoveries=[];
+      // Shared balances appear on every member. Project only the current
+      // recovery, never tab data, page addresses or settings.
+      for(const site of repo.effectiveConfig().sites) {
+        for(const b of snapshot[site.id]?.budgets ?? []) {
+          if(!b.enabled || !b.recovery?.earning || b.balance>=b.capacity || b.members[0]!==site.id) continue;
+          const {name,active,balance,capacity,method,recovery,nextFullTime}=b;
+          const shared=b.members.length>1;
+          recoveries.push({name:shared || name===site.name ? name : `${site.name} · ${name}`,
+            shared,active,balance,capacity,method,recovery,nextFullTime});
+        }
+      }
+      return {label,recoveries};
+    }
     if(msg.op==='statistics' && page===root+'stats.html') return live.statisticsView();
     if((msg.op==='classic-read' || msg.op==='classic-locks') && page===advanced) {
       repo.denyAccess(actor);
@@ -615,6 +663,14 @@ export async function connectWebsite(browser,classic) {
         const authorize=()=>{if(msg.base!==repo.revision()) throw Error('Settings changed. Review them before syncing.');repo.authorize(actor,[{entity:'general',surfaces:['general']}]);};
         authorize();return sync.write(actor,await exportSettings(repo.config()),authorize);
       }
+      case 'enable-rule':{
+        const reply=await repo.enableRule(actor,msg.base,msg.ruleId);
+        // The new revision invalidates approval, not the retained draft's archive.
+        const plan=imported.get(actor);
+        if(plan?.base<reply.revision) plan.approved=false;
+        if(previews.get(actor)?.base<reply.revision) previews.delete(actor);
+        return importStatus(actor,reply);
+      }
       case 'commit':{
         const plan=imported.get(actor), inspected=msg.importId!==undefined && msg.importId!==null;
         if(inspected) {
@@ -622,13 +678,19 @@ export async function connectWebsite(browser,classic) {
           if(!same(plan.config.legacy,msg.draft.legacy)) throw Error('Review changed classic settings through Import or the advanced editor.');
         }
         if(!same(repo.config().legacy,msg.draft.legacy) && !inspected) {
-          const history=repo.status(actor,true).workspace?.versions ?? [], submitted=msg.draft.legacy;
+          repo.denyAccess(actor);
           const latest=repo.config();
-          const matches=history.some(v=>sameArchiveWithReplacementPasswords(withCurrentAccess(v.config,latest).legacy,submitted,latest.legacy));
-          if(!matches) throw Error('Review changed classic settings through Import or the advanced editor.');
+          if(matchesEditorChanges(latest,msg.draft)) {
+            const issues=[...generalErrors(msg.draft,latest),...validateAccessOptions(msg.draft,latest),...validateAdvancedOptions(msg.draft,latest)];
+            if(issues.length) throw Error(issues.join('\n'));
+          } else {
+            const history=repo.status(actor,true).workspace.versions;
+            if(!history.some(v=>sameArchiveWithReplacementPasswords(withCurrentAccess(v.config,latest).legacy,msg.draft.legacy,latest.legacy)))
+              throw Error('Review changed classic settings through Import or the advanced editor.');
+          }
         }
         const notices=inspected?plan.notices:undefined;
-        const reply=await repo.commit({actor,base:msg.base,draft:msg.draft,imported:inspected,allowLossy:msg.allowLossy===true,notices});imported.delete(actor);previews.delete(actor);return importStatus(actor,reply);
+        const reply=await repo.commit({actor,base:msg.base,draft:msg.draft,imported:inspected,additionsOnly:msg.additionsOnly===true,allowLossy:msg.allowLossy===true,notices});imported.delete(actor);previews.delete(actor);return importStatus(actor,reply);
       }
       default:throw Error('Unknown website settings operation.');
     }

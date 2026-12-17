@@ -1,25 +1,53 @@
+import {date, msg, put, renderAllowances, time} from './allowances.mjs';
+
 const $ = id => document.getElementById(id);
-const text = (id, value) => { const node = $(id); if (node.textContent !== value) node.textContent = value; };
-const msg = (key, value) => browser.i18n.getMessage(`gate${key}`, value === undefined ? undefined : String(value));
+const text = (id, value) => put($(id),value);
 const language = msg('Language');
 const root = document.documentElement;
+const targetLink = document.createElement('a');
+targetLink.id = 'target';
+targetLink.dir = 'ltr';
+targetLink.style.color = 'inherit';
+$('target').replaceWith(targetLink);
 root.lang = language;
 root.dir = browser.i18n.getMessage('@@bidi_dir');
 document.title = msg('PageTitle');
 for (const node of document.querySelectorAll('[data-message]')) node.textContent = msg(node.dataset.message);
-const time = seconds => {
-  const n = Math.max(0, Math.ceil(seconds));
-  const hours = Math.floor(n / 3600), minutes = Math.floor(n / 60) % 60, secs = String(n % 60).padStart(2,'0');
-  return hours ? `${hours}:${String(minutes).padStart(2,'0')}:${secs}` : `${minutes}:${secs}`;
-};
-const dates = new Intl.DateTimeFormat(language,{weekday:'long',hour:'numeric',minute:'2-digit',second:'2-digit'});
-const date = epoch => dates.format(epoch);
 let busy = false, primaryAction = '', previousState = '', lastInfo, pendingAction;
 
 function primary(action, label) {
   primaryAction = action;
-  $('primary').hidden = !action;
-  if (action) text('primary',label);
+  $('primary').hidden = !label;
+  $('primary').disabled = !action;
+  if (label) text('primary',label);
+}
+
+function renderRestrictions(info) {
+  const list = $('bindings');
+  let count = 0;
+  function add(value) {
+    const item = list.children[count++] ?? list.appendChild(document.createElement('li'));
+    put(item,value);
+  }
+  for (const binding of info.bindings) {
+    // The recovery meter already names the limit and explains its release.
+    if (binding.recovery && !binding.filterFallback) continue;
+    const reason = binding.nextTime == null
+      ? msg(binding.kind === 'block' ? 'AlwaysBlocked' : 'NoReset') : msg('Clears',date(binding.nextTime));
+    add(`${binding.name} — ${reason}` + (binding.filterFallback ? ` · ${msg('FilterFallback',binding.filterFallback)}` : ''));
+  }
+  for (const binding of info.filterBindings) {
+    const effect = binding.muted ? msg('FilterMute',binding.filter) : binding.filter;
+    const availability = msg(info.filterCapabilityUnknown ? 'FilterUnknown' : 'FilterOnly');
+    const end = binding.nextTime == null ? msg('FilterNoEnd') : msg('FilterUntil',date(binding.nextTime));
+    add(`${binding.name} — ${effect} (${availability})${end}`);
+  }
+  while (list.childElementCount > count) list.lastElementChild.remove();
+  $('blocks').hidden = !count;
+  text('blocks-title',msg(info.filterBindings.length ? 'Restrictions' : 'BlockReasons'));
+
+  $('balances').hidden = !info.budgets.length;
+  renderAllowances($('budgets'),info.budgets,info.state === 'blocked' || info.recoveryGate,info.time);
 }
 
 function render(info) {
@@ -33,16 +61,24 @@ function render(info) {
   if (!info) {
     text('title',msg('CheckingTitle'));
     text('reason',msg('CheckingReason'));
-    text('close',msg('CloseTab'));
     primary('');
     return;
   }
-  if (previousState !== info.state) text('notice','');
+  if (previousState !== info.state || info.notice) {
+    text('notice',info.notice ? msg(info.notice) : '');
+    const invalid = info.notice === 'PasswordRejected';
+    $('password-input').setAttribute('aria-invalid',invalid);
+    $('password-input').closest('[data-slot=field]').toggleAttribute('data-invalid',invalid);
+  }
   previousState = info.state;
-  if (info.notice) text('notice',msg(info.notice));
   const name = info.name || msg('Website');
-  text('target',info.target ?? '');
-  text('close',info.name && !info.name.startsWith('about:') ? msg('CloseNamed',name) : msg('CloseTab'));
+  const target = info.target ?? '';
+  put(targetLink,target);
+  targetLink.title = target;
+  targetLink.toggleAttribute('data-manual',info.manualFirefoxGate || /^file:/i.test(target));
+  if (!info.disableLink && /^https?:\/\//i.test(target)) {
+    if (targetLink.getAttribute('href') !== target) targetLink.setAttribute('href',target);
+  } else targetLink.removeAttribute('href');
   $('clock').hidden = true;
   $('password').hidden = !info.password;
   $('custom-message').hidden = !info.customMessage;
@@ -76,14 +112,23 @@ function render(info) {
       text('reason',msg('FileOpenReason'));
       text('hint',msg('ManualReopenHint'));
       break;
-    case 'blocked':
-      primary('');
+    case 'blocked': {
+      const recovering = info.bindings.some(binding => binding.recovery);
+      const canCountDown = info.recoveryGate && info.nextTime > info.time && !info.nextTimeIsLowerBound &&
+        !info.manualFirefoxGate && !/^file:/i.test(info.target);
+      primary('',canCountDown ? msg('ContinueIn',time((info.nextTime - info.time) / 1000)) : '');
       text('title',msg('BlockedTitle',name));
-      text('reason',info.nextTime == null ? msg('BlockedUnknown') :
-        msg(info.nextTimeIsLowerBound ? 'BlockedEarliest' : 'BlockedNext',date(info.nextTime)));
-      text('hint',[info.bindings.length > 1 ? msg('BlockedOverlap') : '',
-        info.filterMayDelayAccess ? msg('BlockedFilterCheck') : ''].filter(Boolean).join(' '));
+      const reason = info.nextTime != null ?
+        msg(info.nextTimeIsLowerBound ? 'BlockedEarliest' : 'BlockedNext',date(info.nextTime)) :
+        recovering ? msg('BreakHere') : msg('BlockedUnknown');
+      text('reason',reason);
+      text('hint',[
+        recovering && info.nextTime != null ? msg('BreakHere') : '',
+        info.recoveryGate && !recovering ? msg('BlockedElsewhere') : info.bindings.length > 1 ? msg('BlockedOverlap') : '',
+        info.filterMayDelayAccess ? msg('BlockedFilterCheck') : '',
+      ].filter(Boolean).join(' '));
       break;
+    }
     case 'click':
       text('title',msg(info.repeat ? 'BreakTitle' : 'EntryTitle',name));
       const gateNames = info.gateNames.join(' + ') || msg('EntryDelay');
@@ -109,14 +154,15 @@ function render(info) {
       $('clock').hidden = false;
       text('clock',time(info.waitSeconds));
       const afterWait = msg(!info.autoContinue ? 'WaitManualContinue' :
-        info.manualFirefoxGate || /^file:/i.test(info.target) ? 'WaitManualReopen' : 'WaitAutoContinue');
-      text('hint',`${msg(info.requireFocus ? 'WaitFocused' : 'WaitUnfocused')} ${afterWait} ${msg('WaitNoDebit')}`);
+        info.manualFirefoxGate || /^file:/i.test(info.target) ? 'WaitManualReopen' :
+          info.recoveryGate ? 'WaitManualContinue' : 'WaitAutoContinue');
+      text('hint',`${msg(info.requireFocus ? 'WaitFocused' : 'WaitUnfocused')} ${afterWait} ${msg(info.recoveryGate ? 'WaitingNoDebit' : 'WaitNoDebit')}`);
       break;
     case 'continue':
-      text('title',msg('WaitComplete'));
-      text('reason',info.waitReady ? msg('ContinueNamed',name) : msg('ContinuePreparing'));
-      text('hint',msg('ContinueRecheck'));
-      primary(info.waitReady ? 'continue' : '',msg('Continue'));
+      text('title',info.recoveryGate ? msg('ReadyTitle',name) : msg('WaitComplete'));
+      text('reason',!info.waitReady ? msg('ContinuePreparing') : info.recoveryGate ? msg('ReadyReason') : msg('ContinueNamed',name));
+      text('hint',info.recoveryGate ? '' : msg('ContinueRecheck'));
+      primary(info.waitReady ? 'continue' : '',info.recoveryGate ? msg('ContinueTo',name) : msg('Continue'));
       break;
     default:
       primary('');
@@ -124,36 +170,7 @@ function render(info) {
       text('reason',msg('Returning'));
       text('hint',msg('ReturnHint'));
   }
-  $('blocks').hidden = !info.bindings.length && !info.filterBindings.length;
-  text('blocks-title',msg(info.filterBindings.length ? 'Restrictions' : 'BlockReasons'));
-  $('bindings').replaceChildren(...info.bindings.map(binding => {
-    const li = document.createElement('li');
-    const reason = binding.nextTime == null
-      ? msg(binding.kind === 'block' ? 'AlwaysBlocked' : 'NoReset') : msg('Clears',date(binding.nextTime));
-    li.textContent = `${binding.name} — ${reason}`;
-    if (binding.filterFallback) li.append(` · ${msg('FilterFallback',binding.filterFallback)}`);
-    if (binding.kind === 'budget' && info.budgets.some(b => b.id === binding.id && b.method === 'regen' && b.balance === 0 && b.nextTime == null)) {
-      li.append(` · ${msg('EarnBack')}`);
-    }
-    return li;
-  }), ...info.filterBindings.map(binding => {
-    const li = document.createElement('li');
-    const effect = binding.muted ? msg('FilterMute',binding.filter) : binding.filter;
-    const availability = msg(info.filterCapabilityUnknown ? 'FilterUnknown' : 'FilterOnly');
-    const end = binding.nextTime == null ? msg('FilterNoEnd') : msg('FilterUntil',date(binding.nextTime));
-    li.textContent = `${binding.name} — ${effect} (${availability})${end}`;
-    return li;
-  }));
-  $('balances').hidden = !info.budgets.length;
-  $('budgets').replaceChildren(...info.budgets.map(budget => {
-    const row = document.createElement('div'), name = document.createElement('dt'), balance = document.createElement('dd');
-    name.textContent = budget.name + (budget.members.length > 1 ? ` · ${msg('BudgetShared')}` : '') +
-      (budget.active ? '' : ` · ${msg('BudgetInactive')}`);
-    const balanceKey = budget.method === 'rolling' && budget.balance === 0 && budget.nextTime === info.time ? 'BudgetReturning' : 'BudgetLeft';
-    balance.textContent = `${msg(balanceKey,time(budget.balance * 60))} · ${msg('BudgetSpent',time(budget.spent * 60))}`;
-    row.append(name,balance);
-    return row;
-  }));
+  renderRestrictions(info);
 }
 
 async function request(action = 'status', password) {
@@ -171,7 +188,8 @@ async function request(action = 'status', password) {
     text('notice',msg('CheckFailed'));
   } finally {
     busy = false;
-    for (const button of document.querySelectorAll('button')) button.disabled = false;
+    if (action !== 'status') for (const button of document.querySelectorAll('button'))
+      button.disabled = button.id === 'primary' && !primaryAction;
     if (pendingAction) {
       const next = pendingAction;
       pendingAction = null;

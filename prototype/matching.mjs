@@ -1,15 +1,15 @@
 import '../common.js';
 
 const {PARSE_URL, LEECHBLOCK_URL, getRegExpSites} = globalThis.LeechBlockLegacy;
-const classicRegexCache = new Map();
-function classicRegex(source, flags = 'i') {
+const regexCache = new Map();
+function cachedRegex(source, flags = 'i') {
   if (!source) return null;
   const key = `${flags}:${source}`;
-  if (!classicRegexCache.has(key)) {
-    if (classicRegexCache.size >= 2048) classicRegexCache.clear();
-    classicRegexCache.set(key, new RegExp(source, flags));
+  if (!regexCache.has(key)) {
+    if (regexCache.size >= 2048) regexCache.clear();
+    regexCache.set(key, new RegExp(source, flags));
   }
-  return classicRegexCache.get(key);
+  return regexCache.get(key);
 }
 
 // Reader View and View Source are matched against their underlying page.
@@ -42,7 +42,7 @@ function legacyPattern(site, pattern, url) {
   if (!legacyPatternCache.has(key)) {
     const expression = getRegExpSites(pattern, !!site.matchSubdomains).block;
     if (legacyPatternCache.size >= 2048) legacyPatternCache.clear();
-    legacyPatternCache.set(key, classicRegex(expression));
+    legacyPatternCache.set(key, cachedRegex(expression));
   }
   return !!legacyPatternCache.get(key)?.test(url);
 }
@@ -59,10 +59,10 @@ export function classicPageMatch(site, page, {ignoreKeywords=false,ignoreReferre
   const empty = {block:false,count:false,countOnly:false,keyword:null};
   if (typeof url !== 'string' || !/^(http|file|about|moz-extension)/i.test(url) || url === 'about:blank') return empty;
   const target = classicTarget(url, policy.ignoreHash);
-  const blockRE = classicRegex(policy.regexpBlock || policy.blockRE);
-  const allowRE = classicRegex(policy.regexpAllow || policy.allowRE);
-  const referRE = classicRegex(policy.referRE);
-  const keywordRE = classicRegex(policy.regexpKeyword || policy.keywordRE,'iu');
+  const blockRE = cachedRegex(policy.regexpBlock || policy.blockRE);
+  const allowRE = cachedRegex(policy.regexpAllow || policy.allowRE);
+  const referRE = cachedRegex(policy.referRE);
+  const keywordRE = cachedRegex(policy.regexpKeyword || policy.keywordRE,'iu');
   const blockedURL = !!blockRE?.test(target);
   const allowedURL = !!allowRE?.test(target);
   const referred = !!referRE && (referrerMatch ?? (!ignoreReferrer && referRE.test(page.referrer ?? '')));
@@ -125,27 +125,31 @@ function webURL(text) {
   } catch { return null; }
 }
 
-function matchesPattern(pattern, url) {
+function matchesPattern(pattern, url, matchSubdomains) {
   if (!url) return false;
   const parts = parsePattern(pattern);
   if (!parts) return false;
   const {scheme, host, port, path} = parts;
   if (scheme && scheme !== '*' && url.protocol !== `${scheme}:`) return false;
   if (port && Number(port) !== Number(url.port || (url.protocol === 'https:' ? 443 : 80))) return false;
-  // Unqualified domains include www by default, but not other subdomains.
   const hostname = url.hostname.toLowerCase();
   if (host !== '*') {
     if (host.includes('*')) {
       if (!new RegExp(`^(?:www\\.)?${globSource(host)}$`, 'i').test(hostname)) return false;
-    } else if (hostname.replace(/^www\./, '') !== host.replace(/^www\./, '')) return false;
+    } else {
+      // Treat www as optional. Expand only literal hosts, on a label boundary.
+      const domain = host.replace(/^www\./, '');
+      if (matchSubdomains ? hostname !== domain && !hostname.endsWith(`.${domain}`) :
+          hostname.replace(/^www\./, '') !== domain) return false;
+    }
   }
   if (!path) return true;
   const target = url.pathname + url.search + url.hash;
   return path.includes('*') ? new RegExp(`^${globSource(path)}`, 'i').test(target) : target.toLowerCase().startsWith(path.toLowerCase());
 }
 
-function regex(text) {
-  try { return new RegExp(text, 'i'); } catch { return null; }
+function regex(text, flags) {
+  try { return cachedRegex(text, flags); } catch { return null; }
 }
 
 const validKeyword = text => present(text) && /[\p{L}\p{N}]/u.test(text) && !/[\r\n]/.test(text);
@@ -175,18 +179,22 @@ export function matchesPage(site, page) {
   if (present(site.regexBlock) && !blockRE || present(site.regexAllow) && !allowRE) return false;
 
   // A custom regex replaces the generated regex for its respective list.
-  const pageMatches = pattern => legacy ? legacyPattern(site, pattern, url) : matchesPattern(pattern, url);
+  const matchSubdomains = site.matchSubdomains === true;
+  const pageMatches = pattern => legacy ? legacyPattern(site, pattern, url) : matchesPattern(pattern, url, matchSubdomains);
   const target = legacy ? url : url.href;
   if (allowRE ? allowRE.test(target) : some(site.exceptions, remote.remoteExceptions, pageMatches)) return false;
   const block = blockRE ? blockRE.test(target) : some(site.patterns, remote.remotePatterns, pageMatches);
   const referrer = legacy ? legacyTarget(site,page.referrer) : webURL(page.referrer);
   const refer = referrer && some(site.referrers, remote.remoteReferrers, pattern =>
-    legacy ? legacyPattern(site, pattern, referrer) : matchesPattern(pattern, referrer));
+    legacy ? legacyPattern(site, pattern, referrer) : matchesPattern(pattern, referrer, matchSubdomains));
   // Referrers can independently target a page, or exempt an otherwise targeted page.
   if (!(site.referrerMode === 'allow' ? block && !refer : block || refer)) return false;
-  if (!hasEntries(site.keywords, remote.remoteKeywords)) return true;
+  if (!site.regexKeyword && !hasEntries(site.keywords, remote.remoteKeywords)) return true;
+  const keywordRE = site.regexKeyword ? regex(site.regexKeyword, 'iu') : null;
+  if (site.regexKeyword && !keywordRE) return false;
   const text = (page.title || '') + (site.keywordScope === 'title' ? '' : `\n${page.text || ''}`);
-  const keyword = some(site.keywords, remote.remoteKeywords, value => matchesKeyword(value, text));
+  const keyword = keywordRE ? keywordRE.test(text) :
+    some(site.keywords, remote.remoteKeywords, value => matchesKeyword(value, text));
   return site.keywordMode === 'allow' ? !keyword : keyword;
 }
 
@@ -201,23 +209,26 @@ export function targetErrors(site) {
   const remote = activeSnapshot(site);
   const positiveTarget = present(site.regexBlock) || hasEntries(site.patterns, remote.remotePatterns) ||
       site.referrerMode !== 'allow' && hasEntries(site.referrers, remote.remoteReferrers);
-  if (!patternList(site.patterns) || !positiveTarget) errors.push('Enter at least one domain or HTTP(S) URL pattern (one per line, no spaces), a block regex, or a blocking referrer.');
-  if (!patternList(site.exceptions)) errors.push('Each exception must be a domain or HTTP(S) URL pattern (one per line, no spaces).');
+  if (!patternList(site.patterns) || !positiveTarget) errors.push('Provide a domain or HTTP(S) URL pattern, a block regular expression, or a blocking referrer. Use one pattern per line without spaces.');
+  if (!patternList(site.exceptions)) errors.push('Use domains or HTTP(S) URL patterns for exceptions, one per line without spaces.');
   if (Array.isArray(site.patterns) && new Set(site.patterns).size !== site.patterns.length) errors.push('Remove duplicate match patterns.');
-  for (const [field, name] of [['regexBlock', 'Block'], ['regexAllow', 'Allow']]) {
-    if (site[field] !== undefined && (typeof site[field] !== 'string' || present(site[field]) && !regex(site[field]))) errors.push(`${name} regular expression is invalid.`);
+  for (const [field, name] of [['regexBlock', 'block'], ['regexAllow', 'exception']]) {
+    if (site[field] !== undefined && (typeof site[field] !== 'string' || present(site[field]) && !regex(site[field]))) errors.push(`Enter a valid ${name} regular expression.`);
   }
-  if (!optionalList(site.keywords, keywordList)) errors.push('Enter one keyword or phrase per line, containing letters or numbers.');
-  if (!allowedValue(site.keywordMode, ['block', 'allow'])) errors.push('Choose whether matching keywords block or allow pages.');
-  if (!allowedValue(site.keywordScope, ['text', 'title'])) errors.push('Choose where to look for keywords.');
-  if (!optionalList(site.referrers, patternList)) errors.push('Each referrer must be a domain or HTTP(S) URL pattern (one per line, no spaces).');
-  if (!allowedValue(site.referrerMode, ['block', 'allow'])) errors.push('Choose whether matching referrers block or allow pages.');
+  if (site.regexKeyword !== undefined && (typeof site.regexKeyword !== 'string' ||
+      site.regexKeyword && !regex(site.regexKeyword, 'iu'))) errors.push('Enter a valid keyword regular expression.');
+  if (site.matchSubdomains !== undefined && typeof site.matchSubdomains !== 'boolean') errors.push('Select a subdomain matching option.');
+  if (!optionalList(site.keywords, keywordList)) errors.push('Enter one keyword or phrase per line. Include at least one letter or number per entry.');
+  if (!allowedValue(site.keywordMode, ['block', 'allow'])) errors.push('Select a keyword match action.');
+  if (!allowedValue(site.keywordScope, ['text', 'title'])) errors.push('Select a keyword scope.');
+  if (!optionalList(site.referrers, patternList)) errors.push('Use domains or HTTP(S) URL patterns for referrers, one per line without spaces.');
+  if (!allowedValue(site.referrerMode, ['block', 'allow'])) errors.push('Select a referrer match action.');
   if (site.remoteURL !== undefined && site.remoteURL !== '' && !remoteListURL(site.remoteURL)) errors.push('Enter an HTTPS or same-origin URL for the hosted list.');
   if (present(site.remoteURL) || site.remoteSnapshotURL !== undefined || remoteFields.some(field => site[field] !== undefined)) {
-    if (!present(site.remoteSnapshotURL) || site.remoteSnapshotURL !== site.remoteURL) errors.push('Load the hosted list from the selected URL, or clear its URL to remove it.');
+    if (!present(site.remoteSnapshotURL) || site.remoteSnapshotURL !== site.remoteURL) errors.push('Load the hosted list from this URL or clear the URL to remove the list.');
     else if (remoteFields.some(field => !optionalList(site[field], field === 'remoteKeywords' ? keywordList : patternList)) ||
         !remoteFields.some(field => list(site[field]).length) ||
-        remoteFields.reduce((count, field) => count + list(site[field]).length, 0) > MAX_REMOTE_ENTRIES) errors.push('The cached hosted list is invalid. Reload it.');
+        remoteFields.reduce((count, field) => count + list(site[field]).length, 0) > MAX_REMOTE_ENTRIES) errors.push('Refresh the hosted list to replace its invalid snapshot.');
   }
   return errors;
 }

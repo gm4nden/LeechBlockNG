@@ -1,3 +1,18 @@
+# Version 2.0.2 (private build)
+* Drag either edge of an editing window in Firefox to resize it. The row shows the new times and duration as you drag.
+* Two stacked countdowns fit in YouTube’s header with 3 pixels above and below, keeping the loading bar visible.
+* Add websites, restrictions and shared pools while settings are locked. Review them before saving; protected additions lock as soon as you save.
+* Choose a minimum uninterrupted break before earning time back. Count the whole break or only time after the minimum, or reset the full allowance after a break.
+* Low-time warnings no longer repeat when you pause and resume playback, change pages, reload or open another tab.
+* Choose Take a break on a countdown before your time runs out. See time earned on the break screen or in the toolbar popup after closing the tab or navigating away.
+* Watch your break and available time on the blocked page. Leave it open to keep earning time, then choose Continue when you’re ready to return.
+* Repeat interruptions now start a fresh interval after a break as long as the wait. Set a different minimum in seconds or choose Never reset to keep cumulative counting.
+* New entry delays and repeat interruptions restart the wait on focus loss by default. Existing settings stay unchanged.
+
+# Version 2.0.1 (private build)
+* Countdown timers keep their position when dragged, snapped to another preset or moved with the arrow keys, even while settings are locked.
+* Outside an editing window, use a saved restriction’s switch to turn it on immediately. The confirmation shows when you can turn it off again. Other draft changes stay unsaved.
+
 # Version 2.0.0 (private build)
 * Manage restrictions by website. Combine limits and waits, preview changes before saving, restore earlier settings from History, and schedule when settings can be edited.
 * Website restrictions and advanced block sets now use the same blocker. Classic backups and the advanced settings form remain supported. Updating an existing profile keeps its usage and active lockdowns; importing a settings file does not import usage.

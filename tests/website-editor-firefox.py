@@ -37,8 +37,13 @@ def fill(w, selector, value):
         field.send_keys(value)
 
 
-def preview(w, text):
+def transfers(w):
     nav(w, 'General settings')
+    w.button('Import & export')
+
+
+def preview(w, text):
+    transfers(w)
     fill(w, '.settings-transfer textarea', text)
     w.button('Review import')
     until(lambda: w.text('#dialog-title') == 'Review imported settings' and w.css('#confirm').is_displayed(), 'import review did not open')
@@ -47,6 +52,21 @@ def preview(w, text):
 def save(w, revision):
     w.click('#save')
     until(lambda: f'Saved version {revision}' in w.text('#notice'), 'draft was not saved')
+    return w.op('load')['workspace']['config']
+
+
+def review_additions(w, opening):
+    assert w.css('#save').is_enabled()
+    w.click('#save')
+    until(lambda: w.css('#confirm').is_displayed(), 'saving locked additions did not prompt for confirmation')
+    assert w.text('#dialog-accept') == 'Save additions'
+    assert opening in w.text('#dialog-body')
+
+
+def confirm_additions(w, revision):
+    w.click('#dialog-accept')
+    until(lambda: f'Saved version {revision}' in w.text('#notice') and not w.css('#draft-bar').is_displayed(),
+          'confirmed additions did not save and clear the draft')
     return w.op('load')['workspace']['config']
 
 
@@ -74,7 +94,7 @@ def advanced_preview(w):
     assert [item.text for item in website_group.find_elements(By.CSS_SELECTOR, '.navitem')] == ['Alpha']
     w.button('Short alternative')
     assert 'Advanced restriction' in w.text('#content')
-    assert 'Open classic advanced settings' in w.text('#content')
+    assert w.css('#advanced-setName').get_property('value') == 'Short alternative'
     assert not w.css('#domains').is_displayed(), 'runtime projection should not be editable as an everyday website'
 
     nav(w, 'Alpha')
@@ -151,7 +171,7 @@ def history_preview(w):
     w.click('#dialog-accept')
     nav(w,'Reader')
     w.button('Preview')
-    expected='5-second interruption wait'
+    expected='Repeat interruption: 5 s'
     until(lambda:expected in w.text('.preview-gate-title'),'History draft did not restore the pending break in Preview')
     w.click('[data-preview-control="snapshot-refresh"]')
     until(lambda:expected in w.text('.preview-gate-title'),'refresh lost the archived break')
@@ -178,7 +198,7 @@ def history_password(w):
     def keep_against_latest():
         until(lambda:'Another version was saved' in w.text('#draft-caption'),'concurrent save did not leave a draft conflict')
         w.click('#save')
-        w.button('Use this draft against the latest version')
+        w.button('Keep draft for latest version')
 
     with ThreadingHTTPServer(('127.0.0.1',0),helpers['Media']) as server:
         Thread(target=server.serve_forever,daemon=True).start()
@@ -220,7 +240,7 @@ def history_password(w):
             replacement='replacement-reading-password'
             fill(w,password,replacement)
             w.click('#dialog-accept')
-            until(lambda:'Comparison acknowledged' in w.text('#notice'),'replacement did not rebase the History draft')
+            until(lambda:'Draft retained for the latest version' in w.text('#notice'),'replacement did not rebase the History draft')
             assert w.op('status')['revision']==3
             config=save(w,4)
             assert next(r for r in config['rules'] if r['kind']=='budget')['amount']==37
@@ -253,7 +273,7 @@ def history_password(w):
             until(lambda:w.text('#dialog-title')=='Review retained import' and w.css('#confirm').is_displayed(),
                   'replacement did not reach the retained import comparison')
             w.click('#dialog-accept')
-            until(lambda:'Your edits were kept' in w.text('#notice'),'protected import was not re-approved')
+            until(lambda:'Draft edits retained' in w.text('#notice'),'protected import was not re-approved')
             config=save(w,6)
             assert next(r for r in config['rules'] if r['kind']=='budget')['amount']==42
             assert config['legacy']['options']['passwordSetSpec2']=='replacement-import-password'
@@ -301,7 +321,7 @@ def history_password(w):
             until(lambda:w.op('classic-read')['base']==9,'override password was not saved from Advanced options')
             w.b.go_back()
             keep_against_latest()
-            until(lambda:'Comparison acknowledged' in w.text('#notice'),'configured password did not rebase the restore')
+            until(lambda:'Draft retained for the latest version' in w.text('#notice'),'configured password did not rebase the restore')
             config=save(w,10)
             assert next(r for r in config['rules'] if r['kind']=='budget')['amount']==43
             assert config['legacy']['options']['orp']=='new-override-password'
@@ -445,7 +465,7 @@ def editor_cases(w):
     until(lambda: 'Re-entry wait' in w.text('#notice'), 'blank independent wait was accepted as a link')
     assert w.op('load')['workspace']['revision']==6
     w.b.navigate(w.root+'website/settings.html')
-    until(lambda: 'Recovered your unsaved draft' in w.text('#notice'), 'blank draft did not survive reload')
+    until(lambda: 'Unsaved draft recovered' in w.text('#notice'), 'blank draft did not survive reload')
     open_wait()
     assert w.css('[data-editor-key="editor-repeat-inherit-independent"]').is_selected()
     assert w.css(wait_field).get_property('value')==''
@@ -455,89 +475,492 @@ def editor_cases(w):
     print('PASS blank independent wait stays invalid across draft reload; a real duration saves independently.', flush=True)
 
 
+def locked_additions(w):
+    w.settings()
+
+    def setup(config):
+        config['sites'] = [dict(id='reading', name='Reading', basis='focused',
+                                patterns=['reading.example'], exceptions=[])]
+        config['rules'] = [dict(id='existing', name='Existing allowance', kind='budget', members=['reading'],
+                                enabled=True, schedule=ALL, method='fixed', amount=30, period=120,
+                                offset=0, rollover=False)]
+        config['protection'] = dict(enabled=True, surfaces=['sites', 'groups'], windows=[
+            dict(days=list(range(7)), start='10:00', end='10:06'),
+            dict(days=list(range(7)), start='10:10', end='11:00'),
+        ])
+
+    baseline = w.commit(setup)['workspace']
+    revision, before = baseline['revision'], baseline['config']
+    w.clock(CLOCK.replace(minute=6))
+    until(lambda: 'Reading' in w.text('#sidebar') and 'Locked' in w.text('#window-status'),
+          'website fixture did not enter the scheduled lock')
+
+    # A valid addition alone is not permission to bypass the reviewed save.
+    bare = dict(id='bare', name='Bare commit', basis='focused', patterns=['bare.example'], exceptions=[])
+    try:
+        w.op('commit', base=revision, draft=dict(before, sites=[*before['sites'], bare]))
+    except ValueError as error:
+        assert 'lock' in str(error).lower()
+    else:
+        raise AssertionError('A bare additions commit succeeded during the lock')
+    assert w.op('load')['workspace'] == baseline
+
+    w.button('+ Add website')
+    fill(w, '#dialog-body input[required]', 'Journal')
+    fill(w, '#dialog-body input[placeholder="example.org"]', 'journal.example')
+    w.click('#dialog-accept')
+    until(lambda: w.text('#view-title') == 'Journal', 'locked website creation did not stage a draft')
+
+    assert w.text('#domains').startswith('Edit domains')
+    w.click('#domains')
+    domains, exceptions = w.b.find_elements(By.CSS_SELECTOR, '#dialog-body textarea[data-domain-field]')
+    domains.send_keys(Keys.END, Keys.ENTER, 'archive.journal.example')
+    exceptions.send_keys('journal.example/work/*')
+    w.click('#dialog-accept')
+    until(lambda: w.text('#domains') == 'Edit domains (2)', 'domain edits to the new website were not applied')
+    w.button('Set a time limit')
+    budget = '[data-editor-key$="-amount"]'
+    fill(w, budget, '22')
+    journal_tracking = '[data-editor-key$="-basis-open"]'
+    w.click('[data-editor-detail$="-tracking"] > summary')
+    w.click(journal_tracking)
+
+    nav(w, 'Reading')
+    w.click('[data-editor-detail="reading-add-picker"] > summary')
+    w.click('[data-editor-key="reading-add-entry"]')
+    delay = '[data-editor-key$="-seconds"]'
+    fill(w, delay, '45')
+    delay_switch = f'.ed-rule:has({delay}) .ed-rule-switch input'
+    w.click(delay_switch)
+    assert not w.css('#confirm').is_displayed() and not w.css(delay_switch).is_selected()
+    w.click(delay_switch)
+    assert not w.css('#confirm').is_displayed() and w.css(delay_switch).is_selected()
+    assert not w.css('[data-editor-key="existing-amount"]').is_enabled()
+    assert not w.css('[data-editor-key="existing-enabled"]').is_enabled()
+    assert not w.css('[data-editor-key="reading-basis-open"]').is_enabled()
+    assert w.text('#domains').startswith('View domains')
+    w.click('#domains')
+    assert w.css('#dialog-body textarea[data-domain-field]').get_property('readOnly')
+    assert not w.css('#dialog-accept').is_displayed()
+    w.click('#confirm [value=cancel]')
+    until(lambda: not w.css('#confirm').is_displayed(), 'saved domain viewer did not close')
+
+    review_additions(w, '10:10')
+    w.shot('locked-additions')
+    assert w.op('load')['workspace'] == baseline, 'opening the warning saved changes'
+    w.click('#confirm [value=cancel]')
+    until(lambda: not w.css('#confirm').is_displayed() and w.css('#save').is_enabled(),
+          'cancel did not return to the unsaved additions')
+    assert w.op('load')['workspace'] == baseline, 'canceling the warning changed saved settings'
+    assert w.css(delay).get_property('value') == '45'
+    nav(w, 'Journal')
+    assert w.css(budget).get_property('value') == '22'
+    assert w.css(journal_tracking).is_selected() and w.text('#domains') == 'Edit domains (2)'
+
+    review_additions(w, '10:10')
+    config = confirm_additions(w, revision+1)
+    journal = next(s for s in config['sites'] if s['name'] == 'Journal')
+    assert journal['patterns'] == ['journal.example', 'archive.journal.example']
+    assert journal['exceptions'] == ['journal.example/work/*'] and journal['basis'] == 'open'
+    limit = next(r for r in config['rules'] if r['members'] == [journal['id']])
+    entry = next(r for r in config['rules'] if r['members'] == ['reading'] and r['kind'] == 'entry')
+    assert limit['kind'] == 'budget' and limit['amount'] == 22 and limit['enabled']
+    assert entry['seconds'] == 45 and entry['enabled']
+    assert dict(config,
+                sites=[s for s in config['sites'] if s['id'] != journal['id']],
+                rules=[r for r in config['rules'] if r['id'] not in (limit['id'], entry['id'])]) == before
+    assert not w.css(budget).is_enabled() and not w.css(journal_tracking).is_enabled()
+    assert w.text('#domains').startswith('View domains')
+    nav(w, 'Reading')
+    assert not w.css(delay).is_enabled()
+
+    w.clock(CLOCK.replace(minute=10))
+    until(lambda: 'Editing open' in w.text('#window-status') and w.css(delay).is_enabled(),
+          'saved addition did not become editable at the next opening')
+    print('PASS locked website and restriction drafts require a reviewed save; cancel retains edits and saving locks the additions.', flush=True)
+
+
+def locked_enable(w):
+    w.settings()
+    budget = dict(method='fixed', amount=30, period=120, offset=0, rollover=False)
+    wait = dict(autoStart=False, requireFocus=False, autoContinue=True)
+    targets = [
+        dict(id='hours', name='Reading hours', kind='block', members=['reading']),
+        dict(id='limit', name='Reading limit', kind='budget', members=['reading'], **budget),
+        dict(id='entry', name='Reading delay', kind='entry', members=['reading'], seconds=30, **wait),
+        dict(id='break', name='Reading break', kind='repeat', members=['reading'], interval=10, waitSeconds=30, **wait),
+        dict(id='pool', name='Shared allowance', kind='budget', members=['reading', 'research'], **budget),
+    ]
+
+    def setup(config):
+        config['sites'] = [
+            dict(id=site, name=site.title(), basis='open', patterns=[f'{site}.example'], exceptions=[])
+            for site in ('reading', 'research')
+        ]
+        config['rules'] = [dict(enabled=False, schedule=ALL, **rule) for rule in targets]
+        config['rules'].append(dict(id='existing', name='Existing allowance', kind='budget', members=['reading'],
+                                    enabled=True, schedule=ALL, **budget))
+        config['protection'] = dict(enabled=True, surfaces=['sites', 'groups'], windows=[
+            dict(days=list(range(7)), start='10:00', end='10:06'),
+            dict(days=list(range(7)), start='10:10', end='11:00'),
+        ])
+
+    def key(id, field='enabled'):
+        return f'[data-editor-key="{id}-{field}"]'
+
+    def review(rule, *, keyboard=False):
+        switch = w.css(key(rule['id']))
+        assert switch.is_enabled() and not switch.is_selected(), rule['name']
+        if keyboard:
+            switch.send_keys(Keys.SPACE)
+        else:
+            switch.click()
+        until(lambda: w.css('#confirm').is_displayed(), f'{rule["name"]} did not prompt for confirmation')
+        assert rule['name'] in w.text('#dialog-title')
+        assert '10:10' in w.text('#dialog-body')
+        assert w.text('#dialog-accept') == 'Turn on'
+
+    baseline = w.commit(setup)['workspace']
+    revision, expected = baseline['revision'], baseline['config']
+    saved_rules = {rule['id']: rule for rule in expected['rules']}
+    until(lambda: 'Reading' in w.text('#sidebar') and 'Editing open' in w.text('#window-status'),
+          'locked-switch fixture did not load during the editing window')
+    nav(w, 'Reading')
+    amount = key('existing', 'amount')
+    fill(w, amount, '35')
+    w.click(key('existing'))  # Draft Off, but the saved rule is already On.
+    assert not w.css('#confirm').is_displayed() and not w.css(key('existing')).is_selected()
+
+    w.clock(CLOCK.replace(minute=6))
+    until(lambda: 'Locked' in w.text('#window-status'), 'editing window did not close')
+    assert not w.css(key('existing')).is_enabled(), 'a saved On rule became eligible from a draft Off edit'
+    assert not w.css(amount).is_enabled() and not w.css(key('limit', 'amount')).is_enabled()
+    assert not w.css('#save').is_enabled()
+    w.click('[data-editor-detail="reading-add-picker"] > summary')
+    assert w.css(key('reading', 'add-budget')).is_enabled()
+
+    review(targets[0], keyboard=True)
+    assert w.op('load')['workspace'] == baseline, 'opening the confirmation changed saved settings'
+    w.click('#confirm [value=cancel]')
+    until(lambda: not w.css('#confirm').is_displayed(), 'turn-on confirmation did not cancel')
+    assert w.op('load')['workspace'] == baseline, 'canceling changed saved settings'
+    assert not w.css(key('hours')).is_selected() and w.css(amount).get_property('value') == '35'
+
+    for rule in targets:
+        id = rule['id']
+        if id == 'pool':
+            nav(w, rule['name'])
+            assert not w.css(key(id, 'member-reading')).is_enabled()
+            assert not w.css(key(id, 'amount')).is_enabled()
+        review(rule)
+        w.click('#dialog-accept')
+        revision += 1
+        saved_rules[id]['enabled'] = True
+        until(lambda: w.op('status')['revision'] == revision, f'{rule["name"]} did not save immediately')
+        assert w.op('load')['workspace']['config'] == expected, f'turning on {rule["name"]} saved other changes'
+        until(lambda: w.css(key(id)).is_selected() and not w.css(key(id)).is_enabled(),
+              f'{rule["name"]} did not stay On and locked')
+
+    w.clock(CLOCK.replace(minute=10))
+    until(lambda: 'Editing open' in w.text('#window-status'), 'editing window did not reopen')
+    assert w.css(key('pool')).is_enabled()
+    nav(w, 'Reading')
+    assert w.css(amount).get_property('value') == '35' and not w.css(key('existing')).is_selected()
+    assert w.css(key('hours')).is_enabled()
+    w.click(key('hours'))
+    assert not w.css('#confirm').is_displayed() and not w.css(key('hours')).is_selected()
+    assert w.op('status')['revision'] == revision, 'the unlocked switch saved without review'
+    saved_rules['hours']['enabled'] = False
+    saved_rules['existing'].update(amount=35, enabled=False)
+    assert save(w, revision+1) == expected
+    print('PASS locked switches confirm and save only the selected rule; other controls stay locked and draft edits survive.', flush=True)
+
+
+def locked_timers(w):
+    w.settings()
+
+    def setup(config):
+        config['sites'] = [dict(id='reading', name='Reading', patterns=['127.0.0.1'], exceptions=[], basis='open')]
+        config['rules'] = [
+            dict(id=id, name=name, kind='budget', enabled=True, members=['reading'], schedule=ALL,
+                 method='fixed', amount=amount, period=1440, offset=0, rollover=False,
+                 timer=dict(id=f'{id}-countdown', visible=True, label=True, size='3',
+                            anchor=anchor, offsetX=x, offsetY=y))
+            for id, name, amount, anchor, x, y in [
+                ('allowance', 'YouTube · Daily limit', 178, '0', '2', '0'),
+                ('playback', 'YouTube · Playback break', 13, '0', '2', '0'),
+                ('neighbor', 'Nearby timer', 45, '3', '80', '0'),
+            ]
+        ]
+        config['protection'] = dict(enabled=True, surfaces=['sites', 'groups'], windows=[
+            dict(days=list(range(7)), start='10:00', end='10:06'),
+        ])
+
+    expected = w.commit(setup)['workspace']['config']
+    w.clock(CLOCK.replace(minute=6))
+    until(lambda: 'Locked' in w.text('#window-status'), 'editing window did not close')
+    nav(w, 'Reading')
+    assert not w.css('[data-editor-key="allowance-amount"]').is_enabled()
+
+    target = '.leechblock-timer-handle[aria-label="Move YouTube · Daily limit"]'
+    playback = '.leechblock-timer-handle[aria-label="Move YouTube · Playback break"]'
+    peer = '.leechblock-timer-handle[aria-label="Move Nearby timer"]'
+
+    def bounds(selector):
+        return w.b.execute_script('''
+          const row = document.querySelector(arguments[0])?.closest('.leechblock-timer-row');
+          const r = row?.getBoundingClientRect();
+          return r?.width && r.height ? [r.left, r.top, r.width, r.height] : null;
+        ''', script_args=[selector])
+
+    def near(actual, expected):
+        return all(abs(a-b) < 1 for a,b in zip(actual, expected))
+
+    def at(selector, point):
+        rect = bounds(selector)
+        return rect and near(rect[:2], point)
+
+    def drag_to(x, y):
+        left, top, _, _ = bounds(target)
+        mouse = w.b.actions.sequence('pointer', 'countdown-mouse', pointer_params={'pointerType': 'mouse'})
+        mouse.pointer_move(0, 0, origin=w.css(target)).pointer_down().pointer_move(
+            round(x-left), round(y-top), duration=180, origin='pointer').pointer_up().perform()
+
+    def verify_move(anchor, offsets, point):
+        w.edit()
+
+        def saved_config():
+            config = w.op('load')['workspace']['config']
+            timer = config['rules'][0]['timer']
+            if timer['anchor'] == anchor and near((float(timer['offsetX']), float(timer['offsetY'])), offsets):
+                return config
+
+        config = until(saved_config, f'locked countdown did not save preset {anchor} with offsets {offsets}', timeout=5)
+        expected['rules'][0]['timer'].update({key: config['rules'][0]['timer'][key]
+                                              for key in ('anchor', 'offsetX', 'offsetY')})
+        assert config == expected, 'a countdown gesture changed other saved settings'
+        assert 'Locked' in w.text('#window-status')
+        w.b.switch_to_window(article)
+        assert at(target, point), f'dropped countdown did not stay at {point}'
+        assert at(peer, peer_point), 'moving one countdown displaced its neighbor'
+        w.b.refresh()
+        until(lambda: at(target, point) and at(peer, peer_point),
+              f'reloading did not restore both countdown positions after moving to {point}')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), helpers['Media']) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            article = w.tab(f'http://127.0.0.1:{server.server_port}/timer-header')
+            strip_bottom, header_bottom = w.b.execute_script('return ["#loading","header"].map(s => document.querySelector(s).getBoundingClientRect().bottom)')
+            until(lambda: bounds(target) and bounds(playback) and bounds(peer), 'countdowns did not appear')
+            _, top, _, height = bounds(target)
+            _, second_top, _, second_height = bounds(playback)
+            assert top >= strip_bottom, 'a saved zero offset must clear the loading strip'
+            assert top + height == second_top, 'stacked countdowns must touch without overlapping'
+            assert top == header_bottom - (second_top + second_height) == 3, 'expected 3px above and below the stack'
+            w.shot('stacked-countdowns')
+            print(f'PASS two extra-large countdowns leave {top}px above and below in a {header_bottom}px header.', flush=True)
+            peer_left, peer_top, _, peer_height = bounds(peer)
+            peer_point = (peer_left, peer_top)
+            vw, vh = w.b.execute_script('return [visualViewport.width, visualViewport.height]')
+
+            free = (round(vw/3), round(vh/3))
+            drag_to(*free)
+            verify_move('0', free, free)
+
+            drag_to(free[0], 0)
+            verify_move('0', (free[0], top), (free[0], top))
+            w.css(target).send_keys(Keys.ARROW_UP)
+            assert bounds(target)[1] == top, 'a nudge crossed the top inset'
+
+            left, _, width, _ = bounds(playback)
+            beside = (left + width, top)
+            drag_to(beside[0] + 6, 0)
+            verify_move('0', beside, beside)
+            assert bounds(playback)[1] == top, 'snapping displaced the saved countdown'
+            w.shot('countdowns-below-strip')
+
+            _, _, width, height = bounds(target)
+            right, bottom = vw-width-2, vh-height-2
+            drag_to(right-6, bottom)  # Drop near, rather than on, the bottom-right preset.
+            verify_move('8', (-2, -2), (right, bottom))
+
+            w.css(target).send_keys(Keys.ARROW_LEFT)
+            verify_move('8', (-3, -2), (right-1, bottom))
+
+            peer_bottom = peer_top+peer_height
+            drag_to(peer_left, peer_bottom+6)
+            verify_move('3', (peer_left, peer_bottom-(vh-height)/2), (peer_left, peer_bottom))
+        finally:
+            server.shutdown()
+    print('PASS locked countdowns can move, snap and nudge; reload preserves the moved countdown without changing its neighbor.', flush=True)
+
+
+def editing_times(w):
+    w.settings()
+    original = ('10:00', '10:25')
+    resized = ('09:45', '10:10')
+    window = dict(days=list(range(7)), start=original[0], end=original[1])
+    duration = '.planner-duration'
+
+    def setup(config):
+        config['protection'] = dict(enabled=True, surfaces=['protection'], windows=[window])
+
+    def times():
+        return tuple(w.css(f'[data-time={edge}]').get_property('value') for edge in ('start', 'end'))
+
+    def mouse():
+        return w.b.actions.sequence('pointer', 'editing-time-mouse', pointer_params={'pointerType': 'mouse'})
+
+    def hold(edge, minutes):
+        # Grab just inside the visible bar's edge, even when the grip is hidden by protection.
+        x, y, width = w.b.execute_script('''
+          const bar = arguments[0].getBoundingClientRect();
+          const ruler = arguments[1].getBoundingClientRect();
+          return [arguments[2] === 'start' ? bar.left + 2 : bar.right - 2,
+                  bar.top + bar.height / 2, ruler.width];
+        ''', script_args=[w.css('.interval-bar'), w.css('#schedule-track'), edge])
+        mouse().pointer_move(round(x), round(y)).pointer_down().pointer_move(
+            round(width * minutes / 1440), 0, duration=180, origin='pointer').perform()
+
+    revision = w.commit(setup)['workspace']['revision']
+    nav(w, 'Protection')
+    until(lambda: times() == original and 'Editing open' in w.text('#window-status'),
+          'saved editing window did not load unlocked')
+    original_summary = w.text(duration)
+
+    hold('end', 15)
+    assert '10:00–10:40 · 40 min' in w.text(duration)
+    w.b.actions.sequence('key', 'editing-time-keys').key_down(Keys.ESCAPE).key_up(Keys.ESCAPE).perform()
+    assert w.text(duration) == original_summary
+    mouse().pointer_up().perform()
+    assert times() == original and w.text(duration) == original_summary
+    assert not w.css('#draft-bar').is_displayed()
+
+    current = original
+    for edge, expected, minutes in [('start', ('09:45', '10:25'), 40), ('end', resized, 25)]:
+        hold(edge, -15)
+        live_summary = w.text(duration)
+        assert f'{expected[0]}–{expected[1]} · {minutes} min' in live_summary, live_summary
+        assert times() == current
+        if edge == 'start':
+            w.shot('editing-time-drag')
+        mouse().pointer_up().perform()
+        assert times() == expected
+        current = expected
+
+    w.click('#save')
+    until(lambda: w.css('#confirm').is_displayed(), 'editing window save did not open its review')
+    w.click('#dialog-accept')
+    until(lambda: f'Saved version {revision+1}' in w.text('#notice'), 'resized editing window did not save')
+    expected_windows = [dict(window, start=resized[0], end=resized[1])]
+    assert w.op('load')['workspace']['config']['protection']['windows'] == expected_windows
+
+    w.b.refresh()
+    nav(w, 'Protection')
+    until(lambda: times() == resized, 'reload did not restore the resized editing window')
+    w.reach(CLOCK.replace(minute=10))
+    until(lambda: 'Locked' in w.text('#window-status') and not w.css('[data-time=start]').is_enabled(),
+          'Protection did not lock at the new closing time')
+    locked_summary = w.text(duration)
+    for edge, minutes in [('start', -15), ('end', 15)]:
+        hold(edge, minutes)
+        assert w.text(duration) == locked_summary
+        mouse().pointer_up().perform()
+        assert times() == resized and w.text(duration) == locked_summary
+    assert not w.css('#draft-bar').is_displayed()
+    assert w.op('load')['workspace']['revision'] == revision+1
+    print('PASS editing window edges preview, cancel, save and reload while unlocked, and do not resize when locked.', flush=True)
+
+
 def creation_windows(w):
     w.settings()
-    start = CLOCK
-    days = list(range(7))
-    windows = [dict(days=days, start='10:00', end='10:06'), dict(days=days, start='10:10', end='11:00')]
     name = '#dialog-body input[required]'
     pattern = '#dialog-body input[placeholder="example.org"]'
     member = '#dialog-body input[value="reading"]'
 
-    def configure(surface):
-        w.clock(start)
-
-        def setup(config):
-            if not any(site['id']=='reading' for site in config['sites']):
-                config['sites'].append(dict(id='reading', name='Reading', basis='focused', patterns=['reading.example'], exceptions=[]))
-            config['protection'] = dict(enabled=True, surfaces=[surface], windows=windows)
-
-        revision = w.commit(setup)['workspace']['revision']
-        until(lambda: 'Loaded the latest settings' in w.text('#notice'), 'editing window setup did not load')
-        return revision
+    def setup(config):
+        config['sites'] = [
+            dict(id=site, name=site.title(), basis='focused', patterns=[f'{site}.example'], exceptions=[])
+            for site in ('reading', 'research', 'reference')
+        ]
+        config['rules'] = [dict(id='existing-pool', name='Existing pool', kind='budget',
+                                members=['reading', 'reference'], shared=True, enabled=True, schedule=ALL,
+                                method='fixed', amount=30, period=120, offset=0, rollover=False)]
+        config['protection'] = dict(enabled=True, surfaces=['sites', 'groups', 'general'], windows=[
+            dict(days=list(range(7)), start='10:00', end='10:06'),
+            dict(days=list(range(7)), start='10:10', end='11:00'),
+        ])
 
     def open_dialog(action, title):
         w.button(action)
-        assert w.css('#confirm').is_displayed() and w.text('#dialog-title')==title
+        assert w.css('#confirm').is_displayed() and w.text('#dialog-title') == title
 
     def move(hour, minute, label, *, next_day=False):
-        w.clock((start+timedelta(days=next_day)).replace(hour=hour, minute=minute))
+        w.clock((CLOCK+timedelta(days=next_day)).replace(hour=hour, minute=minute))
         until(lambda: label in w.text('#window-status'), f'editing window did not become {label}')
 
-    for surface, action, title, prefix in [
-        ('sites', '+ Add website', 'Add a website', 'New website'),
-        ('groups', '+ Add pool', 'Add a shared allowance', 'New pool'),
-    ]:
-        for protected in ('general', surface):
-            revision = configure(protected)
-            open_dialog(action, title)
-            w.css(name).send_keys(prefix)
-            if surface=='sites':
-                fill(w, pattern, f'{protected}.example')
-            else:
-                w.click(member)
+    baseline = w.commit(setup)['workspace']
+    revision = baseline['revision']
+    until(lambda: 'Existing pool' in w.text('#sidebar') and 'Editing open' in w.text('#window-status'),
+          'creation fixture did not load during the editing window')
 
-            def assert_pending():
-                assert w.css('#confirm').is_displayed(), f'{title} closed at the editing boundary'
-                assert w.css(name).get_property('value')==prefix
-                if surface=='sites':
-                    assert w.css(pattern).get_property('value')==f'{protected}.example'
-                else:
-                    assert w.css(member).is_selected()
-                assert not w.css('#draft-bar').is_displayed(), 'creating an item without confirmation changed the draft'
-
-            move(10, 6, 'Locked')
-            assert_pending()
-            if protected==surface:
-                assert not w.css('#dialog-accept').is_enabled()
-                assert 'protected now' in w.text('#dialog-body .field-error')
-                move(10, 10, 'Editing open')
-                assert_pending()
-            assert w.css('#dialog-accept').is_enabled()
-            w.css(name).send_keys(Keys.END, ' '+protected)
-            w.click('#dialog-accept')
-            finished = f'{prefix} {protected}'
-            until(lambda: w.text('#view-title')==finished, 'creation inputs were not applied to the draft')
-            assert w.op('status')['revision']==revision, 'creating an item saved without review'
-            if protected==surface:
-                move(11, 0, 'Locked')
-                assert not w.css('#save').is_enabled()
-                move(10, 10, 'Editing open', next_day=True)
-            config = save(w, revision+1)
-            if surface=='sites':
-                assert next(s for s in config['sites'] if s['name']==finished)['patterns']==[f'{protected}.example']
-            else:
-                assert next(r for r in config['rules'] if r['name']==finished)['members']==['reading']
-            start += timedelta(days=2)
-
-    revision = configure('general')
-    nav(w, 'General settings')
-    open_dialog('Upload saved settings', 'Upload saved settings to browser sync?')
+    open_dialog('+ Add website', 'Add a website')
+    fill(w, name, 'New website')
+    fill(w, pattern, 'new.example')
     move(10, 6, 'Locked')
+    assert w.css('#confirm').is_displayed() and w.css('#dialog-accept').is_enabled()
+    assert w.css(name).get_property('value') == 'New website'
+    assert w.css(pattern).get_property('value') == 'new.example'
+    assert not w.css('#draft-bar').is_displayed()
+    fill(w, pattern, 'final.example')
+    w.click('#dialog-accept')
+    until(lambda: w.text('#view-title') == 'New website', 'website creation could not apply after the closing boundary')
+
+    open_dialog('+ Add pool', 'Add a shared allowance')
+    w.click('#confirm [value=cancel]')
+    until(lambda: not w.css('#confirm').is_displayed(), 'pool form opened during the lock did not cancel')
+
+    move(10, 10, 'Editing open')
+    open_dialog('+ Add pool', 'Add a shared allowance')
+    fill(w, name, 'New pool')
+    w.click(member)
+    move(11, 0, 'Locked')
+    assert w.css('#confirm').is_displayed() and w.css('#dialog-accept').is_enabled()
+    assert w.css(name).get_property('value') == 'New pool' and w.css(member).is_selected()
+    w.click('#dialog-body input[value="research"]')
+    w.click('#dialog-accept')
+    until(lambda: w.text('#view-title') == 'New pool', 'pool creation could not apply after the closing boundary')
+
+    w.click('[data-editor-detail$="-scope"] > summary')
+    w.click('[data-editor-key$="-member-reference"]')
+    pool_amount = '[data-editor-key$="-amount"]'
+    fill(w, pool_amount, '60')
+    nav(w, 'Existing pool')
+    assert not w.css('[data-editor-key="existing-pool-member-research"]').is_enabled()
+    assert not w.css(pool_amount).is_enabled()
+    assert w.op('load')['workspace'] == baseline, 'creation or configuring a draft saved without review'
+
+    nav(w, 'New pool')
+    review_additions(w, '10:00')
+    revision += 1
+    config = confirm_additions(w, revision)
+    assert next(s for s in config['sites'] if s['name'] == 'New website')['patterns'] == ['final.example']
+    pool = next(r for r in config['rules'] if r['name'] == 'New pool')
+    assert pool['shared'] and pool['amount'] == 60
+    assert set(pool['members']) == {'reading', 'research', 'reference'}
+    assert [r for r in config['rules'] if r['id'] != pool['id']] == baseline['config']['rules']
+    assert not w.css(pool_amount).is_enabled()
+    assert not w.css('[data-editor-key$="-member-reference"]').is_enabled()
+
+    move(10, 0, 'Editing open', next_day=True)
+    transfers(w)
+    open_dialog('Upload saved settings', 'Upload saved settings to browser sync?')
+    move(10, 6, 'Locked', next_day=True)
     assert not w.css('#confirm').is_displayed(), 'stale sync approval was retained'
     assert w.op('status')['revision']==revision
 
-    move(10, 10, 'Editing open')
+    move(10, 10, 'Editing open', next_day=True)
     open_dialog('+ Add pool', 'Add a shared allowance')
     fill(w, name, 'Pending selection')
     w.click(member)
@@ -554,7 +977,7 @@ def creation_windows(w):
     w.commit(lambda c: c['protection'].update(accessMode='code'))
     until(lambda: w.text('#view-title')=='Settings locked' and not w.css('#confirm').is_displayed()
           and not w.b.find_elements(By.CSS_SELECTOR, '#dialog-body input'), 'access lock did not clear the open editor')
-    print('PASS creation inputs survive editing windows without committing, and stale approvals and protected settings stay unavailable.', flush=True)
+    print('PASS website and pool forms remain editable through closing boundaries; reviewed additions lock when saved and stale approvals stay unavailable.', flush=True)
 
 
 def classic_after_website_import(w):
@@ -694,7 +1117,7 @@ def import_draft_cases(w):
     w.b.switch_to_window(primary)
     until(lambda:'Another version was saved' in w.text('#draft-caption'), 'import conflict not displayed')
     w.click('#save')
-    w.button('Use this draft against the latest version')
+    w.button('Keep draft for latest version')
     until(lambda:w.text('#dialog-title')=='Review retained import' and w.css('#confirm').is_displayed(), 'retained import not offered for explicit review')
     assert 'Beta' in w.text('#dialog-body')
     w.click('#confirm [value=cancel]')
@@ -704,14 +1127,14 @@ def import_draft_cases(w):
     assert w.op('load')['workspace']['revision']==2
     w.b.navigate('about:blank')  # Forget the background plan, but keep this tab's edited draft.
     w.settings()
-    until(lambda:'Recovered your unsaved draft' in w.text('#notice'), 'retained import did not survive reload')
+    until(lambda:'Unsaved draft recovered' in w.text('#notice'), 'retained import did not survive reload')
     nav(w, 'Beta')
     assert w.css(amount).get_property('value')=='37'
     w.click('#save')
-    w.button('Use this draft against the latest version')
+    w.button('Keep draft for latest version')
     until(lambda:w.text('#dialog-title')=='Review retained import' and w.css('#confirm').is_displayed(), 'retained import could not reopen')
     w.click('#dialog-accept')
-    until(lambda:'Your edits were kept' in w.text('#notice'), 'import comparison not acknowledged')
+    until(lambda:'Draft edits retained' in w.text('#notice'), 'import comparison not acknowledged')
     nav(w, 'Beta')
     assert w.css(amount).get_property('value')=='37'
     config = save(w, 3)
@@ -848,9 +1271,9 @@ def challenge_cases(w):
         choose_mode('none')
         assert label in w.text('#protection-access > summary')
         assert w.css('#settings-access-mode option[value="none"]').get_property('textContent')==label
-        assert 'General → Access Control' in w.text('#protection-access fieldset')
+        assert 'Protection → Advanced access' in w.text('#protection-access fieldset')
         revision = review_challenge(label)
-        assert 'General → Access Control' in w.text('#dialog-body')
+        assert 'Protection → Advanced access' in w.text('#dialog-body')
         return revision
 
     apply_classic(oa='2', accessCodeImage=True)
@@ -922,7 +1345,7 @@ def challenge_cases(w):
     w.button('Review retained import')
     until(lambda:w.text('#dialog-title')=='Review retained import' and w.css('#confirm').is_displayed(), 'unlock did not require import re-review')
     w.click('#dialog-accept')
-    until(lambda:'Your edits were kept' in w.text('#notice'), 'retained import not reapproved after unlock')
+    until(lambda:'Draft edits retained' in w.text('#notice'), 'retained import not reapproved after unlock')
     config = save(w, revision+1)
     assert config['legacy']['options']['sites1']=='beta.example' and config['rules'][0]['amount']==45
     print('PASS an edited import survives Lock settings, but requires re-review after access is reauthorized.', flush=True)
@@ -958,7 +1381,7 @@ def sync_password_cases(w):
               enabled=True,amount=45,period=1440,method='fixed',offset=0,rollover=False)
     w.commit(lambda c:c.update(sites=[site],rules=[rule]))
     w.settings()
-    nav(w,'General settings')
+    transfers(w)
     w.button('Upload saved settings')
     assert 'Passwords, access codes' in w.text('#dialog-body')
     w.click('#dialog-accept')
@@ -977,7 +1400,7 @@ def sync_password_cases(w):
     w.click('#discard')
     w.click('#dialog-accept')
     until(lambda:'Draft discarded' in w.text('#notice'),'file draft was not discarded')
-    nav(w,'General settings')
+    transfers(w)
     def review():
         w.button('Review synced settings')
         until(lambda:w.css(password).is_displayed() and not w.css('#dialog-accept').get_property('disabled'),
@@ -1002,9 +1425,9 @@ def sync_password_cases(w):
     until(lambda:'Another version was saved' in w.text('#draft-caption'),'protected import did not see conflicting save')
     w.b.navigate('about:blank')
     w.settings()
-    until(lambda:'Recovered your unsaved draft' in w.text('#notice'),'edited import was not retained')
+    until(lambda:'Unsaved draft recovered' in w.text('#notice'),'edited import was not retained')
     w.click('#save')
-    w.button('Use this draft against the latest version')
+    w.button('Keep draft for latest version')
     until(lambda:w.css(password).is_displayed(),'rebase stripped the verifier without offering a replacement')
     assert w.css(password).get_property('value')==''
     fill(w,password,'local replacement')
@@ -1012,7 +1435,7 @@ def sync_password_cases(w):
     until(lambda:w.text('#dialog-title')=='Review retained import' and w.css('#confirm').is_displayed(),
           'protected import could not be reviewed after reopening')
     w.click('#dialog-accept')
-    until(lambda:'Your edits were kept' in w.text('#notice'),'recovered protected import was not staged')
+    until(lambda:'Draft edits retained' in w.text('#notice'),'recovered protected import was not staged')
     config=save(w,4)
     assert config['rules'][0]['amount']==37
     actual=config['sites'][0]['blockPassword']
@@ -1021,6 +1444,14 @@ def sync_password_cases(w):
     assert actual not in json.dumps(w.op('load')['workspace']['versions'])
     assert remote==w.api('return api.storage.sync.get(null);')
     print('PASS Sync omits credentials; cancel, replacement and edited-import recovery after a concurrent save keep the new password local.',flush=True)
+
+
+def confirm_imported_password(w, password):
+    until(lambda:w.css('#confirm').is_displayed(), 'imported password confirmation did not open')
+    assert 'Confirm imported access password' in w.text('#dialog-body')
+    assert not w.css('#dialog-accept').is_enabled()
+    w.css('#dialog-body input[type=password]').send_keys(password)
+    w.click('#dialog-accept')
 
 
 def transfer_cases(w):
@@ -1153,12 +1584,13 @@ def transfer_cases(w):
     raw_password = r'literal\ncredential'
     w.api('await api.storage.sync.set({oa:"1",password:args[0]});', raw_password)
     w.settings()
-    nav(w, 'General settings')
+    transfers(w)
     w.button('Review Classic synced settings')
     until(lambda:w.css('#confirm').is_displayed() and w.text('#dialog-title')=='Review Classic synced settings', 'password backup review did not open')
     w.click('#dialog-accept')
     until(lambda:'staged as a draft' in w.text('#notice'), 'password backup was not staged')
     w.click('#save')
+    confirm_imported_password(w, raw_password)
     until(lambda:'Saved version' in w.text('#notice') or w.text('#view-title')=='Settings locked', 'password backup was not committed')
     if w.text('#settings-access')=='Lock settings':
         w.click('#settings-access')
@@ -1194,13 +1626,14 @@ def classic_password_files(w, folder):
 
     w.b.switch_to_window(editor)
     for file, password in files:
-        nav(w, 'General settings')
+        transfers(w)
         w.css('.settings-transfer input[type=file]').send_keys(str(file))
         w.button('Review import')
         until(lambda:w.text('#dialog-title')=='Review imported settings', 'file import review did not open')
         w.click('#dialog-accept')
         until(lambda:'staged as a draft' in w.text('#notice'), 'file was not staged')
         w.click('#save')
+        confirm_imported_password(w, password)
         until(lambda:'Saved version' in w.text('#notice') or w.text('#view-title')=='Settings locked', 'file was not saved')
         if w.text('#settings-access')=='Lock settings':
             w.click('#settings-access')
@@ -1242,7 +1675,8 @@ def recovery_cases(w, xpi):
     assert restored['workspace']['config']['protection']==protected
     assert restored['protectionRecovery']
     assert 'Locked' in w.text('#window-status')
-    assert w.css('.addlink').get_property('disabled')
+    add_controls = w.b.find_elements(By.CSS_SELECTOR, '#sidebar .addlink')
+    assert len(add_controls) == 2 and all(not control.is_enabled() for control in add_controls)
 
     # Native enforcement is running, not just the editor, after replacement.
     before = {tab['id'] for tab in w.physical()}
@@ -1256,8 +1690,9 @@ def recovery_cases(w, xpi):
     w.wait_gate(created, True)
 
     nav(w, 'Protection')
-    assert 'Repair the editing windows' in w.text('#content')
-    until(lambda: 'Classic General' in w.text('#content .field-error'), 'Protection did not display the installed Classic schedule')
+    assert 'Save Protection separately.' in w.text('#content')
+    assert 'cannot be added during recovery' in w.text('#protection-help')
+    until(lambda: 'Classic General' in w.text('#content .ed-root > .field-error'), 'Protection did not display the installed Classic schedule')
     assert not w.css('#protection-add-window').get_property('disabled')
     assert w.css('#protection-access fieldset').get_property('disabled')
     w.reach(CLOCK.replace(hour=12, minute=5))
@@ -1291,7 +1726,7 @@ def recovery_cases(w, xpi):
     nav(w, 'Protection')
     until(lambda: not w.css('#protection-add-window').get_property('disabled'), 'effective policy did not unlock Protection')
     w.click('[aria-label="Remove editing time 2"]')
-    assert not w.text('#content .field-error')
+    assert not w.text('#content .ed-root > .field-error')
     w.click('#save')
     until(lambda: w.css('#confirm').is_displayed(), 'editor rejected a window the managed policy permits')
     w.click('#dialog-accept')
@@ -1304,10 +1739,15 @@ def recovery_cases(w, xpi):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firefox', required=True)
+    parser.add_argument('--screenshots', type=Path)
     cases = {'editor': editor_cases, 'import-drafts': import_draft_cases, 'classic-after-import': classic_after_website_import, 'challenge': challenge_cases, 'transfer': transfer_cases, 'recovery': recovery_cases, 'password-files': classic_password_files, 'advanced-preview': advanced_preview, 'history-preview': history_preview, 'history-password': history_password}
     cases['sync-password']=sync_password_cases
     cases['deleted-advanced']=deleted_advanced
     cases['creation-windows']=creation_windows
+    cases['locked-additions']=locked_additions
+    cases['locked-enable']=locked_enable
+    cases['locked-timers']=locked_timers
+    cases['editing-times']=editing_times
     parser.add_argument('--case', choices=[*cases, 'both', 'all'], default='all')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
@@ -1324,7 +1764,7 @@ def main():
             try:
                 browser.start_session()
                 browser.set_window_rect(width=1280,height=960)
-                w = Walk(browser, None)
+                w = Walk(browser, args.screenshots)
                 w.install(xpi)
                 if case=='recovery':
                     cases[case](w, xpi)

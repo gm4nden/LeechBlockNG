@@ -8,11 +8,29 @@ const SUPPORT_URL = "https://www.proginosko.com/leechblock/support/";
 //
 function initializePage() {
 	browser.runtime.sendMessage({ type: "tool-options" }).then(onGot, error => console.warn(error.message));
-	const protection=document.createElement("p");protection.setAttribute("role","status");
-	document.getElementById("button-container").before(protection);
-	const update=()=>browser.runtime.sendMessage({type:"website-settings",op:"toolbar-status"}).then(s=>{protection.textContent=s.label;},e=>{protection.textContent=e.message;});
-	update();window.setInterval(update,1000);
-
+	const protection = document.createElement("p");
+	protection.setAttribute("role", "status");
+	const recoveries = document.createElement("dl");
+	recoveries.id = "recoveries";
+	recoveries.className = "allowances";
+	recoveries.dir = browser.i18n.getMessage("@@bidi_dir");
+	recoveries.lang = browser.i18n.getMessage("gateLanguage");
+	recoveries.setAttribute("aria-label", browser.i18n.getMessage("gateAllowances"));
+	document.getElementById("button-container").before(recoveries, protection);
+	import("/website/allowances.mjs").then(({ renderAllowances, put }) => {
+		async function update() {
+			try {
+				const status = await browser.runtime.sendMessage({ type: "website-settings", op: "toolbar-status" });
+				put(protection, status.label);
+				renderAllowances(recoveries, status.recoveries, true);
+			} catch (error) {
+				recoveries.replaceChildren();
+				put(protection, error.message);
+			}
+			window.setTimeout(update, 1000);
+		}
+		update();
+	});
 
 	function onGot(options) {
 		let theme = options["theme"];
