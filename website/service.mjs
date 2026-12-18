@@ -578,19 +578,8 @@ export async function connectWebsite(browser,classic) {
     }
     if(msg.op==='toolbar-status' && /\/popup\.html$/.test(page)) {
       const takeBreak=await live.toolbarBreakToken();
-      const {label}=repo.status(null), snapshot=live.snapshot(), recoveries=[];
-      // Shared balances appear on every member. Project only the current
-      // recovery, never tab data, page addresses or settings.
-      for(const site of repo.effectiveConfig().sites) {
-        for(const b of snapshot[site.id]?.budgets ?? []) {
-          if(!b.enabled || !b.recovery?.earning || b.balance>=b.capacity || b.members[0]!==site.id) continue;
-          const {name,active,balance,capacity,method,recovery,nextFullTime}=b;
-          const shared=b.members.length>1;
-          recoveries.push({name:shared || name===site.name ? name : `${site.name} · ${name}`,
-            shared,active,balance,capacity,method,recovery,nextFullTime});
-        }
-      }
-      return {label,recoveries,takeBreak};
+      const {label}=repo.status(null);
+      return {label,takeBreak};
     }
     if(msg.op==='statistics' && page===root+'stats.html') return live.statisticsView();
     if((msg.op==='classic-read' || msg.op==='classic-locks') && page===advanced) {

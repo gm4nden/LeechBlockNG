@@ -1636,7 +1636,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     }
     const maxHours = Number(config.general?.timerMaxHours ?? config.classicGeneral?.timerMaxHours ?? config.legacy?.options?.timerMaxHours ?? 24);
     const badge = config.general?.timerBadge ?? config.classicGeneral?.timerBadge ?? config.legacy?.options?.timerBadge ?? true;
-    tab.breakAvailable = webPage(tab.url) && state.state === 'allowed' && rows.some(row => row.canTakeBreak);
+    tab.breakRuleId = tab.active && webPage(tab.url) ? breakRuleFor(state) : null;
     const shown = state.state === 'allowed' ? rows.filter(row => row.visible && (!maxHours || row.secsLeft < maxHours*3600)) : [];
     tab.timerIds = new Set(shown.map(row => row.ruleId));
     if (!tab.gate && scriptablePage(tab.url) && (wasOwned || state.sites.length)) {
@@ -2522,17 +2522,27 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         tab.gate || tab.departure || tab.nextNavigation) return null;
     return tab;
   }
+  function breakRuleFor(state, ruleId) {
+    if (state.state !== 'allowed') return null;
+    for (const site of state.sites) {
+      if (site.classicPolicy) continue;
+      for (const b of site.budgets) {
+        if ((ruleId === undefined || b.id === ruleId) && b.active && recoverableBalance(b)) return b.id;
+      }
+    }
+    return null;
+  }
   function toolbarBreakToken() {
     return enqueue(async () => {
       const tab = await activeToolbarTab();
-      if (tab?.breakAvailable) {
-        const {id,windowId,url} = tab;
+      if (tab?.breakRuleId) {
+        const {id,windowId,url,breakRuleId:ruleId} = tab;
         const documentId = await send(id,{type:'website-document-id',url});
         if (typeof documentId === 'string' && (!tab.documentId || tab.documentId === documentId)) {
-          // Polling must not invalidate an in-flight click on this document.
+          // Polling must not invalidate an in-flight click on this document and rule.
           if (breakOffer?.id !== id || breakOffer.windowId !== windowId || breakOffer.url !== url ||
-              breakOffer.documentId !== documentId)
-            breakOffer = {id,windowId,url,documentId,token:crypto.randomUUID()};
+              breakOffer.documentId !== documentId || breakOffer.ruleId !== ruleId)
+            breakOffer = {id,windowId,url,documentId,ruleId,token:crypto.randomUUID()};
           return breakOffer.token;
         }
       }
@@ -2549,8 +2559,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       const tab = await activeToolbarTab();
       if (tab?.id !== offer.id || tab.windowId !== offer.windowId || tab.url !== offer.url) return false;
       const state = stateFor(tab,sample.wall,desired);
-      if (state.target !== offer.url || state.state !== 'allowed' ||
-          !state.sites.some(site => site.budgets.some(b => b.active && recoverableBalance(b))) ||
+      if (state.target !== offer.url || breakRuleFor(state,offer.ruleId) === null ||
           await send(tab.id,{type:'website-document-id',url:offer.url}) !== offer.documentId) return false;
       // Media capture and gate proof can take time. Recheck the selected tab
       // as well as the document immediately before requesting navigation.

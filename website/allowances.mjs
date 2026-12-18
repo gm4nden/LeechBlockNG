@@ -1,5 +1,3 @@
-// Gate and toolbar use the same ledger values. In particular, elapsed time
-// before a minimum is not yet spendable, and the recovery can hit a cap.
 export const msg = (key, ...values) => browser.i18n.getMessage(`gate${key}`,values.map(String));
 export const put = (node, value) => { if (node.textContent !== value) node.textContent = value; };
 export const time = seconds => {
@@ -74,7 +72,7 @@ function meter(body, index, kind, label, seconds, max, hint, earnedSeconds) {
 
 function renderBudget(row, budget, onBreak, now) {
   const {balance, capacity, recovery, method, nextTime, nextFullTime} = budget;
-  const shared = budget.shared ?? budget.members.length > 1;
+  const shared = budget.members.length > 1;
   const title = budget.name + (shared ? ` · ${msg('BudgetShared')}` : '') +
     (budget.active ? '' : ` · ${msg('BudgetInactive')}`);
   put(row.firstElementChild,title);

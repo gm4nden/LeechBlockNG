@@ -1362,17 +1362,20 @@ test(`toolbar break parks only the active tab when the countdown is ${hidden}`,a
   const rule={...config.rules[0],method:'break',amount:90,minBreak:5,awayBasis:'left',timer:{visible:hidden!=='disabled'}};
   config.rules=[rule];
   config.general={timerMaxHours:1};
-  const api=browserFixture([tab(1,yt,{audible:true}),tab(2,other)]);
+  const api=browserFixture([tab(1,yt,{audible:true}),tab(2,other),tab(3,'https://unrelated.example/')]);
   const {live,flush}=await setup(t,config,api);
   assert.deepEqual(api.messages.findLast(m=>m.id===1 && m.type==='website-timer').timers,[]);
   assert.deepEqual(await requestBreak(api,rule.id),{started:false},'the on-page action still requires its visible timer');
+  api.activate(3);
+  assert.equal(await live.toolbarBreakToken(),null,'an unrelated active page cannot offer a background tab’s break');
+  api.activate(1);
   // Firefox can deliver both status events after the top-frame commit.
   api.change(1,{status:'loading'});
   assert.equal(await live.toolbarBreakToken(),null);
   api.change(1,{status:'complete'});
   await flush();
   const token=await live.toolbarBreakToken();
-  assert.ok(token);
+  assert.equal(typeof token,'string');
   assert.equal(await live.toolbarBreakToken(),token,'normal polling preserves the click authorization');
   assert.deepEqual(await Promise.all([live.takeToolbarBreak(token),live.takeToolbarBreak(token)]),[true,false]);
   const parked=gate(api.tabsById.get(1).url);
@@ -1382,7 +1385,7 @@ test(`toolbar break parks only the active tab when the countdown is ${hidden}`,a
   assert.equal(await live.toolbarBreakToken(),null,'a recovery gate does not offer a second break');
 });
 
-for (const change of ['active tab changed','same-address reload','rule no longer recovers','active tab changed during capture'])
+for (const change of ['active tab changed','active tab closed','same-address reload','rule no longer recovers','another rule still recovers','active tab changed during capture'])
 test(`a toolbar break cannot park a stale or ineligible page (${change})`,async t=>{
   const config=fixture();
   const rule={...config.rules[0],method:'break',minBreak:5,awayBasis:'left'};
@@ -1390,16 +1393,22 @@ test(`a toolbar break cannot park a stale or ineligible page (${change})`,async 
   const api=browserFixture([tab(1,yt,{audible:true}),tab(2,other)]);
   const {live,flush}=await setup(t,config,api);
   const token=await live.toolbarBreakToken();
-  assert.ok(token);
+  assert.equal(typeof token,'string');
+  const replacement={...rule,id:'another-allowance'};
   switch (change) {
     case 'active tab changed':
       api.activate(2);
       break;
+    case 'active tab closed':
+      await api.tabs.remove(1);
+      break;
     case 'same-address reload':
       api.change(1,{status:'complete'},true);
       break;
-    case 'rule no longer recovers': {
+    case 'rule no longer recovers':
+    case 'another rule still recovers': {
       const next={...config,rules:[{...rule,method:'fixed',period:1440}]};
+      if (change==='another rule still recovers') next.rules.push(replacement);
       const {checkpoint}=convertCheckpoint(live.checkpoint(),next);
       await live.configure(next,{checkpoint});
       break;
@@ -1414,10 +1423,15 @@ test(`a toolbar break cannot park a stale or ineligible page (${change})`,async 
     }
   }
   assert.equal(await live.takeToolbarBreak(token),false);
-  assert.equal(api.tabsById.get(1).url,yt);
+  assert.equal(api.tabsById.get(1)?.url,change==='active tab closed' ? undefined : yt);
   assert.equal(api.tabsById.get(2).url,other);
   await flush();
-  if (change==='rule no longer recovers') assert.equal(await live.toolbarBreakToken(),null);
+  if (change==='active tab closed' || change==='rule no longer recovers') assert.equal(await live.toolbarBreakToken(),null);
+  if (change==='another rule still recovers') {
+    const nextToken=await live.toolbarBreakToken();
+    assert.equal(typeof nextToken,'string');
+    assert.notEqual(nextToken,token);
+  }
   if (change==='active tab changed during capture') assert.ok(api.messages.some(m=>
     m.id===1 && m.type==='website-release-media' && m.documentId===api.documentId(1)));
   else assert.ok(!api.messages.some(m=>m.type==='website-pause-media'));

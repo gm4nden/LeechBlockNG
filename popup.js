@@ -10,56 +10,45 @@ function initializePage() {
 	browser.runtime.sendMessage({ type: "tool-options" }).then(onGot, error => console.warn(error.message));
 	const protection = document.createElement("p");
 	protection.setAttribute("role", "status");
-	const recoveries = document.createElement("dl");
-	recoveries.id = "recoveries";
-	recoveries.className = "allowances";
-	recoveries.dir = browser.i18n.getMessage("@@bidi_dir");
-	recoveries.lang = browser.i18n.getMessage("gateLanguage");
-	recoveries.setAttribute("aria-label", browser.i18n.getMessage("gateAllowances"));
-	const buttons = document.getElementById("button-container");
-	buttons.before(recoveries, protection);
+	document.getElementById("button-container").before(protection);
+
 	const takeBreak = document.createElement("button");
 	takeBreak.id = "takeBreak";
 	takeBreak.type = "button";
-	takeBreak.hidden = true;
 	takeBreak.textContent = browser.i18n.getMessage("gateTakeBreak");
-	buttons.prepend(takeBreak);
-	import("/website/allowances.mjs").then(({ renderAllowances, put }) => {
-		let breakToken;
-		function showBreak(token) {
-			breakToken = token;
-			takeBreak.hidden = !token;
+	takeBreak.disabled = true;
+	document.getElementById("override").after(takeBreak);
+
+	let breakToken;
+	let startingBreak = false;
+	takeBreak.addEventListener("click", async () => {
+		takeBreak.disabled = true;
+		startingBreak = true;
+		try {
+			const { started } = await browser.runtime.sendMessage({
+				type: "website-settings", op: "toolbar-take-break", token: breakToken
+			});
+			if (started) window.close();
+		} catch (error) {
+			protection.textContent = error.message;
+		} finally {
+			startingBreak = false;
 		}
-		takeBreak.addEventListener("click", async () => {
-			if (!breakToken || takeBreak.disabled) return;
-			takeBreak.disabled = true;
-			try {
-				const { started } = await browser.runtime.sendMessage({
-					type: "website-settings", op: "toolbar-take-break", token: breakToken
-				});
-				if (started) window.close();
-			} catch (error) {
-				put(protection, error.message);
-			} finally {
-				showBreak(null);
-				takeBreak.disabled = false;
-			}
-		});
-		async function update() {
-			try {
-				const status = await browser.runtime.sendMessage({ type: "website-settings", op: "toolbar-status" });
-				if (!takeBreak.disabled) showBreak(status.takeBreak);
-				put(protection, status.label);
-				renderAllowances(recoveries, status.recoveries, true);
-			} catch (error) {
-				if (!takeBreak.disabled) showBreak(null);
-				recoveries.replaceChildren();
-				put(protection, error.message);
-			}
-			window.setTimeout(update, 1000);
-		}
-		update();
 	});
+
+	async function update() {
+		try {
+			const status = await browser.runtime.sendMessage({ type: "website-settings", op: "toolbar-status" });
+			if (protection.textContent !== status.label) protection.textContent = status.label;
+			breakToken = status.takeBreak;
+			takeBreak.disabled = startingBreak || !breakToken;
+		} catch (error) {
+			takeBreak.disabled = true;
+			protection.textContent = error.message;
+		}
+		window.setTimeout(update, 1000);
+	}
+	update();
 
 	function onGot(options) {
 		let theme = options["theme"];

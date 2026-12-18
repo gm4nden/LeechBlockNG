@@ -56,11 +56,13 @@ Open a time limit’s **Time returns → Change reset pattern**. Choose **Earn t
 
 For a full refill instead, choose **Reset after an uninterrupted break**. Both methods let you choose whether to leave all matching tabs or simply stop counted use. A shared allowance needs a break across all its websites.
 
-Select **Take a break** in the LeechBlock popup to leave the site before your time runs out, even if countdowns are off. When a recovery countdown is on, a floating pause button also appears near the right edge of the page. Drag the button or use the arrow keys to move it independently of the timers. LeechBlock remembers its position across pages.
+Open the LeechBlock popup and select **Take a break** below **Override**. The button works even when countdowns are off. It’s disabled unless the current page has an active time limit that recovers during breaks and has time remaining.
+
+When a recovery countdown is on, a floating pause button also appears near the right edge of the page. Drag the button or use the arrow keys to move it independently of the timers. LeechBlock remembers its position across pages.
 
 Either button opens the break screen in the same tab. It shows your remaining allowance, progress toward the minimum and time earned this break. Select **Continue** to return at any time unless another restriction prevents access.
  
-If you close the tab or navigate away, open the LeechBlock toolbar popup to check recovery progress. The blocked page also counts as time away. An entry or repeat wait on its own doesn’t count as a break.
+Closing the tab, navigating away or staying on the blocked page counts as time away. An entry or repeat wait on its own doesn’t count as a break.
 
 **Repeat interruption → Reset after a break** gives you a fresh interval when you stop counted use across all matching tabs for as long as the configured wait. For example, with a 15-minute playback interval and a 60-second wait, pausing for a minute after 14 minutes gives you another 15 minutes. Shorter pauses don’t add up. You can set a different minimum in seconds or choose **Never reset** to keep counting cumulatively. A break doesn’t cancel a wait that’s already due or refund a separate time limit.
 

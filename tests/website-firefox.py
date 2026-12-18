@@ -1143,7 +1143,7 @@ def voluntary_break(w, port):
     reach(31, tab)
     gate_shows(19, '+5:00')
     reach(33, tab)
-    gate_earned = gate_shows(20, '+6:00')
+    gate_shows(20, '+6:00')
     assert '14:00' in w.text('[data-slot=departure]')
     w.shot('voluntary-break-after-minimum')
     resume()
@@ -1155,40 +1155,51 @@ def voluntary_break(w, port):
     until(lambda: not counting(), 'navigating away did not stop spending')
     popup = w.tab(w.root + 'popup.html')
 
-    def popup_shows(allowance_minutes, earned, *, elapsed_minutes=None):
-        def check():
-            meter('#recoveries [data-progress=allowance]', allowance_minutes * 60, 30 * 60)
-            if elapsed_minutes is not None:
-                meter('#recoveries [data-progress=break]', elapsed_minutes * 60, 600)
-            return earned_text('#recoveries [data-earned]', earned)
-        return until(check, f'the open popup did not show {allowance_minutes}:00 and {earned}')
+    def check_recovery(minutes, available, earned):
+        w.edit()
+        w.reach(instant(minutes))
+        budget = w.op('load')['liveSites']['reading']['budgets'][0]
+        assert round(budget['balance'] * 60) == available * 60
+        assert round(budget['recovery']['earnedSeconds']) == earned * 60
+        w.b.switch_to_window(popup)
 
-    reach(39, popup)
-    popup_shows(19, '+0:00', elapsed_minutes=5)
-    assert not w.css('#takeBreak').is_displayed(), 'the popup should not offer a break on an unrelated tab'
-    reach(44, popup)
-    popup_shows(24, '+5:00')
-    reach(46, popup)
-    assert popup_shows(25, '+6:00') == gate_earned
+    def check_menu(enabled):
+        button = w.css('#takeBreak')
+        assert button.is_displayed() and button.is_enabled() == enabled
+        assert button.text == 'Take a break'
+        assert button.rect['width'] == w.css('#override').rect['width']
+        assert not w.b.find_elements(By.CSS_SELECTOR, '[role=progressbar]')
+        assert 'Reading allowance' not in w.text('body')
+        return True
+
+    # Background recovery must not add a dashboard or enable a break on an unrelated tab.
+    check_recovery(39, 19, 0)
+    until(lambda: check_menu(False), 'the popup should show a disabled break button')
+    check_recovery(44, 24, 5)
+    check_recovery(46, 25, 6)
+    check_menu(False)
     w.shot('voluntary-break-popup')
 
-    # Closing a spending tab also starts a new recovery in the already-open popup.
+    # The same menu button follows the active tab without showing its balance.
     w.b.switch_to_window(tab)
     w.b.navigate(url)
     spend('21:00', 50)
+    # Inspect the live popup without changing the selected article.
+    w.b.switch_to_window(popup, focus=False)
+    until(lambda: check_menu(True), 'the popup did not enable Take a break while spending')
+    w.b.switch_to_window(tab)
     w.b.close()
     w.edit()
     until(lambda: not counting(), 'closing the tab did not stop spending')
-    reach(62, popup)
-    assert popup_shows(27, '+6:00') == gate_earned
-    w.b.switch_to_window(popup)
+    check_recovery(62, 27, 6)
+    until(lambda: check_menu(False), 'closing the spending tab should disable Take a break')
     w.b.navigate(url)
     until(lambda: w.css(break_button).is_displayed(), 'reopening did not offer another break')
     w.css(break_button).send_keys(Keys.SPACE)
     until(lambda: w.b.get_url().startswith(gate_url) and w.css('#primary').is_enabled(),
           'Space did not open the recovery screen')
-    print('PASS Firefox voluntarily recovered before exhaustion, resumed before and after the minimum, '
-          'and showed new live recovery in the popup after navigation and tab closure.', flush=True)
+    print('PASS Firefox recovered after leaving or closing a tab, resumed before and after the minimum, '
+          'and showed a standalone Take a break button only enabled on the eligible tab.', flush=True)
 
 
 def gates(w,port):

@@ -660,47 +660,43 @@ async function closeArticle(p) {
   await p.flush();
 }
 
-test('the toolbar shows one shared recovery after leaving and removes it on interruption or refill',async t=>{
-  const time=clock(t),p=await launch(t,{numSets:'1',oa:'0'},[],{},{time});
-  const draft=structuredClone(p.api.repo.config());
-  draft.sites.push({id:'article',name:'Articles',patterns:['limits.example'],exceptions:[],basis:'open'},
-    {id:'other',name:'Other',patterns:['other.example'],exceptions:[],basis:'open'});
-  draft.rules.push({id:'shared',kind:'budget',name:'Reading',members:['other','article'],shared:true,enabled:true,
-    schedule:[{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],method:'regen',awayBasis:'left',amount:5,earn:1,away:2});
-  await editorOp(p,'commit',{base:p.api.repo.revision(),draft});
-  const recoveries=async()=> (await p.send({type:'website-settings',op:'toolbar-status'})).recoveries;
-  await openArticle(p);await p.elapse(30);
-  assert.deepEqual(await recoveries(),[]);
-  await closeArticle(p);await p.elapse(20);
-  const rows=await recoveries();
-  assert.deepEqual(rows.map(b=>[b.name,b.shared,b.balance*60,b.recovery.earnedSeconds]),[['Reading',true,280,10]]);
-  await p.visit({...tab(),url:'https://other.example/'});
-  assert.deepEqual(await recoveries(),[]);
-  await closeArticle(p);await p.elapse(40);
-  assert.deepEqual(await recoveries(),[]);
-});
-
-test('the localized toolbar popup alone can start a break, without supplying a target',async t=>{
-  const time=clock(t),p=await launch(t,{numSets:'1',oa:'0'},[tab(),tab(2)],{},{time});
+test('the localized toolbar offers a break for a shared allowance whether counting or idle',async t=>{
+  const otherURL='https://other.example/';
+  const time=clock(t),p=await launch(t,{numSets:'1',oa:'0'},[
+    {...tab(),audible:true},{...tab(2),url:otherURL},
+  ],{},{time});
   const send=p.browser.tabs.sendMessage;
   t.mock.method(p.browser.tabs,'sendMessage',async (id,message,...options)=>{
     if(message.type==='website-document-id') return p.records.get(id)?.url===message.url ? `document-${id}` : undefined;
     return send(id,message,...options);
   });
   const draft=structuredClone(p.api.repo.config());
-  draft.sites.push({id:'article',name:'Articles',patterns:['limits.example'],exceptions:[],basis:'open'});
-  draft.rules.push({id:'reading',kind:'budget',name:'Reading',members:['article'],enabled:true,
-    schedule:[{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],method:'regen',awayBasis:'left',amount:5,earn:1,away:2});
+  draft.sites.push(
+    {id:'other',name:'Other',patterns:['other.example'],exceptions:[],basis:'audio'},
+    {id:'article',name:'Articles',patterns:['limits.example'],exceptions:[],basis:'audio'});
+  draft.rules.push({id:'reading',kind:'budget',name:'Reading',members:['other','article'],shared:true,enabled:true,
+    schedule:[{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],
+    method:'regen',amount:5,earn:1,away:2,awayBasis:'inactive',
+    timer:{id:'reading-clock',visible:false,label:true,size:'1',anchor:'0',offsetX:'2',offsetY:'2'}});
   await editorOp(p,'commit',{base:p.api.repo.revision(),draft});
   const request=(op,fields={},page='de/popup.html')=>p.send({type:'website-settings',op,...fields},page);
-  const {takeBreak:token}=await request('toolbar-status');
-  assert.ok(token);
+  const status=await request('toolbar-status'),token=status.takeBreak;
+  const label='No editing schedule';
+  assert.equal(typeof token,'string');
+  assert.deepEqual(status,{label,takeBreak:token});
+
+  await p.elapse(30);
+  assert.equal(p.api.live.snapshot().other.budgets.find(b=>b.id==='reading').balance*60,270);
+  assert.deepEqual(await request('toolbar-status'),status,'the break remains available while counting');
+  await p.browser.tabs.update(1,{audible:false});await p.flush();await p.elapse(20);
+  assert.equal(p.api.live.snapshot().article.budgets.find(b=>b.id==='reading').recovery.earnedSeconds,10);
+  assert.deepEqual(await request('toolbar-status'),status,'the break remains available while recovering');
   await assert.rejects(request('toolbar-take-break',{token},'website/settings.html'),/Unknown website settings operation/);
   assert.deepEqual(await request('toolbar-take-break',{tabId:2}),{started:false});
   assert.deepEqual(await request('toolbar-take-break',{token,tabId:2}),{started:true});
   assert.match(p.records.get(1).url,/^moz-extension:\/\/compat-test\/website\/gate\.html#/);
-  assert.equal(p.records.get(2).url,target);
-  assert.equal((await request('toolbar-status')).takeBreak,null);
+  assert.equal(p.records.get(2).url,otherURL);
+  assert.deepEqual(await request('toolbar-status'),{label,takeBreak:null});
 });
 
 for(const all of [false,true]) test(`Statistics resets an archived numbered row via ${all?'Restart All':'its own button'} without refunding spending`,async t=>{
