@@ -1,5 +1,5 @@
 # Version 2.0.5 (private build)
-* **Take a break** now has its own button below **Override**. The toolbar popup no longer shows recovery progress. You can still see it on the break screen.
+* **Take a break** is now the first button in the toolbar popup, above **Options**. The popup no longer shows recovery progress. You can still see it on the break screen.
 
 # Version 2.0.4 (private build)
 * Move the floating pause button independently of your countdowns, or choose **Take a break** in the LeechBlock popup even when countdowns are off.

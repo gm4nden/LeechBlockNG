@@ -56,7 +56,7 @@ Open a time limit’s **Time returns → Change reset pattern**. Choose **Earn t
 
 For a full refill instead, choose **Reset after an uninterrupted break**. Both methods let you choose whether to leave all matching tabs or simply stop counted use. A shared allowance needs a break across all its websites.
 
-Open the LeechBlock popup and select **Take a break** below **Override**. The button works even when countdowns are off. It’s disabled unless the current page has an active time limit that recovers during breaks and has time remaining.
+Select **Take a break** at the top of the LeechBlock popup. The button works even when countdowns are off. It’s disabled unless the current page has an active time limit that recovers during breaks and has time remaining.
 
 When a recovery countdown is on, a floating pause button also appears near the right edge of the page. Drag the button or use the arrow keys to move it independently of the timers. LeechBlock remembers its position across pages.
 

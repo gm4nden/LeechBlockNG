@@ -10,14 +10,15 @@ function initializePage() {
 	browser.runtime.sendMessage({ type: "tool-options" }).then(onGot, error => console.warn(error.message));
 	const protection = document.createElement("p");
 	protection.setAttribute("role", "status");
-	document.getElementById("button-container").before(protection);
+	const buttons = document.getElementById("button-container");
+	buttons.before(protection);
 
 	const takeBreak = document.createElement("button");
 	takeBreak.id = "takeBreak";
 	takeBreak.type = "button";
 	takeBreak.textContent = browser.i18n.getMessage("gateTakeBreak");
 	takeBreak.disabled = true;
-	document.getElementById("override").after(takeBreak);
+	buttons.prepend(takeBreak);
 
 	let breakToken;
 	let startingBreak = false;
