@@ -4,3 +4,8 @@
 *.xpi
 
 jquery-ui/**
+
+/.firecrawl/
+/dist/
+/gecko.log
+/prototype/screenshots/
