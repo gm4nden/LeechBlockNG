@@ -1036,7 +1036,7 @@ def voluntary_break(w, port):
             dict(id='daily', name='Daily limit', kind='budget', members=['reading'],
                  enabled=True, schedule=ALL, method='fixed', amount=45, period=1440,
                  timer=dict(id='daily-timer', visible=True, label=True, size='3',
-                            anchor='0', offsetX='2', offsetY='2')),
+                            anchor='5', offsetX='-8', offsetY='0')),
         ]
 
     w.commit(setup)
@@ -1059,7 +1059,7 @@ def voluntary_break(w, port):
             target = millis(instant(minute))
             assert w.send({'type':'disposable-active-clock', 'time':target}) == target
         w.b.switch_to_window(tab)
-        timer = f'.leechblock-timer-row:has({break_button}) .leechblock-timer-time'
+        timer = '.leechblock-timer-no-label .leechblock-timer-time'
         until(lambda: w.b.get_url() == url and w.text(timer) == remaining,
               f'the countdown did not show {remaining} left on the original page')
         until(lambda: w.css(break_button).is_displayed() and w.css(break_button).is_enabled(),
@@ -1101,6 +1101,32 @@ def voluntary_break(w, port):
     assert len(w.b.find_elements(By.CSS_SELECTOR, break_button)) == 1
     assert w.css(break_button).get_attribute('aria-label') == 'Take a break'
     assert w.b.execute_script('return Array.from(document.querySelectorAll(".leechblock-timer-row"), row=>row.getBoundingClientRect().height)') == [25, 25]
+    def placement():
+        return w.b.execute_script('''
+          const point = node => {
+            const {left, top} = node.getBoundingClientRect();
+            return [left, top];
+          };
+          return [point(document.querySelector(arguments[0])),
+                  ...Array.from(document.querySelectorAll(".leechblock-timer-row"), point)];
+        ''', script_args=[break_button])
+
+    start, *timers = placement()
+    assert w.b.execute_script('''
+      const button = document.querySelector(arguments[0]).getBoundingClientRect();
+      return Array.from(document.querySelectorAll(".leechblock-timer-row")).every(row => {
+        const r = row.getBoundingClientRect();
+        return r.right <= button.left || r.left >= button.right || r.top >= button.bottom || r.bottom <= button.top;
+      });
+    ''', script_args=[break_button]), 'Pause obscured a countdown at the same preset'
+    mouse = w.b.actions.sequence('pointer', 'break-mouse', pointer_params={'pointerType': 'mouse'})
+    mouse.pointer_move(0, 0, origin=w.css(break_button)).pointer_down().pointer_move(
+        480, 190, duration=180).pointer_up().perform()
+    moved, *after = placement()
+    assert start != moved and after == timers, 'dragging Pause must not move or activate a countdown'
+    w.css(break_button).send_keys(Keys.ARROW_RIGHT)
+    dropped = [moved[0] + 1, moved[1]]
+    assert placement() == [dropped, *timers], 'nudging Pause must move only the button'
     w.shot('voluntary-break-countdown')
     w.click(break_button)
     gate_shows(15, '+0:00', elapsed_minutes=0)
@@ -1110,6 +1136,7 @@ def voluntary_break(w, port):
     # Leaving before the minimum does not credit the pending five minutes.
     resume()
     spend('14:00', 21)
+    assert placement() == [dropped, *timers], 'Continue should restore the saved Pause position'
 
     w.css(break_button).send_keys(Keys.ENTER)
     gate_shows(14, '+0:00', elapsed_minutes=0)
@@ -1138,6 +1165,7 @@ def voluntary_break(w, port):
 
     reach(39, popup)
     popup_shows(19, '+0:00', elapsed_minutes=5)
+    assert not w.css('#takeBreak').is_displayed(), 'the popup should not offer a break on an unrelated tab'
     reach(44, popup)
     popup_shows(24, '+5:00')
     reach(46, popup)

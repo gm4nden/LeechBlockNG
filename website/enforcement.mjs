@@ -8,6 +8,7 @@ import {filterUnavailableOnOpen, redirectCycle, redirectDestination} from '../pr
 const MANAGEMENT = /^about:(addons|support|profiles|debugging)(?:[?#]|$)/i;
 const MANUAL_FIREFOX_PAGE = /^about:config(?:[?#]|$)/i;
 const webPage = url => typeof url === 'string' && /^https?:\/\//i.test(url);
+const recoverableBalance = budget => Boolean(budget.recovery) && budget.balance > 0;
 const scriptablePage = url => webPage(url) || typeof url === 'string' && /^file:\/\//i.test(url);
 const canonicalURL = url => { try { return new URL(url).href; } catch { return url; } };
 const sameAddressWithoutFragment = (a,b) => a.split('#',1)[0] === b.split('#',1)[0];
@@ -156,7 +157,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
   let accountedAt, lastSample, running = false, interval, queue = Promise.resolve(), effectsChanged = false, checkpointPending = false;
   let scanEvery = 1000, saveEvery = 10000, lastScanAt = -Infinity, lastSaveAt = -Infinity;
   let overrideIcon = false;
-  let lastSnapshot = {}, owned = new Set(), protectionLabel = '';
+  let lastSnapshot = {}, owned = new Set(), protectionLabel = '', breakOffer;
   let observationOrder = 0, browserVersion = 0, latestSample, refreshQueued = false, queryingTabs = false, hasScanned = false, warmScan, runGeneration = 0;
   // Retain scope evidence during discovery, not historical documents that
   // cannot safely be restored, read or redirected before the first scan.
@@ -1404,7 +1405,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     }
     return media;
   }
-  async function gateTab(tab, state, historyAdded = false, breakDocument) {
+  async function gateTab(tab, state, historyAdded = false, breakDocument, confirmBreakTab) {
     if (tab.gate && !tab.gate.legacy) return;
     const owed = engine.navigationObligations(tab.id) ?? [];
     // A URL-only restriction can reach this point on commit before the new
@@ -1426,7 +1427,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       const proof = await rememberGateMatches(tab,state,url,readerBack,owed,true);
       // Playback capture can outlive the page that requested a break. Never
       // replace a different route or a reloaded copy of the same page.
-      if (state.voluntaryBreak && await send(tab.id,{type:'website-document-id',url:state.target}) !== breakDocument) return;
+      if (state.voluntaryBreak && (await send(tab.id,{type:'website-document-id',url:state.target}) !== breakDocument ||
+          confirmBreakTab && !await confirmBreakTab())) return;
       if (await navigate(tab,url)) {
         tab.repeatGateOwned = true;
         tab.gate.fileGate = proof.fileGate === true;
@@ -1566,7 +1568,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         continue;
       }
       for (const b of site.budgets) if (b.active) add(b.id,b.balance * 60,
-        b.method === 'rolling' && b.balance === 0 && b.nextTime === at,!!b.recovery && b.balance > 0);
+        b.method === 'rolling' && b.balance === 0 && b.nextTime === at,recoverableBalance(b));
       for (const r of site.repeats) if (r.active) add(r.id,Math.max(0,(r.intervalMinutes-r.countedMinutes)*60));
       for (const rule of config.rules) if ((rule.kind === 'block' || rule.kind === 'budget' && rule.combine === 'or') && rule.enabled && rule.members.includes(site.id)) {
         const compiled = ruleMap.get(rule.id)?.compiled;
@@ -1634,6 +1636,7 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
     }
     const maxHours = Number(config.general?.timerMaxHours ?? config.classicGeneral?.timerMaxHours ?? config.legacy?.options?.timerMaxHours ?? 24);
     const badge = config.general?.timerBadge ?? config.classicGeneral?.timerBadge ?? config.legacy?.options?.timerBadge ?? true;
+    tab.breakAvailable = webPage(tab.url) && state.state === 'allowed' && rows.some(row => row.canTakeBreak);
     const shown = state.state === 'allowed' ? rows.filter(row => row.visible && (!maxHours || row.secsLeft < maxHours*3600)) : [];
     tab.timerIds = new Set(shown.map(row => row.ruleId));
     if (!tab.gate && scriptablePage(tab.url) && (wasOwned || state.sites.length)) {
@@ -2278,6 +2281,10 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       sender.url?.split('#')[0] === gateURL && sender.tab.url === tab.url &&
       (documentURL ?? sender.url) === tab.url ? tab : null;
   }
+  async function startVoluntaryBreak(tab,state,documentId,confirmBreakTab) {
+    await gateTab(tab,{...state,voluntaryBreak:true},false,documentId,confirmBreakTab);
+    return tab.gateProof?.recoveryGate === true && !!tab.gate;
+  }
   function messageHandler(message, sender) {
     if (message?.type === 'website-loaded' || message?.type === 'website-focus') {
       if ((sender.frameId ?? 0) !== 0 || !sender.tab || !scriptablePage(sender.url)) return undefined;
@@ -2312,10 +2319,9 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
         if (!tab || tab.gate || tab.departure || tab.nextNavigation || tab.url !== url || !tab.timerIds?.has(ruleId)) return false;
         const state = stateFor(tab,sample.wall,desired);
         if (state.state !== 'allowed' || !state.sites.some(site => site.budgets.some(b =>
-          b.id === ruleId && b.active && b.recovery && b.balance > 0))) return false;
+          b.id === ruleId && b.active && recoverableBalance(b)))) return false;
         if (await send(id,{type:'website-document-id',url}) !== documentId) return false;
-        await gateTab(tab,{...state,voluntaryBreak:true},false,documentId);
-        return tab.gateProof?.recoveryGate === true && !!tab.gate;
+        return startVoluntaryBreak(tab,state,documentId);
       }).then(started => ({started}));
     }
     if (message?.type === 'website-timer-position') {
@@ -2502,6 +2508,54 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       await evaluate(sample,undefined,false,false,false);
       return {result,durable:persistCheckpoint()};
     }).then(async ({result,durable}) => {await durable;return result;});
+  }
+
+  async function activeToolbarTab() {
+    // Background requests use Firefox's current browser window, just like
+    // the other toolbar commands; the popup supplies no target.
+    const [raw] = await browser.tabs.query({active:true,currentWindow:true}).catch(() => []);
+    const tab = records.get(raw?.id);
+    // loadingDocument records the prior receiver for a possible same-URL
+    // commit. A late loading event can leave it set after Firefox is ready.
+    if (!raw?.active || raw.discarded || raw.status === 'loading' || !tab?.active ||
+        raw.windowId !== tab.windowId || tab.scopeUnknown || raw.url !== tab.url || !webPage(tab.url) ||
+        tab.gate || tab.departure || tab.nextNavigation) return null;
+    return tab;
+  }
+  function toolbarBreakToken() {
+    return enqueue(async () => {
+      const tab = await activeToolbarTab();
+      if (tab?.breakAvailable) {
+        const {id,windowId,url} = tab;
+        const documentId = await send(id,{type:'website-document-id',url});
+        if (typeof documentId === 'string' && (!tab.documentId || tab.documentId === documentId)) {
+          // Polling must not invalidate an in-flight click on this document.
+          if (breakOffer?.id !== id || breakOffer.windowId !== windowId || breakOffer.url !== url ||
+              breakOffer.documentId !== documentId)
+            breakOffer = {id,windowId,url,documentId,token:crypto.randomUUID()};
+          return breakOffer.token;
+        }
+      }
+      breakOffer = null;
+      return null;
+    });
+  }
+  function takeToolbarBreak(token) {
+    if (typeof token !== 'string' || breakOffer?.token !== token) return Promise.resolve(false);
+    return command(async (sample,desired) => {
+      const offer = breakOffer;
+      if (offer?.token !== token) return false;
+      breakOffer = null;
+      const tab = await activeToolbarTab();
+      if (tab?.id !== offer.id || tab.windowId !== offer.windowId || tab.url !== offer.url) return false;
+      const state = stateFor(tab,sample.wall,desired);
+      if (state.target !== offer.url || state.state !== 'allowed' ||
+          !state.sites.some(site => site.budgets.some(b => b.active && recoverableBalance(b))) ||
+          await send(tab.id,{type:'website-document-id',url:offer.url}) !== offer.documentId) return false;
+      // Media capture and gate proof can take time. Recheck the selected tab
+      // as well as the document immediately before requesting navigation.
+      return startVoluntaryBreak(tab,state,offer.documentId,async () => await activeToolbarTab() === tab);
+    });
   }
 
   function allowance(tabId, action) {
@@ -2698,6 +2752,8 @@ export function createEnforcement(browser, {clock = Date.now, monotonicClock = c
       });
     },
     allowance,
+    toolbarBreakToken,
+    takeToolbarBreak,
     customBlockInfo(tabId,url,documentId) {
       const sample = sampleClock();
       return enqueue(async () => {

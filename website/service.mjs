@@ -573,7 +573,11 @@ export async function connectWebsite(browser,classic) {
       repo.denyAccess(actor);
       return diagnose(repo.effectiveConfig(),msg.url);
     }
+    if(msg.op==='toolbar-take-break' && /\/popup\.html$/.test(page)) {
+      return {started:await live.takeToolbarBreak(msg.token)};
+    }
     if(msg.op==='toolbar-status' && /\/popup\.html$/.test(page)) {
+      const takeBreak=await live.toolbarBreakToken();
       const {label}=repo.status(null), snapshot=live.snapshot(), recoveries=[];
       // Shared balances appear on every member. Project only the current
       // recovery, never tab data, page addresses or settings.
@@ -586,7 +590,7 @@ export async function connectWebsite(browser,classic) {
             shared,active,balance,capacity,method,recovery,nextFullTime});
         }
       }
-      return {label,recoveries};
+      return {label,recoveries,takeBreak};
     }
     if(msg.op==='statistics' && page===root+'stats.html') return live.statisticsView();
     if((msg.op==='classic-read' || msg.op==='classic-locks') && page===advanced) {

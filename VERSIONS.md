@@ -1,3 +1,6 @@
+# Version 2.0.4 (private build)
+* Move the floating pause button independently of your countdowns, or choose **Take a break** in the LeechBlock popup even when countdowns are off.
+
 # Version 2.0.3 (private build)
 * Version-only update for Firefox installations already on 2.0.2. Settings and permissions are unchanged.
 

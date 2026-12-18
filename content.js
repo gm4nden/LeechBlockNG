@@ -6,10 +6,13 @@ const TIMER_SIZES = ["10px", "12px", "14px", "16px"];
 const TIMER_SNAP_DISTANCE = 12;
 const TIMER_EDGE_INSET = 2;
 const TIMER_TOP_INSET = 3;
+const TIMER_MOVE_HINT = "Drag to move; arrows: 1 px; Shift+arrows: 10 px; Escape: deselect";
+const BREAK_POSITION = "websiteBreakPosition";
 
 var gTimers = new Map();
 var gTimerGroups = new Map();
 var gHiddenTimers = new Set();
+var gBreakControl = null;
 var gTimerDrag = null;
 var gTimerLayoutFrame = null;
 var gAlert;
@@ -57,6 +60,7 @@ function effectiveTimerPosition(timer) {
 	if (gTimerDrag && gTimerDrag.timer == timer && gTimerDrag.active) {
 		return gTimerDrag.position;
 	}
+	if (timer === gBreakControl) return timer.position;
 	return timer.pending ? timer.pending.position : timerPosition(timer.data);
 }
 
@@ -114,7 +118,7 @@ function createTimer(data) {
 	let handle = document.createElement("button");
 	handle.className = "leechblock-timer-handle";
 	handle.type = "button";
-	handle.title = "Drag to move; arrows: 1 px; Shift+arrows: 10 px; Escape: deselect";
+	handle.title = TIMER_MOVE_HINT;
 	handle.setAttribute("aria-label", `Move ${data.name}`);
 	handle.setAttribute("aria-description", handle.title);
 	let name = document.createElement("span");
@@ -125,39 +129,18 @@ function createTimer(data) {
 	text.className = "leechblock-timer-text";
 	text.append(name, time);
 	row.append(handle, text);
-	let timer = {
-		data, row, handle, name, time, pending: null, suppressClickUntil: 0,
-		breakButton: null, breakRequested: false
-	};
-	handle.addEventListener("pointerdown", event => startTimerDrag(event, timer));
-	handle.addEventListener("keydown", event => nudgeTimer(event, timer));
-	handle.addEventListener("blur", () => {
-		// Moving a focused row between stacks briefly blurs it; render restores focus.
-		queueMicrotask(() => {
-			if (document.activeElement != handle && gTimerDrag
-					&& gTimerDrag.keyboard && gTimerDrag.timer == timer) {
-				finishTimerDrag(true);
-			}
-		});
-	});
+	let timer = { data, row, handle, name, time, pending: null, suppressClickUntil: 0 };
+	bindTimerMovement(timer);
 	row.addEventListener("click", event => {
 		if (performance.now() < timer.suppressClickUntil) {
 			event.preventDefault();
 			event.stopImmediatePropagation();
-			return;
-		}
-		if (event.target === timer.breakButton) {
-			event.preventDefault();
-			event.stopPropagation();
-			if (event.isTrusted && event.detail <= 1 && !timer.breakRequested) {
-				takeTimerBreak(timer);
-			}
 		}
 	});
 	row.addEventListener("dblclick", event => {
 		event.preventDefault();
 		event.stopPropagation();
-		if (event.target === timer.breakButton || performance.now() < timer.suppressClickUntil) {
+		if (performance.now() < timer.suppressClickUntil) {
 			return;
 		}
 		gHiddenTimers.add(timer.data.id);
@@ -169,56 +152,84 @@ function createTimer(data) {
 	return timer;
 }
 
-function updateTimerBreak(timer) {
-	if (timer.data.canTakeBreak !== true) {
-		if (timer.breakButton) {
-			timer.breakButton.remove();
-			timer.breakButton = null;
-			timer.breakRequested = false;
-		}
-	} else if (!timer.breakButton) {
-		let button = document.createElement("button");
-		button.type = "button";
-		button.className = "leechblock-timer-break";
-		button.title = browser.i18n.getMessage("gateTakeBreak");
-		button.setAttribute("aria-label", button.title);
-		function activationKey(event) {
-			if (event.key !== "Enter" && event.key !== " ") return;
-			event.stopPropagation();
-			if (event.repeat) event.preventDefault();
-		}
-		button.addEventListener("keydown", activationKey);
-		button.addEventListener("keyup", activationKey);
-		timer.breakButton = button;
-		timer.row.append(button);
-	}
+function bindTimerMovement(timer) {
+	let { handle } = timer;
+	handle.addEventListener("pointerdown", event => {
+		if (event.isTrusted) startTimerDrag(event, timer);
+	});
+	handle.addEventListener("keydown", event => {
+		if (event.isTrusted) nudgeTimer(event, timer);
+	});
+	handle.addEventListener("blur", () => {
+		// Moving a focused row between stacks briefly blurs it; render restores focus.
+		queueMicrotask(() => {
+			if (document.activeElement != handle && gTimerDrag?.keyboard && gTimerDrag.timer == timer) {
+				finishTimerDrag(true);
+			}
+		});
+	});
 }
 
-function takeTimerBreak(timer) {
-	let button = timer.breakButton;
-	timer.breakRequested = true;
-	// Keep focus and receive the second click of a double-click without hiding the row.
-	button.setAttribute("aria-disabled", "true");
-	function allowRetry() {
-		if (timer.breakButton === button) {
-			timer.breakRequested = false;
-			button.removeAttribute("aria-disabled");
-		}
+// A break leaves the whole tab, even when several allowances are counting.
+function createBreakControl(ruleId) {
+	let button = document.createElement("button");
+	button.type = "button";
+	button.className = "leechblock-timer-break";
+	let label = browser.i18n.getMessage("gateTakeBreak");
+	button.title = `${label} — ${TIMER_MOVE_HINT}`;
+	button.setAttribute("aria-label", label);
+	button.setAttribute("aria-description", TIMER_MOVE_HINT);
+	let control = { ruleId, row: button, handle: button, position: null, suppressClickUntil: 0 };
+	bindTimerMovement(control);
+	function activationKey(event) {
+		if (event.key !== "Enter" && event.key !== " ") return;
+		event.stopPropagation();
+		if (event.repeat) event.preventDefault();
 	}
-	browser.runtime.sendMessage({
-		type: "website-take-break", ruleId: timer.data.ruleId,
-		url: location.href, documentId: gWebsiteDocumentId
-	}).then(response => {
-		if (response?.started !== true) allowRetry();
-	}, allowRetry);
+	button.addEventListener("keydown", activationKey);
+	button.addEventListener("keyup", activationKey);
+	button.addEventListener("click", async event => {
+		event.preventDefault();
+		event.stopPropagation();
+		if (!event.isTrusted || control !== gBreakControl || button.disabled
+				|| event.detail > 1 || (event.detail && performance.now() < control.suppressClickUntil)) return;
+		button.disabled = true;
+		try {
+			const response = await browser.runtime.sendMessage({
+				type: "website-take-break", ruleId: control.ruleId,
+				url: location.href, documentId: gWebsiteDocumentId
+			});
+			if (!response?.started) button.disabled = false;
+		} catch (error) {
+			button.disabled = false;
+			console.warn(error.message);
+		}
+	});
+	button.addEventListener("dblclick", event => event.stopPropagation());
+	loadBreakPosition(control);
+	return control;
+}
+
+// This is one local UI preference, not part of any rule or settings revision.
+async function loadBreakPosition(control) {
+	let initial = control.position;
+	let saved = await browser.storage.local.get(BREAK_POSITION).catch(error => console.warn(error.message));
+	if (control !== gBreakControl || control.position !== initial) return;
+	let position = saved?.[BREAK_POSITION] ?? { anchor: "5", x: -8, y: 0 };
+	if (!initial || !sameTimerPosition(position, initial)) {
+		control.position = position;
+		renderTimers();
+	}
 }
 
 // Update rows by stable ID so ticks never replace a dragged or hidden countdown.
 //
 function updateTimer(timers) {
 	let present = new Set();
+	let breakRule = null;
 	for (let data of timers) {
 		present.add(data.id);
+		if (data.canTakeBreak) breakRule ??= data.ruleId;
 		let timer = gTimers.get(data.id);
 		if (!timer) {
 			timer = createTimer(data);
@@ -237,7 +248,6 @@ function updateTimer(timers) {
 			timer.handle.setAttribute("aria-label", `Move ${data.name}`);
 		}
 		timer.row.classList.toggle("leechblock-timer-no-label", data.showLabel === false);
-		updateTimerBreak(timer);
 		timer.time.textContent = data.text;
 		timer.row.style.fontSize = TIMER_SIZES[data.size] || TIMER_SIZES[1];
 	}
@@ -247,10 +257,45 @@ function updateTimer(timers) {
 			gTimers.delete(id);
 		}
 	}
-	if (gTimerDrag && !present.has(gTimerDrag.timer.data.id)) {
-		finishTimerDrag(false);
+	if (breakRule == null) {
+		gBreakControl = null;
+	} else if (gBreakControl) {
+		gBreakControl.ruleId = breakRule;
+	} else {
+		gBreakControl = createBreakControl(breakRule);
 	}
-	renderTimers();
+	if (gTimerDrag && gTimerDrag.timer !== gBreakControl && !present.has(gTimerDrag.timer.data?.id)) {
+		finishTimerDrag(false);
+	} else {
+		renderTimers();
+	}
+}
+
+// A saved button position can land on a countdown on a different site or
+// screen. Slide it just clear of the stack without changing either preference.
+function clearCountdowns(button, left, top, width, height, viewport) {
+	let above = top, below = top;
+	let changed;
+	do {
+		changed = false;
+		for (let group of gTimerGroups.values()) {
+			if (group === button || group.dragging) continue;
+			let rect = group.bounds;
+			if (left >= rect.right || left + width <= rect.left) continue;
+			let edge = rect.top - height;
+			if (above < rect.bottom && above > edge) {
+				above = edge;
+				changed = true;
+			}
+			if (below < rect.bottom && below > edge) {
+				below = rect.bottom;
+				changed = true;
+			}
+		}
+	} while (changed);
+	let fitsBelow = below + height <= viewport.top + viewport.height;
+	if (above >= viewport.minTop && (!fitsBelow || top - above < below - top)) return above;
+	return fitsBelow ? below : top;
 }
 
 function renderTimers() {
@@ -260,10 +305,11 @@ function renderTimers() {
 	let timers = Array.from(gTimers.values())
 		.filter(timer => !gHiddenTimers.has(timer.data.id))
 		.sort((a, b) => b.data.secsLeft - a.data.secsLeft || a.data.set - b.data.set);
+	if (gBreakControl?.position) timers.push(gBreakControl);
 	for (let timer of timers) {
 		let position = effectiveTimerPosition(timer);
 		let dragging = gTimerDrag && gTimerDrag.timer == timer && gTimerDrag.active;
-		let key = dragging ? "drag:" + timer.data.id
+		let key = timer === gBreakControl ? "break" : dragging ? "drag:" + timer.data.id
 			: JSON.stringify([position.anchor, position.x, position.y]);
 		let group = groups.get(key);
 		if (!group) {
@@ -312,6 +358,7 @@ function renderTimers() {
 	if (fullscreen) return;
 	let viewport = timerViewport();
 	// Lay out stationary groups first so peer snapping reads their current bounds.
+	let button = groups.get("break");
 	let layoutGroups = Array.from(groups.values())
 			.sort((a, b) => Number(a.dragging) - Number(b.dragging));
 	for (let group of layoutGroups) {
@@ -339,6 +386,15 @@ function renderTimers() {
 				top = snap.top;
 			}
 			gTimerDrag.timer.row.classList.toggle("leechblock-timer-snapping", !!snap);
+		}
+		if (button && !group.dragging) {
+			if (group === button) {
+				top = clearCountdowns(button, left, top, width, height, viewport);
+			} else {
+				bounds.x = left;
+				bounds.y = top;
+				group.bounds = bounds;
+			}
 		}
 		element.style.left = left + "px";
 		element.style.top = top + "px";
@@ -432,6 +488,7 @@ function startTimerDrag(event, timer) {
 		return;
 	}
 	if (gTimerDrag) finishTimerDrag(true);
+	if (timer === gBreakControl) timer.suppressClickUntil = 0;
 	timer.handle.focus({ preventScroll: true });
 	let rect = timer.row.getBoundingClientRect();
 	let position = effectiveTimerPosition(timer);
@@ -514,7 +571,10 @@ function finishTimerDrag(save) {
 	if (drag.active && !drag.keyboard) {
 		drag.timer.suppressClickUntil = performance.now() + 500;
 	}
-	if (drag.active && save) {
+	if (drag.active && save && drag.timer === gBreakControl) {
+		gBreakControl.position = drag.position;
+		browser.storage.local.set({ [BREAK_POSITION]: drag.position }).catch(error => console.warn(error.message));
+	} else if (drag.active && save) {
 		let timer = drag.timer;
 		let pending = { position: drag.position, saved: null, confirmed: false };
 		timer.pending = pending;
@@ -1057,6 +1117,7 @@ function handleMessage(message, sender, sendResponse) {
 }
 
 function onFocus(event) {
+	if (gBreakControl && event.isTrusted) loadBreakPosition(gBreakControl);
 	browser.runtime.sendMessage({type:"website-focus",url:document.URL,documentId:gWebsiteDocumentId,focus:true});
 }
 
@@ -1080,6 +1141,7 @@ function onPageHide(event) {
 	}
 	gTimerGroups.clear();
 	gTimers.clear();
+	gBreakControl = null;
 
 	if (gAlert && gAlert.parentNode) {
 		gAlert.parentNode.removeChild(gAlert);

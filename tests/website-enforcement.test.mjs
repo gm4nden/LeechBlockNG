@@ -5,6 +5,7 @@ import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {createEnforcement} from '../website/enforcement.mjs';
 import {sampleConfig} from '../prototype/sample.mjs';
+import {convertCheckpoint} from '../prototype/simulation.mjs';
 import {makePasswordVerifier} from '../prototype/demo-credentials.mjs';
 import {compileInstalledRules} from '../prototype/installed-rules.mjs';
 import {migrateLegacy} from '../website/migration.mjs';
@@ -54,7 +55,7 @@ function browserFixture(initial) {
       async removeTabValue(id,key){tabValues(id).delete(key);},
     },
     tabs:{onCreated:signal(),onUpdated:signal(),onRemoved:signal(),onActivated:signal(),onDetached:signal(),onAttached:signal(),onReplaced:signal(),
-      async query() { return [...tabs.values()].map(t=>structuredClone(t)); },
+      async query({active}={}) { return [...tabs.values()].filter(t=>!active || t.active).map(t=>structuredClone(t)); },
       async get(id) { return structuredClone(tabs.get(id)); },
       async update(id,patch) {
         const before = tabs.get(id);
@@ -1353,6 +1354,73 @@ test('a refused voluntary break releases playback instead of closing the page',a
   assert.ok(api.messages.some(m=>m.type==='website-release-media' && m.documentId===api.documentId(1)));
   await step(60);
   assert.equal(live.snapshot().youtube.budgets[0].balance,39);
+});
+
+for (const hidden of ['disabled','above the threshold'])
+test(`toolbar break parks only the active tab when the countdown is ${hidden}`,async t=>{
+  const config=fixture();
+  const rule={...config.rules[0],method:'break',amount:90,minBreak:5,awayBasis:'left',timer:{visible:hidden!=='disabled'}};
+  config.rules=[rule];
+  config.general={timerMaxHours:1};
+  const api=browserFixture([tab(1,yt,{audible:true}),tab(2,other)]);
+  const {live,flush}=await setup(t,config,api);
+  assert.deepEqual(api.messages.findLast(m=>m.id===1 && m.type==='website-timer').timers,[]);
+  assert.deepEqual(await requestBreak(api,rule.id),{started:false},'the on-page action still requires its visible timer');
+  // Firefox can deliver both status events after the top-frame commit.
+  api.change(1,{status:'loading'});
+  assert.equal(await live.toolbarBreakToken(),null);
+  api.change(1,{status:'complete'});
+  await flush();
+  const token=await live.toolbarBreakToken();
+  assert.ok(token);
+  assert.equal(await live.toolbarBreakToken(),token,'normal polling preserves the click authorization');
+  assert.deepEqual(await Promise.all([live.takeToolbarBreak(token),live.takeToolbarBreak(token)]),[true,false]);
+  const parked=gate(api.tabsById.get(1).url);
+  assert.equal(parked.url,yt);
+  assert.equal(parked.media[0].seconds,37);
+  assert.equal(api.tabsById.get(2).url,other);
+  assert.equal(await live.toolbarBreakToken(),null,'a recovery gate does not offer a second break');
+});
+
+for (const change of ['active tab changed','same-address reload','rule no longer recovers','active tab changed during capture'])
+test(`a toolbar break cannot park a stale or ineligible page (${change})`,async t=>{
+  const config=fixture();
+  const rule={...config.rules[0],method:'break',minBreak:5,awayBasis:'left'};
+  config.rules=[rule];
+  const api=browserFixture([tab(1,yt,{audible:true}),tab(2,other)]);
+  const {live,flush}=await setup(t,config,api);
+  const token=await live.toolbarBreakToken();
+  assert.ok(token);
+  switch (change) {
+    case 'active tab changed':
+      api.activate(2);
+      break;
+    case 'same-address reload':
+      api.change(1,{status:'complete'},true);
+      break;
+    case 'rule no longer recovers': {
+      const next={...config,rules:[{...rule,method:'fixed',period:1440}]};
+      const {checkpoint}=convertCheckpoint(live.checkpoint(),next);
+      await live.configure(next,{checkpoint});
+      break;
+    }
+    case 'active tab changed during capture': {
+      const send=api.tabs.sendMessage;
+      t.mock.method(api.tabs,'sendMessage',async (id,message,...options)=>{
+        if (id===1 && message.type==='website-pause-media') api.activate(2);
+        return send(id,message,...options);
+      });
+      break;
+    }
+  }
+  assert.equal(await live.takeToolbarBreak(token),false);
+  assert.equal(api.tabsById.get(1).url,yt);
+  assert.equal(api.tabsById.get(2).url,other);
+  await flush();
+  if (change==='rule no longer recovers') assert.equal(await live.toolbarBreakToken(),null);
+  if (change==='active tab changed during capture') assert.ok(api.messages.some(m=>
+    m.id===1 && m.type==='website-release-media' && m.documentId===api.documentId(1)));
+  else assert.ok(!api.messages.some(m=>m.type==='website-pause-media'));
 });
 
 test('visible countdowns, badge eligibility and authorized position changes are independent',async t=>{

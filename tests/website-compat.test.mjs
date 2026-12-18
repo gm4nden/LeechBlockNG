@@ -680,6 +680,29 @@ test('the toolbar shows one shared recovery after leaving and removes it on inte
   assert.deepEqual(await recoveries(),[]);
 });
 
+test('the localized toolbar popup alone can start a break, without supplying a target',async t=>{
+  const time=clock(t),p=await launch(t,{numSets:'1',oa:'0'},[tab(),tab(2)],{},{time});
+  const send=p.browser.tabs.sendMessage;
+  t.mock.method(p.browser.tabs,'sendMessage',async (id,message,...options)=>{
+    if(message.type==='website-document-id') return p.records.get(id)?.url===message.url ? `document-${id}` : undefined;
+    return send(id,message,...options);
+  });
+  const draft=structuredClone(p.api.repo.config());
+  draft.sites.push({id:'article',name:'Articles',patterns:['limits.example'],exceptions:[],basis:'open'});
+  draft.rules.push({id:'reading',kind:'budget',name:'Reading',members:['article'],enabled:true,
+    schedule:[{days:[0,1,2,3,4,5,6],start:'00:00',end:'24:00'}],method:'regen',awayBasis:'left',amount:5,earn:1,away:2});
+  await editorOp(p,'commit',{base:p.api.repo.revision(),draft});
+  const request=(op,fields={},page='de/popup.html')=>p.send({type:'website-settings',op,...fields},page);
+  const {takeBreak:token}=await request('toolbar-status');
+  assert.ok(token);
+  await assert.rejects(request('toolbar-take-break',{token},'website/settings.html'),/Unknown website settings operation/);
+  assert.deepEqual(await request('toolbar-take-break',{tabId:2}),{started:false});
+  assert.deepEqual(await request('toolbar-take-break',{token,tabId:2}),{started:true});
+  assert.match(p.records.get(1).url,/^moz-extension:\/\/compat-test\/website\/gate\.html#/);
+  assert.equal(p.records.get(2).url,target);
+  assert.equal((await request('toolbar-status')).takeBreak,null);
+});
+
 for(const all of [false,true]) test(`Statistics resets an archived numbered row via ${all?'Restart All':'its own button'} without refunding spending`,async t=>{
   const time=clock(t),saved=retirementProfile({timedata2:usage(900,600,0,1800)});
   const p=await launch(t,saved,[],{}, {time});

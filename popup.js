@@ -16,14 +16,43 @@ function initializePage() {
 	recoveries.dir = browser.i18n.getMessage("@@bidi_dir");
 	recoveries.lang = browser.i18n.getMessage("gateLanguage");
 	recoveries.setAttribute("aria-label", browser.i18n.getMessage("gateAllowances"));
-	document.getElementById("button-container").before(recoveries, protection);
+	const buttons = document.getElementById("button-container");
+	buttons.before(recoveries, protection);
+	const takeBreak = document.createElement("button");
+	takeBreak.id = "takeBreak";
+	takeBreak.type = "button";
+	takeBreak.hidden = true;
+	takeBreak.textContent = browser.i18n.getMessage("gateTakeBreak");
+	buttons.prepend(takeBreak);
 	import("/website/allowances.mjs").then(({ renderAllowances, put }) => {
+		let breakToken;
+		function showBreak(token) {
+			breakToken = token;
+			takeBreak.hidden = !token;
+		}
+		takeBreak.addEventListener("click", async () => {
+			if (!breakToken || takeBreak.disabled) return;
+			takeBreak.disabled = true;
+			try {
+				const { started } = await browser.runtime.sendMessage({
+					type: "website-settings", op: "toolbar-take-break", token: breakToken
+				});
+				if (started) window.close();
+			} catch (error) {
+				put(protection, error.message);
+			} finally {
+				showBreak(null);
+				takeBreak.disabled = false;
+			}
+		});
 		async function update() {
 			try {
 				const status = await browser.runtime.sendMessage({ type: "website-settings", op: "toolbar-status" });
+				if (!takeBreak.disabled) showBreak(status.takeBreak);
 				put(protection, status.label);
 				renderAllowances(recoveries, status.recoveries, true);
 			} catch (error) {
+				if (!takeBreak.disabled) showBreak(null);
 				recoveries.replaceChildren();
 				put(protection, error.message);
 			}
